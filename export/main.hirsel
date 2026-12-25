@@ -1,6 +1,3 @@
-const USAGE: String =
-    "usage: codebase-export --store DIR --project NAME --target NAME --out DIR [--ref REF] [--bare] [--sha256]"
-
 type CliArgs {
     store_path: String,
     project: String,
@@ -11,87 +8,47 @@ type CliArgs {
     sha256: bool,
 }
 
-fn parse_args(argv: Args) -> Result[CliArgs, String] {
-    let mut store_path: Option[String] = None
-    let mut project: Option[String] = None
-    let mut target: Option[String] = None
-    let mut out_path: Option[String] = None
-    let mut ref_name: Option[String] = None
-    let mut bare = false
-    let mut sha256 = false
+type ParseResult = Ready(CliArgs) | HelpText(String) | UsageError(String)
 
-    let count = args.len(argv)
-    let mut i = 0u64
-    while i < count {
-        let flag = option.unwrap(args.get(argv, i))
-        match flag {
-            "--store" => {
-                i += 1
-                let Some(v) = args.get(argv, i) else {
-                    return Error("missing value for --store")
-                }
-                store_path = Some(clone(v))
-            },
-            "--project" => {
-                i += 1
-                let Some(v) = args.get(argv, i) else {
-                    return Error("missing value for --project")
-                }
-                project = Some(clone(v))
-            },
-            "--target" => {
-                i += 1
-                let Some(v) = args.get(argv, i) else {
-                    return Error("missing value for --target")
-                }
-                target = Some(clone(v))
-            },
-            "--out" => {
-                i += 1
-                let Some(v) = args.get(argv, i) else {
-                    return Error("missing value for --out")
-                }
-                out_path = Some(clone(v))
-            },
-            "--ref" => {
-                i += 1
-                let Some(v) = args.get(argv, i) else {
-                    return Error("missing value for --ref")
-                }
-                ref_name = Some(clone(v))
-            },
-            "--bare" => {
-                bare = true
-            },
-            "--sha256" => {
-                sha256 = true
-            },
-            _ => return Error("unknown argument: \(flag)"),
-        }
-        i += 1
-    }
+fn parse_args(argv: Args) -> ParseResult {
+    let mut s = cli.spec("codebase-export", "Export a Codebase target to a local Git repository.")
+    let top = cli.root(s)
+    let store_opt = cli.value(mut s, top, "store", None, "DIR", "Codebase store directory")
+    cli.require(mut s)
+    let project_opt = cli.value(mut s, top, "project", None, "NAME", "Project name")
+    cli.require(mut s)
+    let target_opt = cli.value(mut s, top, "target", None, "NAME", "Target name")
+    cli.require(mut s)
+    let out_opt = cli.value(mut s, top, "out", None, "DIR", "Output Git repository directory")
+    cli.require(mut s)
+    let ref_opt = cli.value(mut s, top, "ref", None, "REF", "Destination Git ref")
+    let bare_opt = cli.switch(mut s, top, "bare", None, "Export as a bare Git repository")
+    let sha256_opt = cli.switch(mut s, top, "sha256", None, "Use Git SHA-256 object format")
 
-    let Some(take store_val) = store_path else {
-        return Error("missing required --store DIR")
+    match cli.parse(s, argv, None, 8) {
+        Help(at) => HelpText(cli.help(s, at, 80)),
+        Version => HelpText(cli.help(s, top, 80)),
+        Failed(f) => UsageError(cli.report(s, f)),
+        Run(m) => {
+            let store_path = string.from(option.unwrap(cli.value_of(m, store_opt)))
+            let project = string.from(option.unwrap(cli.value_of(m, project_opt)))
+            let target = string.from(option.unwrap(cli.value_of(m, target_opt)))
+            let out_path = string.from(option.unwrap(cli.value_of(m, out_opt)))
+            let ref_name = match cli.value_of(m, ref_opt) {
+                Some(v) => Some(string.from(v)),
+                None => None,
+            }
+            Ready(CliArgs(
+                store_path: take store_path,
+                project: take project,
+                target: take target,
+                out_path: take out_path,
+                ref_name: take ref_name,
+                bare: cli.is_on(m, bare_opt),
+                sha256: cli.is_on(m, sha256_opt),
+            ))
+        },
     }
-    let Some(take project_val) = project else {
-        return Error("missing required --project NAME")
-    }
-    let Some(take target_val) = target else {
-        return Error("missing required --target NAME")
-    }
-    let Some(take out_val) = out_path else {
-        return Error("missing required --out DIR")
-    }
-    Ok(CliArgs(
-        store_path: take store_val,
-        project: take project_val,
-        target: take target_val,
-        out_path: take out_val,
-        ref_name,
-        bare,
-        sha256,
-    ))
 }
 
 fn ensure_dir(base: Dir, path: String) -> Result[Dir, String] waits {
@@ -147,10 +104,13 @@ pub fn main(
     err: Stderr,
 ) -> Result[(), Exit] waits {
     let parsed = match parse_args(argv) {
-        Ok(take a) => take a,
-        Error(why) => {
-            let _ = stderr.write_line(err, "error: \(why)")
-            let _ = stderr.write_line(err, USAGE)
+        Ready(take a) => take a,
+        HelpText(text) => {
+            let _ = stdout.write(out, text)
+            return Ok(())
+        },
+        UsageError(text) => {
+            let _ = stderr.write(err, text)
             return Error(Exit(status: 2))
         },
     }

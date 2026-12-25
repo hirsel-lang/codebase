@@ -12,12 +12,7 @@ pkg_v1.Package(
     dependencies: [
         (
             "codebase",
-            Path(
-                package: "hirsel.ai/codebase",
-                major: 0,
-                path: "../core",
-                authority: [Dir, Clock],
-            ),
+            Path(package: "hirsel.ai/codebase", major: 0, path: "../core", authority: [Dir, Clock]),
         ),
         (
             "source_tree",
@@ -49,6 +44,19 @@ pkg_v1.Package(
         ),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
+        (
+            "cli",
+            Published(
+                package: "hirsel.ai/cli",
+                major: 2,
+                root: "sha256:60189ad981f235e145223a6791e493e3f009c42c8c9849d740c998f2ee5b2dbf",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/cli",
+                    rev: "bd8842fd37d12665722fce9af4d31c8965c77435",
+                ),
+                authority: [Stdout, Stderr, Env, Args],
+            ),
+        ),
     ],
     program: Some(Program(
         module: Some("main"),

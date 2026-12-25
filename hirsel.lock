@@ -13,6 +13,14 @@ pkg_v1.Lock(
             ),
             edges: ["std@1"],
         )),
+        ("hirsel.ai/cli@2", LockRow(
+            kind: Published(
+                version: "2.0.0",
+                root: "sha256:60189ad981f235e145223a6791e493e3f009c42c8c9849d740c998f2ee5b2dbf",
+                source: Git(url: "https://github.com/hirsel-lang/cli", rev: "bd8842fd37d12665722fce9af4d31c8965c77435"),
+            ),
+            edges: ["hirsel.ai/markdown@1", "hirsel.ai/strsim@1", "hirsel.ai/term@1", "std@1"],
+        )),
         ("hirsel.ai/codebase@0", LockRow(
             kind: Member(
                 version: "0.1.0",
@@ -32,7 +40,7 @@ pkg_v1.Lock(
                 version: "0.1.0",
                 dir: "export",
             ),
-            edges: ["hirsel.ai/codebase@0", "hirsel.ai/git@1", "hirsel.ai/source_tree@1", "std@1", "store@1"],
+            edges: ["hirsel.ai/cli@2", "hirsel.ai/codebase@0", "hirsel.ai/git@1", "hirsel.ai/source_tree@1", "std@1", "store@1"],
         )),
         ("hirsel.ai/git@1", LockRow(
             kind: Published(
@@ -41,6 +49,14 @@ pkg_v1.Lock(
                 source: Git(url: "https://github.com/hirsel-lang/git", rev: "b6d0313da07455da543d98dbe92af1d97597f13e", dir: Some("git")),
             ),
             edges: ["hirsel.ai/regex@2", "hirsel.ai/source_tree@1", "hirsel.ai/tz@1", "std@1"],
+        )),
+        ("hirsel.ai/markdown@1", LockRow(
+            kind: Published(
+                version: "1.0.4",
+                root: "sha256:9257faca8c4b1d3c4d263c03e98e06cc3bf54367689c6d03df75dfa6c4297573",
+                source: Via("hirsel.ai/cli@2"),
+            ),
+            edges: ["std@1"],
         )),
         ("hirsel.ai/regex@2", LockRow(
             kind: Published(
@@ -63,6 +79,22 @@ pkg_v1.Lock(
                 version: "1.0.0",
                 root: "sha256:9057d907e3288c55a5cd0bfae798dd7408fe47650a1c7c0a6d4db400b86c6891",
                 source: Git(url: "https://github.com/hirsel-lang/git", rev: "554fbcfde9564cc2a99d84cd70a3d837253dee4a", dir: Some("source_tree")),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/strsim@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:d25a994142c53662335d5ea8d151aff5163528e0e7812e4be9436e92c585ce4b",
+                source: Via("hirsel.ai/cli@2"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/term@1", LockRow(
+            kind: Published(
+                version: "1.1.0",
+                root: "sha256:76540d956ea0d98b6df91835cd578f666f255973b50e2a4189787b98d4dbe437",
+                source: Via("hirsel.ai/cli@2"),
             ),
             edges: ["std@1"],
         )),

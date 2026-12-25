@@ -169,16 +169,7 @@ fn derive_email(name: String, original: String) -> String {
         }
     }
     let digest = std.sha256.hash(string.as_bytes(original))
-    let mut hex_bytes: Bytes = list.with_capacity(16)
-    let mut raw_prefix: Bytes = list.with_capacity(8)
-    for i in 0u64 .. 8 {
-        list.push(mut raw_prefix, digest[i])
-    }
-    git.object.append_digits(mut hex_bytes, raw_prefix)
-    let hex = match string.from_utf8(take hex_bytes) {
-        Ok(take s) => take s,
-        Error(_) => "0000000000000000",
-    }
+    let hex = string.slice(std.digest.to_hex(digest), 0, 16)
     "author-\(hex)@\(FALLBACK_DOMAIN)"
 }
 
