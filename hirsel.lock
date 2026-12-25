@@ -37,8 +37,8 @@ pkg_v1.Lock(
         ("hirsel.ai/git@1", LockRow(
             kind: Published(
                 version: "1.0.0",
-                root: "sha256:7b46fde57c29390971b84d490e2876f642c2e7b629a633b122240b1e77b155c0",
-                source: Git(url: "https://github.com/hirsel-lang/git", rev: "554fbcfde9564cc2a99d84cd70a3d837253dee4a", dir: Some("git")),
+                root: "sha256:39b9bfa92175746286539505f7ab0bdc4e2ad091be6f79aff6b5459c083adb7f",
+                source: Git(url: "https://github.com/hirsel-lang/git", rev: "b6d0313da07455da543d98dbe92af1d97597f13e", dir: Some("git")),
             ),
             edges: ["hirsel.ai/regex@2", "hirsel.ai/source_tree@1", "hirsel.ai/tz@1", "std@1"],
         )),
