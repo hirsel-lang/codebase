@@ -12,7 +12,7 @@ pkg_v1.Package(
     dependencies: [
         (
             "codebase",
-            Path(package: "hirsel.ai/codebase", major: 0, path: "../core", authority: [Dir, Clock]),
+            Path(package: "hirsel.ai/codebase", major: 0, path: "../core", authority: [Dir, Clock, Tasks]),
         ),
         (
             "source_tree",

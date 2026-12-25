@@ -295,9 +295,10 @@ fn collect_ordered_history(
     page_size: u64,
 ) -> Result[List[codebase.Edition], Error] {
     let mut seen: Map[codebase.EditionId, codebase.Edition] = map.new()
-    let mut frontier: List[codebase.EditionId] = [tip_edition]
-    while !list.is_empty(frontier) {
-        let start = pop_max_id(mut frontier)
+    let mut frontier: heap.Heap[codebase.EditionId] = heap.new()
+    push_frontier(mut frontier, tip_edition)
+    while heap.len(frontier) > 0 {
+        let start = pop_frontier(mut frontier)
         if map.contains(seen, start) {
             continue
         }
@@ -316,118 +317,100 @@ fn collect_ordered_history(
             }
             for parent_id in ed.parents {
                 if !map.contains(seen, parent_id) {
-                    push_sorted_id(mut frontier, parent_id)
+                    push_frontier(mut frontier, parent_id)
                 }
             }
         }
     }
-    topo_sort_editions(seen)
+    topo_sort_editions(take seen)
 }
 
-fn push_sorted_id(mut frontier: List[codebase.EditionId], id: codebase.EditionId) {
-    list.push(mut frontier, id)
-    let mut at = list.len(frontier) - 1
-    while at > 0 && frontier[at - 1] > frontier[at] {
-        list.swap(mut frontier, at - 1, at)
-        at -= 1
-    }
+fn push_frontier(mut frontier: heap.Heap[codebase.EditionId], id: codebase.EditionId) {
+    heap.push(mut frontier, ~id)
 }
 
-fn pop_max_id(mut frontier: List[codebase.EditionId]) -> codebase.EditionId {
-    let next = option.unwrap(list.pop(mut frontier))
-    while !list.is_empty(frontier) && frontier[list.len(frontier) - 1] == next {
-        let _ = list.pop(mut frontier)
+fn pop_frontier(mut frontier: heap.Heap[codebase.EditionId]) -> codebase.EditionId {
+    let next = option.unwrap(heap.pop(mut frontier))
+    while option.copied(heap.peek(frontier)) == Some(next) {
+        let _ = heap.pop(mut frontier)
     }
-    next
+    ~next
 }
 
 fn topo_sort_editions(
-    seen: Map[codebase.EditionId, codebase.Edition],
+    take seen: Map[codebase.EditionId, codebase.Edition],
 ) -> Result[List[codebase.Edition], Error] {
-    let mut ids: List[codebase.EditionId] = list.with_capacity(map.len(seen))
+    let count = map.len(seen)
+    let mut ids: List[codebase.EditionId] = list.with_capacity(count)
     for (id, _) in seen {
         list.push(mut ids, id)
     }
-    list.sort_stable(
-        mut ids,
-        fn(a: u64, b: u64) -> Order {
-            order.compare(a, b)
-        },
-    )
+    list.sort_ordered(mut ids)
+    let mut index: Map[codebase.EditionId, u64] = map.new()
+    map.reserve(mut index, count)
+    for v in 0u64 .. count {
+        map.insert(mut index, ids[v], v)
+    }
 
-    let mut indegree: Map[codebase.EditionId, u64] = map.new()
-    let mut children: Map[codebase.EditionId, List[codebase.EditionId]] = map.new()
-    for id in ids {
-        let Some(ed) = map.get(seen, id) else {
-            return Error(Codebase(NoEdition(id)))
+    let mut indegree: List[u64] = list.filled(count, 0)
+    let mut offsets: List[u64] = list.filled(count + 1, 0)
+    let mut stamp: List[u64] = list.filled(count, 0)
+    let mut edge_parent: List[u64] = list.with_capacity(count)
+    for v in 0u64 .. count {
+        let Some(ed) = map.get(seen, ids[v]) else {
+            return Error(Codebase(NoEdition(ids[v])))
         }
-        let mut unique_parents: Map[codebase.EditionId, ()] = map.new()
-        let mut count = 0u64
         for p in ed.parents {
-            if !map.contains(seen, p) {
+            let Some(u) = map.get(index, p) else {
                 return Error(Codebase(NoEdition(p)))
             }
-            if !map.contains(unique_parents, p) {
-                map.insert(mut unique_parents, p, ())
-                count += 1
-                let mut list_for_p = match map.get(children, p) {
-                    Some(existing) => clone(existing),
-                    None => [],
-                }
-                list.push(mut list_for_p, id)
-                map.insert(mut children, p, take list_for_p)
-            }
-        }
-        map.insert(mut indegree, id, count)
-    }
-
-    let mut ready: List[codebase.EditionId] = []
-    for id in ids {
-        if map.get(indegree, id) == Some(0) {
-            push_ready_desc(mut ready, id)
-        }
-    }
-
-    let mut ordered: List[codebase.Edition] = list.with_capacity(list.len(ids))
-    while !list.is_empty(ready) {
-        let id = option.unwrap(list.pop(mut ready))
-        let Some(ed) = map.get(seen, id) else {
-            return Error(Codebase(NoEdition(id)))
-        }
-        list.push(mut ordered, clone(ed))
-        if let Some(kids) = map.get(children, id) {
-            for kid in kids {
-                let Some(deg) = map.get(indegree, kid) else {
-                    continue
-                }
-                let next_deg = deg - 1
-                map.insert(mut indegree, kid, next_deg)
-                if next_deg == 0 {
-                    push_ready_desc(mut ready, kid)
-                }
+            if stamp[u] != v + 1 {
+                stamp[u] = v + 1
+                indegree[v] += 1
+                offsets[u] += 1
+                list.push(mut edge_parent, u)
             }
         }
     }
 
-    if list.len(ordered) != list.len(ids) {
-        for id in ids {
-            if let Some(deg) = map.get(indegree, id) && deg > 0 {
-                return Error(HistoryCycle(id))
+    for u in 1u64 .. count + 1 {
+        offsets[u] += offsets[u - 1]
+    }
+    let mut targets: List[u64] = list.filled(list.len(edge_parent), 0)
+    let mut edge = 0u64
+    let mut ready: heap.Heap[u64] = heap.new()
+    for v in 0u64 .. count {
+        if indegree[v] == 0 {
+            heap.push(mut ready, v)
+        }
+        for _ in 0u64 .. indegree[v] {
+            let u = edge_parent[edge]
+            offsets[u] -= 1
+            targets[offsets[u]] = v
+            edge += 1
+        }
+    }
+    let mut ordered: List[codebase.Edition] = list.with_capacity(count)
+    while let Some(u) = heap.pop(mut ready) {
+        list.push(mut ordered, option.unwrap(map.remove(mut seen, ids[u])))
+        for e in offsets[u] .. offsets[u + 1] {
+            let v = targets[e]
+            indegree[v] -= 1
+            if indegree[v] == 0 {
+                heap.push(mut ready, v)
+            }
+        }
+    }
+
+    if list.len(ordered) != count {
+        for v in 0u64 .. count {
+            if indegree[v] > 0 {
+                return Error(HistoryCycle(ids[v]))
             }
         }
         return Error(HistoryCycle(0))
     }
     Ok(take ordered)
-}
-
-// Keeps `ready` in descending order so `list.pop` yields the smallest EditionId first.
-fn push_ready_desc(mut ready: List[codebase.EditionId], id: codebase.EditionId) {
-    list.push(mut ready, id)
-    let mut at = list.len(ready) - 1
-    while at > 0 && ready[at - 1] < ready[at] {
-        list.swap(mut ready, at - 1, at)
-        at -= 1
-    }
 }
 
 fn collect_dir_tx(
