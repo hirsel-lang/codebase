@@ -1,0 +1,528 @@
+fn run_cli(tasks: Tasks, x: Exec, args: List[String]) -> String waits {
+    let mut argv: List[Bytes] = []
+    for arg in args {
+        list.push(mut argv, raw(arg))
+    }
+    let launch = Launch(
+        program: "codebase",
+        args: take argv,
+        env: [],
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let ran = result.unwrap(std.exec.output(tasks, x, launch, bytes 65536, bytes 65536, Never))
+    let Exited(0) = ran.termination else {
+        fail(result.unwrap(string.from_utf8(clone(ran.stderr.data))))
+    }
+    result.unwrap(string.from_utf8(clone(ran.stdout.data)))
+}
+
+@test
+fn directory_import_survives_reopen(tasks: Tasks, x: Exec, c: Clock) waits {
+    let dir = "import-\(host.mono_ns(c))"
+    let _ = run_cli(tasks, x, ["init", clone(dir), "demo"])
+    let args: List[String] = ["import", clone(dir), "demo", "fixture", "--key", "first"]
+    let imported = run_cli(tasks, x, args)
+    assert(string.starts_with(imported, "edition=2 generation=2 "))
+    assert(run_cli(tasks, x, args) == imported)
+    assert(
+        run_cli(tasks, x, ["ls", clone(dir), "demo"])
+            == "file\t0\tempty\nfile\t4\tnormal\nlink\t9\tsub/link\nexec\t4\tsub/run\n",
+    )
+    for (
+        path,
+        text,
+    ) in [("empty", ""), ("normal", "same"), ("sub/run", "same"), ("sub/link", "../normal")] {
+        assert(run_cli(tasks, x, ["cat", clone(dir), "demo", clone(path)]) == text)
+    }
+}
+
+fn temp(d: Dir) -> Dir waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "editions-")
+    result.unwrap(host.mkdtemp(d, mut name))
+}
+
+fn start(mut db: store.Db) -> Result[(codebase.Schema, codebase.Ref), codebase.Error] waits {
+    let schema = codebase.open_schema(mut db)?
+    let head = initialize(mut db, schema, parse(["init", "db", "p"])?)?
+    Ok((schema, head))
+}
+
+fn import_files(
+    mut db: store.Db,
+    s: codebase.Schema,
+    head: codebase.Ref,
+    take files: List[codebase.ImportFile],
+) -> Result[codebase.Ref, codebase.Error] waits {
+    let request = codebase.ImportTree(
+        project: "p",
+        target: "main",
+        expected: head,
+        files: take files,
+        author: "Ada",
+        message: "Initial sources",
+        request_key: None,
+    )
+    codebase.import_tree(mut db, s, request, codebase.default_limits())
+}
+
+fn save_draft(
+    mut db: store.Db,
+    s: codebase.Schema,
+    head: codebase.Ref,
+    path: String,
+    data: Bytes,
+) -> Result[codebase.Ref, codebase.Error] waits {
+    let limits = codebase.default_limits()
+    let content = codebase.stage_blob(mut db, s, data, limits)?
+    codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            let tip = codebase.open_change(
+                mut tx,
+                s,
+                codebase.OpenChange(
+                    project: "p",
+                    change: "draft",
+                    from: Target("main"),
+                    author: "Ada",
+                    request_key: None,
+                ),
+            )?
+            assert(tip.edition == head.edition)
+            let old = codebase.read_path(tx, s, head.root, path, limits)?
+            let req = codebase.EditChange(
+                project: "p",
+                change: "draft",
+                expected: tip,
+                edits: [
+                    Write(
+                        path: raw(path),
+                        old,
+                        next: File(id: content.id, size: content.size, executable: false),
+                    ),
+                ],
+                author: "Ada",
+                message: "Edit one file",
+                request_key: None,
+            )
+            let Saved(next) = codebase.edit_change(mut tx, s, req, limits)? else {
+                fail("unexpected conflict")
+            }
+            Ok(next)
+        },
+    )
+}
+
+const MANIFEST: String =
+    #|pkg_v1.Package(name: "local/tool", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("src/main.hirsel", "main")], dependencies: [], program: Some(Program(module: Some("main"), grants: Some([]))))
+    #|
+
+const LOCK: String =
+    #|// hirsel.lock: written by hirsel; do not edit.
+    #|pkg_v1.Lock(
+    #|    packages: [
+    #|        ("local/tool@1", LockRow(
+    #|            kind: Member(
+    #|                version: "1.0.0",
+    #|                dir: ".",
+    #|            ),
+    #|            edges: [],
+    #|        )),
+    #|    ],
+    #|)
+    #|
+
+const SOURCE: String =
+    #|pub fn main() -> Result[(), Exit] { Ok(()) }
+    #|@test
+    #|fn example() { assert(true) }
+    #|
+
+fn launch_tree(x: Exec, build: Build) -> Result[Spawned, codebase.Error] waits {
+    let launch = Launch(
+        program: "hirsel",
+        args: clone(build.argv),
+        env: [],
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    Ok(exec.spawn(x, launch) ?=> |_| Failed("cannot launch compiler"))
+}
+
+fn compile_tree(x: Exec, pin: Pin, build: Build) -> Result[Completed, codebase.Error] waits {
+    communicate(pin, launch_tree(x, build)?)
+}
+
+@test
+fn compiler_demands_pinned_content_and_keeps_good_receipts(
+    d: Dir,
+    tasks: Tasks,
+    x: Exec,
+    c: Clock,
+    r: Random,
+) -> Result[(), codebase.Error] waits {
+    let dir = temp(d)
+    let mut db = writer(dir, c, r, tasks)?
+    let (s, first) = start(mut db)?
+    let mut files: List[codebase.ImportFile] = []
+    for (
+        path,
+        data,
+    ) in [("hirsel.hdata", MANIFEST), ("hirsel.lock", LOCK), ("src/main.hirsel", SOURCE)] {
+        let blob = codebase.stage_blob(mut db, s, string.as_bytes(data), codebase.default_limits())?
+        list.push(
+            mut files,
+            codebase.ImportFile(
+                path: clone(path),
+                next: File(id: blob.id, size: blob.size, executable: false),
+            ),
+        )
+    }
+    let good = import_files(mut db, s, first, take files)?
+    store.close(take db) ?=> Store
+    let cache = "compiler-\(host.mono_ns(c))"
+    let args: List[
+        String,
+    ] = ["build", "db", "p", "--json", "--code-store", clone(cache), "-o", "\(cache)-program"]
+    let o = parse(args)?
+    let pin = pinned(dir, c)?
+    let build = prepare(pin, o)?
+    let child = launch_tree(x, build)?
+    let mut again = writer(dir, c, r, tasks)?
+    let schema = codebase.open_schema(mut again)?
+    let draft = save_draft(mut again, schema, good, "src/main.hirsel", b"broken syntax")?
+    let moved = codebase.commit(
+        mut again,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            codebase.revert_target(
+                mut tx,
+                schema,
+                codebase.RevertTarget(
+                    project: "p",
+                    target: "main",
+                    expected: good,
+                    to: first.edition,
+                    author: "Ben",
+                    message: "Back to empty",
+                    request_key: None,
+                ),
+            )
+        },
+    )?
+    assert(moved.root != good.root)
+    store.close(take again) ?=> Store
+    let done = communicate(pin, take child)?
+    if done.status != 0 {
+        fail(result.unwrap(string.from_utf8(clone(done.output))))
+    }
+    assert(done.demand.dirs == 2 && done.demand.files == 3)
+    let payload = inspect(
+        pin,
+        scoped fn(tx: store.Tx) -> Result[u64, codebase.Error] {
+            let Some(
+                Folder(id: src, ..),
+            ) = codebase.read_path(
+                tx,
+                pin.schema,
+                good.root,
+                "src",
+                codebase.default_limits(),
+            )? else {
+                fail("missing src")
+            }
+            Ok(
+                list.len(codebase.read_directory_bytes(tx, pin.schema, good.root)?)
+                    + list.len(codebase.read_directory_bytes(tx, pin.schema, src)?),
+            )
+        },
+    )?
+    assert(
+        done.demand.bytes
+            == payload
+                + string.byte_len(MANIFEST)
+                + string.byte_len(LOCK)
+                + string.byte_len(SOURCE),
+    )
+    let record = receipt(o, build, done)?
+    assert(
+        record.passed
+            && record.output != None
+            && record.lock == Some(std.sha256.hash(string.as_bytes(LOCK))),
+    )
+    let id = save_receipt(dir, c, r, tasks, record)?
+    let warm = compile_tree(x, pin, build)?
+    assert(
+        warm.status == 0
+            && warm.demand.dirs == 0
+            && warm.demand.files == 0
+            && warm.demand.bytes == 0,
+    )
+    let mut changed = clone(args)
+    for arg in ["--change", "draft", "--base-edition", "\(good.edition)"] {
+        list.push(mut changed, clone(arg))
+    }
+    let bad_options = parse(changed)?
+    let newer = pinned(dir, c)?
+    assert(prepare(newer, o)?.head == moved && prepare(pin, o)?.head == good)
+    let bad = prepare(newer, bad_options)?
+    assert(bad.head == draft && bad.base == Some(good.root))
+    assert(result.is_err(receipt(bad_options, bad, done)))
+    let failed = compile_tree(x, newer, bad)?
+    assert(failed.status != 0 && failed.demand.dirs == 2 && failed.demand.files == 1)
+    let mut refused = receipt(bad_options, bad, failed)?
+    assert(!refused.passed)
+    let _ = save_receipt(dir, c, r, tasks, refused)?
+    refused.root = good.root
+    let Error(WrongRoot(..)) = save_receipt(dir, c, r, tasks, refused) else {
+        fail("wrong root recorded")
+    }
+    let final_pin = pinned(dir, c)?
+    inspect(
+        final_pin,
+        scoped fn(tx: store.Tx) -> Result[(), codebase.Error] {
+            let schema = view final_pin.schema
+            let results = codebase.list_receipts_for_edition(tx, schema, draft.edition, 10)?
+            assert(list.len(results) == 1 && !results[0].passed && results[0].root == draft.root)
+            let previous = option.unwrap(
+                codebase.latest_good_receipt(tx, schema, draft.edition, bad.job, 10)?,
+            )
+            assert(
+                previous.id == id
+                    && previous.edition == good.edition
+                    && previous.output == record.output,
+            )
+            Ok(())
+        },
+    )?
+    for command in ["check", "test"] {
+        let mut words: List[
+            String,
+        ] = [
+            clone(command),
+            "db",
+            "p",
+            "--json",
+            "--edition", "\(good.edition)",
+            "--code-store",
+            clone(cache),
+        ]
+        if command == "test" {
+            list.push(mut words, "--exact")
+            list.push(mut words, "local/tool@1/main/example")
+        }
+        let options = parse(words)?
+        let plan = prepare(final_pin, options)?
+        let answer = compile_tree(x, final_pin, plan)?
+        assert(receipt(options, plan, answer)?.passed)
+        if command == "test" {
+            let text = option.unwrap(string.view_utf8(answer.output))
+            assert(string.contains(text, "\"definition\":\"local/tool@1/main/example\""))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn frame_limit_is_checked_before_payload() {
+    let Error(Protocol(Oversize(68157441))) = codebase.decode_header(b"\x01\x01\x00\x10\x04") else {
+        fail("oversize header accepted")
+    }
+    assert(result.unwrap(codebase.decode_header(b"\x02\x00\x00\x10\x04")).payload == 68157440)
+}
+
+const EDIT_PATH: String = "compiler/hirsel-source/syntax_items.hirsel"
+
+fn shape_path(i: u64) -> String {
+    if i == 0 {
+        return clone(EDIT_PATH)
+    }
+    let folder = if i < 45 {
+        "compiler/hirsel-source"
+    } else {
+        let n = (i - 45) % 879
+        if n < 42 {
+            "compiler/package-\(n)"
+        } else {
+            "group-\(n % 22)/package-\(n)"
+        }
+    }
+    let mut path = "\(folder)/unit-\(i)"
+    let length = if i <= 2415 {
+        43u64
+    } else {
+        44u64
+    }
+    while string.byte_len(path) < length - 7 {
+        string.push(mut path, "x")
+    }
+    string.push(mut path, ".hirsel")
+    path
+}
+
+fn directory_count(db: store.Db) -> Result[u64, codebase.Error] waits {
+    let table: store.Table[
+        codebase.Digest,
+        Bytes,
+    ] = store.snapshot_table(
+        store.snapshot(db),
+        "codebase.directories",
+        std.codec.key_of(),
+        std.codec.of(),
+    )
+        ?=> Store
+    codebase.look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[u64, codebase.Error] {
+            Ok(store.count(tx, table, Unbounded, Unbounded) ?=> Store)
+        },
+    )
+}
+
+type Folder {
+    path: String,
+    id: codebase.Digest,
+    summary: source_tree.directory.Summary,
+}
+
+fn audit_tree(
+    tx: store.Tx,
+    s: codebase.Schema,
+    head: codebase.Ref,
+    edited: bool,
+) -> Result[Map[String, codebase.Digest], codebase.Error] {
+    let limits = codebase.default_limits()
+    let ed = codebase.read_edition(tx, s, head.edition)?
+    assert(ed.root == head.root && ed.summary.leaves == 10690 && ed.summary.path_bytes == 467943)
+    assert(ed.summary.path_bytes + 64 * ed.summary.leaves == 1152103)
+    let mut todo: List[Folder] = [Folder(path: "", id: head.root, summary: ed.summary)]
+    let mut dirs: Map[String, codebase.Digest] = map.new()
+    let mut leaves: Map[String, source_tree.directory.Entry] = map.new()
+    let mut checked: Map[codebase.Digest, u64] = map.new()
+    let mut executables = 0u64
+    let mut links = 0u64
+    while let Some(folder) = list.pop(mut todo) {
+        let node = codebase.read_directory(tx, s, folder.id, limits)?
+        assert(source_tree.directory.summary(node) == folder.summary)
+        let rows = source_tree.directory.entries(node)
+        match folder.path {
+            "" => assert(list.len(rows) == 23),
+            "compiler" => assert(list.len(rows) == 43),
+            "compiler/hirsel-source" => assert(list.len(rows) == 45),
+            _ => {},
+        }
+        map.insert(mut dirs, clone(folder.path), folder.id)
+        for (name, entry) in rows {
+            let component = result.unwrap(string.from_utf8(clone(name)))
+            let path = if folder.path == "" {
+                clone(component)
+            } else {
+                "\(folder.path)/\(component)"
+            }
+            match entry {
+                Folder(id: id, summary: summary) => list.push(mut todo, Folder(path, id, summary)),
+                Leaf(kind: kind, id: id, size: size) => {
+                    if let Executable = kind {
+                        executables += 1
+                    }
+                    if let Link = kind {
+                        links += 1
+                    }
+                    if !map.contains(checked, id) {
+                        let data = codebase.read_blob_bytes(tx, s, id, limits)?
+                        assert(std.sha256.hash(data) == id)
+                        map.insert(mut checked, id, list.len(data))
+                    }
+                    assert(option.copied(map.get(checked, id)) == Some(size))
+                    map.insert(mut leaves, take path, entry)
+                },
+            }
+        }
+    }
+    assert(map.len(dirs) == 904 && map.len(leaves) == 10690 && executables == 168 && links == 6)
+    for i in 0u64 .. 10690 {
+        let path = shape_path(i)
+        let kind: source_tree.directory.Kind = if i > 0 && i <= 168 {
+            Executable
+        } else if i > 168 && i <= 174 {
+            Link
+        } else {
+            Regular
+        }
+        let text = if i == 0 && edited {
+            "B"
+        } else if let Link = kind {
+            "target"
+        } else {
+            "A"
+        }
+        let expected: source_tree.directory.Entry = Leaf(
+            kind,
+            id: std.sha256.hash(string.as_bytes(text)),
+            size: string.byte_len(text),
+        )
+        assert(option.copied(map.get(leaves, path)) == Some(expected))
+    }
+    Ok(take dirs)
+}
+
+@test
+fn one_byte_changes_three_of_904_directories(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), codebase.Error] waits {
+    let dir = temp(d)
+    let mut db = writer(dir, c, r, tasks)?
+    let (schema, start_ref) = start(mut db)?
+    let limits = codebase.default_limits()
+    let file = codebase.stage_blob(mut db, schema, b"A", limits)?
+    let _ = codebase.stage_link(mut db, schema, b"target", limits)?
+    let mut files: List[codebase.ImportFile] = list.with_capacity(10690)
+    for i in 0u64 .. 10690 {
+        let next: source_tree.tree.Next = if i > 168 && i <= 174 {
+            Link(target: raw("target"))
+        } else {
+            File(id: file.id, size: file.size, executable: i > 0 && i <= 168)
+        }
+        list.push(mut files, codebase.ImportFile(path: shape_path(i), next: take next))
+    }
+    let original = import_files(mut db, schema, start_ref, take files)?
+    let count = directory_count(db)?
+    assert(count == 905)
+    let edited = save_draft(mut db, schema, original, EDIT_PATH, b"B")?
+    assert(directory_count(db)? == count + 3)
+    store.close(take db) ?=> Store
+    let mut again = writer(dir, c, r, tasks)?
+    let s = codebase.open_schema(mut again)?
+    assert(directory_count(again)? == count + 3)
+    codebase.look(
+        again,
+        scoped fn(tx: store.Tx) -> Result[(), codebase.Error] {
+            assert(codebase.resolve_target(tx, s, "p", "main")? == original)
+            assert(codebase.read_change(tx, s, "p", "draft")?.tip == edited)
+            let diff = codebase.diff_roots(tx, s, original.root, edited.root, limits)?
+            assert(list.len(diff) == 1 && diff[0].path == string.as_bytes(EDIT_PATH))
+            let before = audit_tree(tx, s, original, false)?
+            let after = audit_tree(tx, s, edited, true)?
+            let mut changed = 0u64
+            for (path, id) in before {
+                let Some(other) = map.get(after, path) else {
+                    fail("lost directory \(path)")
+                }
+                if id != other {
+                    assert(path == "" || path == "compiler" || path == "compiler/hirsel-source")
+                    changed += 1
+                }
+            }
+            assert(changed == 3)
+            Ok(())
+        },
+    )?
+    store.close(take again) ?=> Store
+    Ok(())
+}

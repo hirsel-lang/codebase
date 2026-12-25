@@ -1,0 +1,674 @@
+const USAGE: String =
+    #|codebase COMMAND STORE PROJECT [ARGS] [OPTIONS]
+    #|  init | import DIR | ls | cat PATH | log | diff LEFT RIGHT | receipts --edition N
+    #|  branch CHANGE | edit CHANGE | propose CHANGE | review PROPOSAL | land PROPOSAL
+    #|  rebase CHANGE | resolve CONFLICT | revert --target NAME --to-edition N
+    #|  check | build | test [--member PATH] [--base-edition N] [--json]
+    #|Select with --target NAME (default main), --edition N or --change NAME.
+    #|Guard updates with --expected-edition N --expected-gen G.
+    #|Edits take --put PATH FILE, --put-exec PATH FILE, --link PATH TARGET, --rm PATH or --mv FROM TO.
+
+type Operation {
+    flag: String,
+    path: String,
+    value: String,
+}
+
+type Options {
+    command: String,
+    store_path: String,
+    project: String,
+    arg: String,
+    right: String,
+    values: Map[String, String],
+    operations: List[Operation],
+}
+
+fn has(o: Options, flag: String) -> bool {
+    map.contains(o.values, flag)
+}
+
+fn optional(o: Options, flag: String) -> Option[String] {
+    if let Some(value) = map.get(o.values, flag) {
+        return Some(clone(value))
+    }
+    None
+}
+
+fn value(o: Options, flag: String, fallback: String) -> String {
+    option.unwrap_or(optional(o, flag), clone(fallback))
+}
+
+fn number(text: String) -> Result[u64, codebase.Error] {
+    let n: u64 = int.parse_uint(text, 10) ?=> |_| Failed("expected a number, got '\(text)'")
+    Ok(n)
+}
+
+fn required(o: Options, flag: String) -> Result[u64, codebase.Error] {
+    let Some(text) = map.get(o.values, flag) else {
+        return Error(Failed("missing \(flag)"))
+    }
+    number(text)
+}
+
+fn allowed(command: String) -> Result[String, codebase.Error] {
+    let select = " --target --edition --change "
+    let update = " --expected-edition --expected-gen --author --key "
+    let compiler = "\(select)--member --base-edition --hirsel-bin --code-store --package-store --json --report-phases --frozen --toolchain --profile "
+    match command {
+        "init" => Ok(" --target --author "),
+        "import" => Ok(" --target --author --message --key "),
+        "ls" => Ok("\(select)--after --limit "),
+        "cat" => Ok(select),
+        "log" => Ok("\(select)--limit "),
+        "diff" => Ok(""),
+        "branch" => Ok(" --base-edition --target --author --description --key "),
+        "edit" | "resolve" => Ok("\(update)--message --put --put-exec --link --rm --mv "),
+        "propose" => Ok("\(update)--summary --target "),
+        "review" => Ok(" --reviewer --approve --reject --note "),
+        "land" => Ok("\(update)--message "),
+        "revert" => Ok("\(update)--target --message --to-edition "),
+        "rebase" => Ok("\(update)--target --message "),
+        "receipts" => Ok(" --edition "),
+        "check" => Ok(compiler),
+        "build" => Ok("\(compiler)--release --target-triple -o --emit "),
+        "test" => Ok("\(compiler)--release --target-triple --all --exact "),
+        _ => Error(Failed("unknown command '\(command)'")),
+    }
+}
+
+fn parse(words: List[String]) -> Result[Options, codebase.Error] {
+    if list.len(words) < 3 {
+        return Error(Failed(clone(USAGE)))
+    }
+    let command = view words[0]
+    let flags = allowed(command)?
+    let mut at = match command {
+        "import"
+            | "cat"
+            | "branch"
+            | "edit"
+            | "propose"
+            | "review"
+            | "land"
+            | "rebase"
+            | "resolve" => 4u64,
+        "diff" => 5u64,
+        _ => 3u64,
+    }
+    if list.len(words) < at {
+        return Error(Failed("missing argument for \(command)"))
+    }
+    let mut o = Options(
+        command: clone(command),
+        store_path: clone(words[1]),
+        project: clone(words[2]),
+        arg: if at > 3 {
+            clone(words[3])
+        } else {
+            ""
+        },
+        right: if at > 4 {
+            clone(words[4])
+        } else {
+            ""
+        },
+        values: map.new(),
+        operations: [],
+    )
+    while at < list.len(words) {
+        let flag = view words[at]
+        at += 1
+        if !string.contains(flags, " \(flag) ") || string.contains(flag, " ") || has(o, flag) {
+            return Error(Failed("unexpected argument '\(flag)' for \(command)"))
+        }
+        let count = match flag {
+            "--put" | "--put-exec" | "--link" | "--mv" => 2u64,
+            "--approve"
+                | "--reject"
+                | "--release"
+                | "--all"
+                | "--frozen"
+                | "--json"
+                | "--report-phases" => 0u64,
+            _ => 1u64,
+        }
+        if at + count > list.len(words) {
+            return Error(Failed("missing argument for \(flag)"))
+        }
+        if count == 2 || flag == "--rm" {
+            list.push(
+                mut o.operations,
+                Operation(
+                    flag: clone(flag),
+                    path: clone(words[at]),
+                    value: if count == 2 {
+                        clone(words[at + 1])
+                    } else {
+                        ""
+                    },
+                ),
+            )
+        } else {
+            map.insert(
+                mut o.values,
+                clone(flag),
+                if count == 0 {
+                    ""
+                } else {
+                    clone(words[at])
+                },
+            )
+        }
+        at += count
+    }
+    if (has(o, "--edition") && (has(o, "--target") || has(o, "--change")))
+        || (has(o, "--change") && has(o, "--target"))
+        || (has(o, "--all") && has(o, "--exact"))
+        || (has(o, "-o") && has(o, "--emit")) {
+        return Error(Failed("incompatible options for \(command)"))
+    }
+    if command == "review" && (!has(o, "--reviewer") || has(o, "--approve") == has(o, "--reject")) {
+        return Error(Failed("review requires --reviewer NAME and either --approve or --reject"))
+    }
+    if (command == "edit" || command == "resolve") && list.is_empty(o.operations) {
+        return Error(Failed("at least one edit is required"))
+    }
+    if command == "revert" && !has(o, "--target") {
+        return Error(Failed("missing --target"))
+    }
+    Ok(take o)
+}
+
+fn edition(
+    tx: store.Tx,
+    s: codebase.Schema,
+    project: String,
+    id: u64,
+) -> Result[codebase.Edition, codebase.Error] {
+    let ed = codebase.read_edition(tx, s, id)?
+    if ed.project != project {
+        return Error(Foreign(id))
+    }
+    Ok(take ed)
+}
+
+fn selected(tx: store.Tx, s: codebase.Schema, o: Options) -> Result[codebase.Ref, codebase.Error] {
+    if has(o, "--edition") {
+        let ed = edition(tx, s, o.project, required(o, "--edition")?)?
+        return Ok(codebase.Ref(edition: ed.id, root: ed.root, generation: 0))
+    }
+    if let Some(change) = optional(o, "--change") {
+        return Ok(codebase.read_change(tx, s, o.project, change)?.tip)
+    }
+    codebase.resolve_target(tx, s, o.project, value(o, "--target", "main"))
+}
+
+fn expected(tx: store.Tx, s: codebase.Schema, o: Options) -> Result[codebase.Ref, codebase.Error] {
+    let ed = edition(tx, s, o.project, required(o, "--expected-edition")?)?
+    Ok(codebase.Ref(edition: ed.id, root: ed.root, generation: required(o, "--expected-gen")?))
+}
+
+fn describe(head: codebase.Ref) -> String {
+    "edition=\(head.edition) generation=\(head.generation) root=\(std.digest.to_hex(head.root))"
+}
+
+fn raw(text: String) -> Bytes {
+    clone(string.as_bytes(text))
+}
+
+fn read_command(tx: store.Tx, s: codebase.Schema, o: Options) -> Result[Bytes, codebase.Error] {
+    let limits = codebase.default_limits()
+    let mut out = string.new()
+    if o.command == "diff" {
+        let left = edition(tx, s, o.project, number(o.arg)?)?
+        let right = edition(tx, s, o.project, number(o.right)?)?
+        for diff in codebase.diff_roots(tx, s, left.root, right.root, limits)? {
+            let path = result.unwrap(string.from_utf8(clone(diff.path)))
+            let kind = if diff.left == None {
+                "A"
+            } else if diff.right == None {
+                "D"
+            } else {
+                "M"
+            }
+            string.push(mut out, "\(kind)\t\(path)\n")
+        }
+        return Ok(raw(out))
+    }
+    if o.command == "receipts" {
+        let ed = edition(tx, s, o.project, required(o, "--edition")?)?
+        for receipt in codebase.list_receipts_for_edition(tx, s, ed.id, 18446744073709551615)? {
+            let job = view receipt.job
+            string.push(
+                mut out, "receipt=\(receipt.id) edition=\(ed.id) root=\(std.digest.to_hex(ed.root)) command=\(job.command) member=\(job.member) profile=\(job.profile) platform=\(job.platform) toolchain=\(receipt.toolchain) passed=\(receipt.passed)\n",
+            )
+            if !string.is_empty(receipt.diagnostics) {
+                string.push(mut out, "\(receipt.diagnostics)\n")
+            }
+        }
+        return Ok(raw(out))
+    }
+    let head = selected(tx, s, o)?
+    if o.command == "cat" {
+        let Some(Leaf(id: id, ..)) = codebase.read_path(tx, s, head.root, o.arg, limits)? else {
+            return Error(InvalidPath(clone(o.arg)))
+        }
+        return codebase.read_blob_bytes(tx, s, id, limits)
+    }
+    let limit = number(value(o, "--limit", "100"))?
+    if limit == 0 {
+        return Error(ZeroLimit)
+    }
+    if o.command == "ls" {
+        let page = codebase.list_tree_page(tx, s, head.root, optional(o, "--after"), limit, limits)?
+        for (path, entry) in page.entries {
+            let Leaf(kind: kind, size: size, ..) = entry else {
+                return Error(InvalidPath(clone(path)))
+            }
+            let mode = match kind {
+                Regular => "file",
+                Executable => "exec",
+                Link => "link"
+            }
+            string.push(mut out, "\(mode)\t\(size)\t\(path)\n")
+        }
+    } else {
+        if head.generation != 0 {
+            string.push(mut out, "\(describe(head))\n")
+        }
+        for ed in codebase.walk_history(tx, s, head.edition, limit)? {
+            string.push(
+                mut out, "\(ed.id)\t\(std.digest.to_hex(ed.root))\t\(ed.author)\t\(ed.message)\n",
+            )
+        }
+    }
+    Ok(raw(out))
+}
+
+fn initialize(
+    mut db: store.Db,
+    s: codebase.Schema,
+    o: Options,
+) -> Result[codebase.Ref, codebase.Error] waits {
+    let request = codebase.CreateProject(
+        project: clone(o.project),
+        target: value(o, "--target", "main"),
+        author: value(o, "--author", "local"),
+        message: "Initial edition",
+        request_key: None,
+    )
+    codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            codebase.create_project(mut tx, s, request)
+        },
+    )
+}
+
+fn update(
+    mut tx: store.Tx,
+    s: codebase.Schema,
+    o: Options,
+    staged: List[source_tree.tree.Next],
+) -> Result[String, codebase.Error] {
+    let author = value(o, "--author", "local")
+    let target = value(o, "--target", "main")
+    let message = value(o, "--message", o.command)
+    let request_key = optional(o, "--key")
+    let limits = codebase.default_limits()
+    if o.command == "branch" {
+        let from: codebase.ChangeStart = if has(o, "--base-edition") {
+            At(required(o, "--base-edition")?)
+        } else {
+            Target(target)
+        }
+        let head = codebase.open_change(
+            mut tx,
+            s,
+            codebase.OpenChange(
+                project: clone(o.project),
+                change: clone(o.arg),
+                from,
+                author,
+                request_key,
+            ),
+        )?
+        if let Some(description) = optional(o, "--description") {
+            return Ok("\(describe(head)) description=\(description)")
+        }
+        return Ok(describe(head))
+    }
+    if o.command == "review" {
+        let proposal = codebase.read_proposal(tx, s, number(o.arg)?)?
+        let verdict: codebase.Verdict = if has(o, "--approve") {
+            Approve
+        } else {
+            Reject
+        }
+        let n = codebase.review_proposal(
+            mut tx,
+            s,
+            codebase.ReviewProposal(
+                project: clone(o.project),
+                proposal: proposal.id,
+                edition: proposal.edition,
+                reviewer: value(o, "--reviewer", ""),
+                verdict,
+                note: value(o, "--note", ""),
+                request_key,
+            ),
+        )?
+        return Ok("proposal=\(proposal.id) edition=\(proposal.edition) reviews=\(n)")
+    }
+    let guard = expected(tx, s, o)?
+    match o.command {
+        "propose" => {
+            let id = codebase.propose_change(
+                mut tx,
+                s,
+                codebase.ProposeChange(
+                    project: clone(o.project),
+                    change: clone(o.arg),
+                    expected: guard,
+                    target,
+                    author,
+                    message: value(o, "--summary", ""),
+                    request_key,
+                ),
+            )?
+            let proposal = codebase.read_proposal(tx, s, id)?
+            Ok("proposal=\(id) target=\(proposal.target) \(describe(proposal.observed))")
+        },
+        "revert" => Ok(describe(
+            codebase.revert_target(
+                mut tx,
+                s,
+                codebase.RevertTarget(
+                    project: clone(o.project),
+                    target,
+                    expected: guard,
+                    to: required(o, "--to-edition")?,
+                    author,
+                    message,
+                    request_key,
+                ),
+            )?,
+        )),
+        "rebase" => match codebase.rebase_change(
+            mut tx,
+            s,
+            codebase.RebaseChange(
+                project: clone(o.project),
+                change: clone(o.arg),
+                expected: guard,
+                target,
+                author,
+                message,
+                request_key,
+            ),
+            limits,
+        )? {
+            Rebased(head) => Ok(describe(head)),
+            Conflicted(id) => conflict_text(tx, s, id),
+        },
+        "land" => match codebase.land_proposal(
+            mut tx,
+            s,
+            codebase.LandProposal(
+                project: clone(o.project),
+                proposal: number(o.arg)?,
+                expected: Some(guard),
+                author,
+                message,
+                request_key,
+            ),
+            limits,
+        )? {
+            Landed(head) => Ok(describe(head)),
+            Conflicted(id) => conflict_text(tx, s, id),
+        },
+        "edit" | "resolve" => {
+            let mut base = guard.root
+            let mut clashes: Map[String, bool] = map.new()
+            if o.command == "resolve" {
+                let conflict = codebase.read_conflict(tx, s, number(o.arg)?)?
+                if conflict.project != o.project {
+                    return Error(NoConflict(conflict.id))
+                }
+                let tip = codebase.read_change(tx, s, o.project, conflict.change)?.tip
+                if tip != guard && conflict.resolved == None {
+                    return Error(StaleRef(current: tip))
+                }
+                base = conflict.draft_root
+                for clash in conflict.clashes {
+                    map.insert(mut clashes, clone(clash.path), true)
+                }
+            }
+            let mut choices: List[codebase.Choice] = []
+            let mut edits: List[source_tree.tree.Change] = []
+            for i in 0u64 .. list.len(o.operations) {
+                let op = view o.operations[i]
+                let old = codebase.read_path(tx, s, base, op.path, limits)?
+                if op.flag == "--mv" {
+                    let Some(entry) = old else {
+                        return Error(InvalidPath(clone(op.path)))
+                    }
+                    for path in [clone(op.path), clone(op.value)] {
+                        if map.contains(clashes, path) {
+                            list.push(mut choices, codebase.Choice(path: clone(path), settle: Ours))
+                        }
+                    }
+                    list.push(
+                        mut edits,
+                        Move(
+                            from: raw(op.path),
+                            entry,
+                            to: raw(op.value),
+                            old: codebase.read_path(tx, s, base, op.value, limits)?,
+                        ),
+                    )
+                } else if map.contains(clashes, op.path) {
+                    list.push(
+                        mut choices,
+                        codebase.Choice(path: clone(op.path), settle: Put(clone(staged[i]))),
+                    )
+                } else {
+                    list.push(mut edits, Write(path: raw(op.path), old, next: clone(staged[i])))
+                }
+            }
+            if o.command == "resolve" {
+                return Ok(describe(
+                    codebase.resolve_conflict(
+                        mut tx,
+                        s,
+                        codebase.ResolveConflict(
+                            project: clone(o.project),
+                            conflict: number(o.arg)?,
+                            choices,
+                            edits,
+                            author,
+                            message,
+                            request_key,
+                        ),
+                        limits,
+                    )?,
+                ))
+            }
+            match codebase.edit_change(
+                mut tx,
+                s,
+                codebase.EditChange(
+                    project: clone(o.project),
+                    change: clone(o.arg),
+                    expected: guard,
+                    edits,
+                    author,
+                    message,
+                    request_key,
+                ),
+                limits,
+            )? {
+                Saved(head) => Ok(describe(head)),
+                Stale(id) => conflict_text(tx, s, id),
+            }
+        },
+        _ => Error(Failed("unknown update")),
+    }
+}
+
+fn conflict_text(tx: store.Tx, s: codebase.Schema, id: u64) -> Result[String, codebase.Error] {
+    let conflict = codebase.read_conflict(tx, s, id)?
+    let change = codebase.read_change(tx, s, conflict.project, conflict.change)?
+    let mut text = "conflict=\(id) change=\(change.name) \(describe(change.tip))"
+    for clash in conflict.clashes {
+        string.push(mut text, "\n\(clash.path)")
+    }
+    Ok(take text)
+}
+
+fn writer(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[store.Db, codebase.Error] waits {
+    let opening = store.writer_opening(Directory, 536870912, store.default_settings())
+    Ok(store.open(tasks, d, c, r, opening) ?=> Store)
+}
+
+fn modify(mut db: store.Db, d: Dir, o: Options) -> Result[String, codebase.Error] waits {
+    let s = codebase.open_schema(mut db)?
+    if o.command == "init" {
+        return Ok(describe(initialize(mut db, s, o)?))
+    }
+    if o.command == "import" {
+        return Ok(describe(import_dir(mut db, s, d, o)?))
+    }
+    let mut staged: List[source_tree.tree.Next] = []
+    for op in o.operations {
+        let next: source_tree.tree.Next = match op.flag {
+            "--put"
+                | "--put-exec" => stage_file(
+                mut db,
+                s,
+                d,
+                op.value,
+                Some(op.flag == "--put-exec"),
+            )?,
+            "--link" => stage_link(mut db, s, raw(op.value))?,
+            _ => Remove,
+        }
+        list.push(mut staged, take next)
+    }
+    codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[String, codebase.Error] {
+            update(mut tx, s, o, staged)
+        },
+    )
+}
+
+fn run(
+    o: Options,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    h: HostExec,
+    out: Stdout,
+) -> Result[u8, codebase.Error] waits {
+    let dir = if o.command == "init" {
+        std.dir.create_dir_all(d, o.store_path) ?=> |_| Failed("cannot create \(o.store_path)")
+    } else {
+        std.dir.narrow(d, o.store_path) ?=> |_| Failed("cannot open \(o.store_path)")
+    }
+    match o.command {
+        "check" | "build" | "test" => compile(dir, c, r, tasks, h, out, o),
+        "ls" | "cat" | "log" | "diff" | "receipts" => {
+            let pin = pinned(dir, c)?
+            let data = inspect(
+                pin,
+                scoped fn(tx: store.Tx) -> Result[Bytes, codebase.Error] {
+                    read_command(tx, pin.schema, o)
+                },
+            )?
+            stdout.write_bytes(out, data) ?=> |_| Failed("cannot write output")
+            Ok(0)
+        },
+        _ => {
+            let mut db = writer(dir, c, r, tasks)?
+            let answer = modify(mut db, d, o)
+            store.close(take db) ?=> Store
+            let text = answer?
+            stdout.write_line(out, text) ?=> |_| Failed("cannot write output")
+            Ok(
+                if string.starts_with(text, "conflict=") {
+                    3
+                } else {
+                    0
+                },
+            )
+        },
+    }
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    h: HostExec,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mut words: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut words, clone(option.unwrap(args.get(argv, i))))
+    }
+    if words == ["--help"] {
+        let _ = stdout.write_line(out, USAGE)
+        return Ok(())
+    }
+    let o = match parse(words) {
+        Ok(take parsed) => take parsed,
+        Error(Failed(why)) => {
+            let _ = stderr.write_line(err, why)
+            return Error(Exit(status: 2))
+        },
+        Error(_) => return Error(Exit(status: 2)),
+    }
+    match run(o, d, c, r, tasks, h, out) {
+        Ok(0) => Ok(()),
+        Ok(status) => Error(Exit(status)),
+        Error(why) => {
+            let detail = match why {
+                Failed(text) => clone(text),
+                StaleRef(current: head) => "stale reference, current \(describe(head))",
+                NoProject(p) => "unknown project \(p)",
+                NoTarget(t) => "unknown target \(t)",
+                NoChange(name) => "unknown change \(name)",
+                NoEdition(id) => "unknown edition \(id)",
+                NoProposal(id) => "unknown proposal \(id)",
+                NoConflict(id) => "unknown conflict \(id)",
+                Foreign(id) => "edition \(id) belongs to another project",
+                Exists(name) => "already exists: \(name)",
+                InvalidPath(path) => "invalid or missing path: \(path)",
+                InvalidName(name) => "invalid name: \(name)",
+                KeyReused(key) => "retry key already used: \(key)",
+                Unresolved(path: path) => "missing or duplicate choice for \(path)",
+                Tree(_) => "tree refused the edits or exceeded a limit",
+                Store(_) => "Store operation failed",
+                Protocol(_) => "invalid compiler frame",
+                ZeroLimit => "--limit must be positive",
+                ObsoleteProposal(id) => "proposal \(id) predates a revert",
+                ProposalClosed(id) => "proposal \(id) is closed",
+                NothingToLand(id) => "edition \(id) is already in the target history",
+                NotInHistory(id) => "edition \(id) is outside the target history",
+                ConflictClosed(id) => "conflict \(id) is already resolved",
+                TooLarge(size: size, limit: limit, ..) => "size \(size) exceeds limit \(limit)",
+                InvalidLink(_) => "invalid link target",
+                OutOfTime => "transaction timed out",
+                _ => "request refused",
+            }
+            let _ = stderr.write_line(err, "codebase: \(detail)")
+            Error(Exit(status: 1))
+        },
+    }
+}

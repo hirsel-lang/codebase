@@ -1,0 +1,59 @@
+pkg_v1.Package(
+    name: "hirsel.ai/codebase_cli",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [
+        ("main.hirsel", "main"),
+        ("import_dir.hirsel", "main"),
+        ("compiler_client.hirsel", "main"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        (
+            "codebase",
+            Path(package: "hirsel.ai/codebase", major: 0, path: "../core", authority: [Dir, Clock]),
+        ),
+        (
+            "source_tree",
+            Published(
+                package: "hirsel.ai/source_tree",
+                major: 1,
+                root: "sha256:9057d907e3288c55a5cd0bfae798dd7408fe47650a1c7c0a6d4db400b86c6891",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/git",
+                    rev: "554fbcfde9564cc2a99d84cd70a3d837253dee4a",
+                    dir: Some("source_tree"),
+                ),
+                authority: [],
+            ),
+        ),
+    ],
+    program: Some(Program(
+        module: Some("main"),
+        grants: Some([
+            HostExec,
+            Clock,
+            Random,
+            Tasks,
+            DirView(path: ".", read_only: false, rights: [ReadLinkData, ClassifyExecutable]),
+            Args,
+            Stdout,
+            Stderr,
+        ]),
+    )),
+    tests: Some(Tests(
+        sources: [("laws.hirsel", "main")],
+        grants: [
+            Exec(policy: "compiler.hdata", profiles: ["hirsel", "codebase"]),
+            Clock,
+            Random,
+            Tasks,
+            Dir("."),
+        ],
+        runs: [],
+        root_limit: Some(2147483648),
+    )),
+    build: Some(Build(root_limit: Some(2147483648))),
+)

@@ -1,0 +1,148 @@
+fn stage_file(
+    mut db: store.Db,
+    s: codebase.Schema,
+    d: Dir,
+    path: String,
+    mode: Option[bool],
+) -> Result[source_tree.tree.Next, codebase.Error] waits {
+    let limits = codebase.default_limits()
+    let mut f = std.dir.open_regular_at(d, string.as_bytes(path))
+        ?=> |_| Failed("cannot open regular file '\(path)'")
+    let executable = match mode {
+        Some(flag) => flag,
+        None => std.dir.classify_executable(mut f) ?=> |_| Failed("cannot read mode of '\(path)'"),
+    }
+    let size = (std.file.stat(mut f) ?=> |_| Failed("cannot stat '\(path)'")).size
+    if size > limits.tree.file {
+        return Error(TooLarge(what: FileBytes, size, limit: limits.tree.file))
+    }
+    let mut data: Bytes = list.with_capacity(size + 1)
+    while list.len(data) <= size {
+        let n = std.file.read_into(mut f, mut data) ?=> |_| Failed("cannot read '\(path)'")
+        if n == 0 {
+            break
+        }
+    }
+    if list.len(data) != size {
+        return Error(Failed("size changed while reading '\(path)'"))
+    }
+    let blob = codebase.stage_blob(mut db, s, data, limits)?
+    Ok(File(id: blob.id, size: blob.size, executable))
+}
+
+fn stage_link(
+    mut db: store.Db,
+    s: codebase.Schema,
+    take target: Bytes,
+) -> Result[source_tree.tree.Next, codebase.Error] waits {
+    let _ = codebase.stage_link(mut db, s, target, codebase.default_limits())?
+    Ok(Link(target: take target))
+}
+
+fn link_bytes(d: Dir, path: String) -> Result[Bytes, codebase.Error] waits {
+    let parent = match std.path.parent(path) {
+        Some(p) => std.dir.narrow(d, p) ?=> |_| Failed("cannot open '\(p)'"),
+        None => d,
+    }
+    let name = std.dir.component(raw(std.path.name(path))) ?=> |_| InvalidPath(clone(path))
+    let mut data: Bytes = list.with_capacity(codebase.default_limits().tree.link + 1)
+    let _ = std.dir.read_link(parent, name, mut data) ?=> |_| Failed("cannot read link '\(path)'")
+    Ok(take data)
+}
+
+fn import_dir(
+    mut db: store.Db,
+    s: codebase.Schema,
+    d: Dir,
+    o: Options,
+) -> Result[codebase.Ref, codebase.Error] waits {
+    if o.arg == o.store_path || string.starts_with(o.arg, "\(o.store_path)/") {
+        return Error(Failed("the source directory must be outside the Store"))
+    }
+    let source = if o.arg == "." {
+        d
+    } else {
+        std.dir.narrow(d, o.arg) ?=> |_| Failed("cannot open source directory '\(o.arg)'")
+    }
+    let head = codebase.look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            selected(tx, s, o)
+        },
+    )?
+    let mut walk = std.dir.walk(source, None)
+    let mut files: List[codebase.ImportFile] = []
+    let mut charge = 0u64
+    let limits = codebase.default_limits()
+    while let Some(entry) = std.dir.next(mut walk) ?=> |e| Failed("cannot list '\(e.path)'") {
+        let path = view entry.name
+        let full = if o.arg == "." {
+            clone(path)
+        } else {
+            "\(o.arg)/\(path)"
+        }
+        if std.path.name(path) == ".git" || full == o.store_path {
+            std.dir.skip(mut walk)
+            continue
+        }
+        let next = match entry.kind {
+            Directory => continue,
+            File => stage_file(mut db, s, source, path, None)?,
+            Symlink => stage_link(mut db, s, link_bytes(source, path)?)?,
+            Other => return Error(Failed("unsupported file type at '\(path)'")),
+        }
+        charge += string.byte_len(path) + 64
+        if charge > limits.tree.charge {
+            return Error(Tree(TooLarge(TreeCharge)))
+        }
+        list.push(mut files, codebase.ImportFile(path: clone(path), next: take next))
+    }
+    let mut request = codebase.ImportTree(
+        project: clone(o.project),
+        target: value(o, "--target", "main"),
+        expected: head,
+        files: take files,
+        author: value(o, "--author", "local"),
+        message: value(o, "--message", "Import"),
+        request_key: optional(o, "--key"),
+    )
+    match codebase.import_tree(mut db, s, request, limits) {
+        Error(KeyReused(key)) => {
+            // The core includes the pre-import head in the retry fingerprint. Only a
+            // previously used key permits replay against an earlier target generation.
+            let mut cursor = head
+            while cursor.generation > 1 {
+                let (
+                    prior,
+                    candidate,
+                ) = codebase.look(
+                    db,
+                    scoped fn(tx: store.Tx) -> Result[(codebase.Ref, bool), codebase.Error] {
+                        let current = edition(tx, s, o.project, cursor.edition)?
+                        let parent = edition(tx, s, o.project, current.parents[0])?
+                        Ok((
+                            codebase.Ref(
+                                edition: parent.id,
+                                root: parent.root,
+                                generation: cursor.generation - 1,
+                            ),
+                            current.author == request.author
+                                && current.message == request.message
+                                && current.summary.leaves == list.len(request.files),
+                        ))
+                    },
+                )?
+                if candidate {
+                    request.expected = prior
+                    match codebase.import_tree(mut db, s, request, limits) {
+                        Error(KeyReused(_)) => {},
+                        take answer => return take answer,
+                    }
+                }
+                cursor = prior
+            }
+            Error(KeyReused(clone(key)))
+        },
+        take answer => take answer,
+    }
+}

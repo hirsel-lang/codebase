@@ -1,21 +1,117 @@
 # Codebase
 
-Codebase is a standalone Hirsel library for teams to work on a shared project. The project keeps its own history in Store. Git is optional.
+Codebase keeps a team's source, drafts, reviews and compiler results in Hirsel Store. A target such as `main` points to an immutable edition. Each contributor can branch from that edition and save work, including a draft that fails to compile. A proposal freezes the edition for review. Later edits leave that proposal intact.
 
-## How a team works
+| Workspace member | Package | Purpose |
+| --- | --- | --- |
+| [core](core/) | `hirsel.ai/codebase` | Store schema, content, guarded updates, history, receipts and the compiler protocol |
+| [cli](cli/) | `hirsel.ai/codebase_cli` | Local team workflow and checkout-free `check`, `build` and `test` |
+| [export](export/README.md) | `hirsel.ai/codebase_export` | Optional one-way export of accepted history to a local Git repository |
 
-Suppose Ada and Ben both start changes from the same edition of `main`.
+The native workflow needs no Git repository. Files and directories use the shared `hirsel.ai/source_tree` format. See the [API](docs/api.md) and [architecture](docs/architecture.md) for the library contracts.
 
-1. Ada saves an unfinished function. Ben can keep building the earlier edition. Ada can close her editor and recover her draft later, including its errors.
-2. Ada fixes the function and proposes the exact edition she tested. Reviewers see that edition even if she keeps editing.
-3. Ben lands a change first. Ada's proposal still describes the old target. She merges the two changes and tests the combined result. Conflicts preserve the base and both sides.
-4. An accepted proposal advances `main` once. If a reply is lost, the caller can recover the outcome without creating a second landing.
-5. A team that needs Git can export the accepted history to a local repository. Drafts and review evidence stay in Codebase.
+## Build
 
-This is the design for the workflow under development. The [architecture](docs/architecture.md) defines the guarantees for each operation.
+Use an installed Hirsel with `--source-tree-stdio` support. From the workspace root, run
 
-## Where the work happens
+```sh
+hirsel lock
+hirsel check cli
+hirsel build cli --grant Exec=host -o codebase
+```
 
-The [source tree library](https://github.com/hirsel-lang/git/tree/main/source_tree) gives files and directories stable identities. An edit replaces the affected directories up to the root. Unchanged subtrees keep their identities.
+The executable can launch a compiler with the permissions of the user running it. Use a trusted `hirsel` on your `PATH` or pass `--hirsel-bin PATH`. The Store, import directory and local edit files are relative to the working directory. Keep the Store and build outputs outside the source directory.
 
-Store persists the content, editions and decisions. Codebase guards updates to shared references. A compiler can ask for the files it needs from an immutable root while other users continue saving changes. Only the compiler decides which previous checks, tests and native code are still valid.
+## Save, review and land a change
+
+Start with a Hirsel package in `app/` that includes a current `hirsel.lock`. These numbers assume a new Store and no other writers. On a shared Store, use the edition and generation returned by each command. Get the current pair with `log --limit 1` on the relevant target or change.
+
+```sh
+./codebase init data demo --author Ada
+./codebase import data demo app --author Ada --key initial
+./codebase ls data demo --limit 20
+./codebase cat data demo hirsel.hdata
+./codebase branch data demo docs --author Ada
+printf 'Run hirsel test . --all\n' > instructions.txt
+./codebase edit data demo docs --expected-edition 2 --expected-gen 1 \
+  --put NOTES.md instructions.txt --author Ada --message 'Add test instructions' --key edit-1
+./codebase diff data demo 2 3
+./codebase check data demo --change docs --json
+./codebase receipts data demo --edition 3
+./codebase propose data demo docs --expected-edition 3 --expected-gen 2 --summary 'Document tests'
+./codebase review data demo 1 --reviewer Ben --approve --note 'Checked the command'
+./codebase land data demo 1 --expected-edition 2 --expected-gen 2 --author Ben --key land-1
+./codebase log data demo
+```
+
+- `import` replaces the target tree. It skips `.git`, preserves executable bits and empty files, and stores link target bytes without following links. Empty directories have no entries in the tree.
+- `ls`, `cat`, `log` and compiler commands select one of `--target NAME` (default `main`), `--change NAME` or `--edition N`. Page through `ls` with `--after PATH --limit N` using the last path printed. Pin the edition to keep pages consistent.
+- `branch` starts at the target or `--base-edition N`. Its optional `--description` labels the command output. Use an edit message or proposal summary for durable text.
+- Combine `--put PATH FILE`, `--put-exec PATH FILE`, `--link PATH TARGET`, `--rm PATH` and `--mv FROM TO` in one atomic edit. A retry key identifies one request in the project. Reuse it only with the same inputs.
+- `edit`, `propose` and `rebase` guard the change tip. `land` and `revert` guard the **target**. The proposal output includes the observed target pair. `review` records either `--approve` or `--reject`. Review policy belongs to the team.
+- A saved conflict prints its ID, change tip and affected paths and exits with status 3. Use `resolve` with that change tip and a decision for each clash, then propose the resolved edition. A revert creates a new edition with the earlier tree and keeps the intervening history.
+
+```sh
+./codebase rebase data demo docs --expected-edition "$tip" --expected-gen "$gen"
+./codebase resolve data demo "$conflict" --expected-edition "$tip" --expected-gen "$gen" \
+  --put NOTES.md resolved.txt
+./codebase revert data demo --target main --expected-edition "$head" --expected-gen "$generation" \
+  --to-edition 2 --message 'Restore imported sources'
+```
+
+## Compile a stored edition
+
+```sh
+./codebase build data demo --edition 3 --base-edition 2 --release -o demo-app --json
+./codebase test data demo --edition 3 --all --json
+./codebase test data demo --change docs --exact local/tool@1/main/example --report-phases
+```
+
+The CLI pins a read-only snapshot, starts Hirsel and serves requested directories and blobs over pipes. A writer can advance the target during compilation. After the child exits, the CLI opens a writer to append a receipt to the selected edition. Failed drafts retain their own diagnostics and leave earlier passing receipts intact.
+
+Use `--member PATH` for a workspace member. The compiler reads the stored lock and needs dependencies already in the package store. Pass `--package-store DIR` or `--frozen` as needed. The default compiler cache is `.codebase-cache`. `--code-store DIR` selects another directory under the working directory or user cache. `--base-edition N` is a reuse hint. The compiler decides which cached work remains valid.
+
+Replace the example test selector with the full definition path from your package. Builds accept `-o FILE` or `--emit recipe`. Builds and tests accept `--target-triple TRIPLE` and `--profile dev|release` (`--release` selects release). With `--json`, the CLI checks the reported root, profile, demand counts and exit status, and records the compiler identity and available lock and output digests. `--toolchain ID` requires JSON and checks that identity. Plain output records the compiler command name or path instead. The CLI forwards compiler stdout and exit status. Store retains up to 4 MiB of diagnostics per receipt and a digest for longer output.
+
+## Run the laws
+
+```sh
+hirsel test core --all --local --grant Clock --grant Random --grant Tasks --grant Fs
+hirsel fmt --check cli
+```
+
+The CLI laws launch both binaries through named test profiles. Run this from the workspace root after building `codebase`. Use a read-only installed compiler image. The temporary directory holds the execution policy, import fixture and test outputs.
+
+```sh
+(
+  set -eu
+  root=$PWD
+  h=$(realpath "$(command -v hirsel)")
+  cache=${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  cd "$work"
+  cp "$root/codebase" codebase
+  chmod a-w codebase
+  mkdir -p fixture/sub fixture/.git
+  printf same > fixture/normal
+  cp fixture/normal fixture/sub/run
+  chmod +x fixture/sub/run
+  touch fixture/empty fixture/.git/hidden
+  ln -s ../normal fixture/sub/link
+  cat > compiler.hdata <<EOF
+exec_v1.Policy(profiles: [
+  ("hirsel", Profile(image: "$h", argv0: "hirsel", args: [[Rest]],
+    env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("$HOME")),
+          ("HIRSEL_CACHE_DIR", Fixed("$cache")), ("HIRSEL_MAX_JOBS", Fixed("4"))],
+    dirs: [("work", "$work")])),
+  ("codebase", Profile(image: "$work/codebase", argv0: "codebase", args: [[Rest]],
+    env: [], dirs: [("work", "$work")])),
+])
+EOF
+  "$h" test "$root/cli" --all --local --grant 'Exec=compiler.hdata hirsel,codebase' \
+    --grant Clock --grant Random --grant Tasks --grant Fs
+)
+```
+
+The scale law generates a 10,690-leaf tree with 904 directories, 168 executables, six links and a tree charge of 1,152,103 bytes. It checks the three new directory records after a one-byte edit, reopens Store, walks both trees and verifies the single-path diff. The fixture models tree shape and uses small shared payloads.
