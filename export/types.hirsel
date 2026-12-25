@@ -1,0 +1,63 @@
+/// Options for a one-way local Git export of a Codebase target.
+pub type Config: send {
+    /// Destination Git reference name. `None` defaults to `refs/heads/<target>`.
+    ref_name: Option[String],
+    /// Initialize a bare repository when creating a new destination repository.
+    /// Ignored when opening an existing Git repository.
+    bare: bool,
+    /// Object format used when initializing a new destination repository.
+    format: git.object.Format,
+    /// Limits applied when reading Codebase directories and blobs.
+    limits: codebase.Limits,
+    /// Page size passed to `codebase.walk_history` when collecting reachable history.
+    history_page_size: u64,
+}
+
+/// Standard export configuration: non-bare SHA-1 repository, `refs/heads/<target>`,
+/// `codebase.default_limits()`, and 256-edition history pages.
+pub fn default_config() -> Config {
+    Config(
+        ref_name: None,
+        bare: false,
+        format: Sha1,
+        limits: codebase.default_limits(),
+        history_page_size: 256,
+    )
+}
+
+/// How the destination Git reference was affected by an export.
+pub type RefOutcome: key + send = Created | Unchanged | FastForwarded(previous: git.object.Id)
+
+/// Result of a completed one-way local Git export.
+pub type Exported: send {
+    project: String,
+    target: String,
+    target_ref: codebase.Ref,
+    ref_name: String,
+    tip_commit: git.object.Id,
+    editions_exported: u64,
+    outcome: RefOutcome,
+}
+
+/// A self-contained pinned snapshot of a target's reachable accepted history,
+/// directories, and content collected inside a caller's read-only `store.Tx`.
+pub opaque type TargetSnapshot: send {
+    project: String,
+    target: String,
+    target_ref: codebase.Ref,
+    editions: List[codebase.Edition],
+    directories: Map[codebase.Digest, source_tree.directory.Directory],
+    blobs: Map[codebase.Digest, Bytes],
+}
+
+/// Errors produced by exporting a Codebase target to a local Git repository.
+pub type Error: send =
+    Codebase(codebase.Error)
+    | Store(store.Error)
+    | InvalidRefName(String)
+    | InvalidPageSize
+    | SymbolicRef(String)
+    | NonCommitRef(ref_name: String, id: git.object.Id)
+    | DivergedRef(ref_name: String, existing: git.object.Id, exported: git.object.Id)
+    | HistoryCycle(codebase.EditionId)
+    | Git(String)

@@ -1,0 +1,227 @@
+const USAGE: String =
+    "usage: codebase-export --store DIR --project NAME --target NAME --out DIR [--ref REF] [--bare] [--sha256]"
+
+type CliArgs {
+    store_path: String,
+    project: String,
+    target: String,
+    out_path: String,
+    ref_name: Option[String],
+    bare: bool,
+    sha256: bool,
+}
+
+fn parse_args(argv: Args) -> Result[CliArgs, String] {
+    let mut store_path: Option[String] = None
+    let mut project: Option[String] = None
+    let mut target: Option[String] = None
+    let mut out_path: Option[String] = None
+    let mut ref_name: Option[String] = None
+    let mut bare = false
+    let mut sha256 = false
+
+    let count = args.len(argv)
+    let mut i = 0u64
+    while i < count {
+        let flag = option.unwrap(args.get(argv, i))
+        match flag {
+            "--store" => {
+                i += 1
+                let Some(v) = args.get(argv, i) else {
+                    return Error("missing value for --store")
+                }
+                store_path = Some(clone(v))
+            },
+            "--project" => {
+                i += 1
+                let Some(v) = args.get(argv, i) else {
+                    return Error("missing value for --project")
+                }
+                project = Some(clone(v))
+            },
+            "--target" => {
+                i += 1
+                let Some(v) = args.get(argv, i) else {
+                    return Error("missing value for --target")
+                }
+                target = Some(clone(v))
+            },
+            "--out" => {
+                i += 1
+                let Some(v) = args.get(argv, i) else {
+                    return Error("missing value for --out")
+                }
+                out_path = Some(clone(v))
+            },
+            "--ref" => {
+                i += 1
+                let Some(v) = args.get(argv, i) else {
+                    return Error("missing value for --ref")
+                }
+                ref_name = Some(clone(v))
+            },
+            "--bare" => {
+                bare = true
+            },
+            "--sha256" => {
+                sha256 = true
+            },
+            _ => return Error("unknown argument: \(flag)"),
+        }
+        i += 1
+    }
+
+    let Some(take store_val) = store_path else {
+        return Error("missing required --store DIR")
+    }
+    let Some(take project_val) = project else {
+        return Error("missing required --project NAME")
+    }
+    let Some(take target_val) = target else {
+        return Error("missing required --target NAME")
+    }
+    let Some(take out_val) = out_path else {
+        return Error("missing required --out DIR")
+    }
+    Ok(CliArgs(
+        store_path: take store_val,
+        project: take project_val,
+        target: take target_val,
+        out_path: take out_val,
+        ref_name,
+        bare,
+        sha256,
+    ))
+}
+
+fn ensure_dir(base: Dir, path: String) -> Result[Dir, String] waits {
+    match host.open_dir(base, clone(path)) {
+        Ok(dir) => Ok(dir),
+        Error(NotFound) => {
+            let _ = std.dir.create_dir_all(base, clone(path))
+                ?=> |_| "cannot create output directory '\(path)'"
+            Ok(host.open_dir(base, clone(path)) ?=> |_| "cannot open output directory '\(path)'")
+        },
+        Error(_) => Error("cannot open output directory '\(path)'"),
+    }
+}
+
+fn format_error(err: codebase_export.Error) -> String {
+    match err {
+        Codebase(NoProject(p)) => "no such project: \(p)",
+        Codebase(NoTarget(t)) => "no such target: \(t)",
+        Codebase(NoEdition(id)) => "missing edition: \(id)",
+        Codebase(NoDirectory(_)) => "missing directory in store",
+        Codebase(NoContent(_)) => "missing blob content in store",
+        Codebase(_) => "codebase read error",
+        Store(_) => "store error",
+        InvalidRefName(name) => "invalid git ref name: \(name)",
+        InvalidPageSize => "history page size must be greater than zero",
+        SymbolicRef(name) => "refusing to overwrite symbolic git ref: \(name)",
+        NonCommitRef(ref_name, id) => {
+            "refusing to update non-commit git ref \(ref_name) (\(git.object.hex(id)))"
+        },
+        DivergedRef(ref_name, existing, exported) => {
+            "diverged git ref \(ref_name): existing \(git.object.hex(existing)) is not an ancestor of exported \(git.object.hex(exported))"
+        },
+        HistoryCycle(id) => "cycle detected in edition history at \(id)",
+        Git(why) => "git error: \(why)",
+    }
+}
+
+fn outcome_label(outcome: codebase_export.RefOutcome) -> String {
+    match outcome {
+        Created => "created",
+        Unchanged => "unchanged",
+        FastForwarded(previous: prev) => "fast-forwarded from \(git.object.hex(prev))",
+    }
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    c: Clock,
+    _r: Random,
+    _tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let parsed = match parse_args(argv) {
+        Ok(take a) => take a,
+        Error(why) => {
+            let _ = stderr.write_line(err, "error: \(why)")
+            let _ = stderr.write_line(err, USAGE)
+            return Error(Exit(status: 2))
+        },
+    }
+
+    let store_dir = match host.open_dir(d, clone(parsed.store_path)) {
+        Ok(dir) => dir,
+        Error(_) => {
+            let _ = stderr.write_line(
+                err, "error: cannot open store directory '\(parsed.store_path)'",
+            )
+            return Error(Exit(status: 1))
+        },
+    }
+    let opening = match store.read_only_opening(store_dir) {
+        Ok(take o) => take o,
+        Error(_) => {
+            let _ = stderr.write_line(err, "error: cannot inspect store at '\(parsed.store_path)'")
+            return Error(Exit(status: 1))
+        },
+    }
+    let ro = match store.open_read_only(store_dir, c, opening) {
+        Ok(take r) => take r,
+        Error(_) => {
+            let _ = stderr.write_line(
+                err, "error: cannot open read-only store at '\(parsed.store_path)'",
+            )
+            return Error(Exit(status: 1))
+        },
+    }
+    let schema = match store.bind_read_only(ro, codebase.declare_schema) {
+        Ok(take s) => take s,
+        Error(_) => {
+            let _ = stderr.write_line(err, "error: store does not contain codebase schema")
+            return Error(Exit(status: 1))
+        },
+    }
+
+    let out_dir = match ensure_dir(d, clone(parsed.out_path)) {
+        Ok(dir) => dir,
+        Error(why) => {
+            let _ = stderr.write_line(err, "error: \(why)")
+            return Error(Exit(status: 1))
+        },
+    }
+
+    let mut cfg = codebase_export.default_config()
+    cfg.ref_name = clone(parsed.ref_name)
+    cfg.bare = parsed.bare
+    cfg.format = if parsed.sha256 {
+        Sha256
+    } else {
+        Sha1
+    }
+
+    match codebase_export.export_from_read_only(
+        ro,
+        schema,
+        parsed.project,
+        parsed.target,
+        out_dir,
+        cfg,
+    ) {
+        Ok(exported) => {
+            let _ = stdout.write_line(
+                out, "ref=\(exported.ref_name) commit=\(git.object.hex(exported.tip_commit)) editions=\(exported.editions_exported) outcome=\(outcome_label(exported.outcome))",
+            )
+            Ok(())
+        },
+        Error(e) => {
+            let _ = stderr.write_line(err, "error: \(format_error(e))")
+            Error(Exit(status: 1))
+        },
+    }
+}

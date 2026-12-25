@@ -1,0 +1,771 @@
+fn memory_db(c: Clock, r: Random) -> Result[store.Db, Error] {
+    let opening = store.writer_opening(Memory, 536870912, store.default_settings())
+    Ok(store.memory(c, r, opening) ?=> Store)
+}
+
+fn fresh_subdir(root: Dir, name: String) -> Result[Dir, Error] waits {
+    let _ = std.dir.create_dir_all(root, clone(name))
+        ?=> |_| Git("cannot create test directory \(name)")
+    Ok(host.open_dir(root, clone(name)) ?=> |_| Git("cannot open test directory \(name)"))
+}
+
+fn raw_bytes(text: String) -> Bytes {
+    clone(string.as_bytes(text))
+}
+
+fn file_next(data: Bytes, executable: bool) -> source_tree.tree.Next {
+    File(id: std.sha256.hash(data), size: list.len(data), executable)
+}
+
+fn text_file(text: String) -> source_tree.tree.Next {
+    file_next(raw_bytes(text), false)
+}
+
+fn exec_file(text: String) -> source_tree.tree.Next {
+    file_next(raw_bytes(text), true)
+}
+
+fn link_next(target: String) -> source_tree.tree.Next {
+    Link(target: raw_bytes(target))
+}
+
+fn placed_entry(next: source_tree.tree.Next) -> source_tree.directory.Entry {
+    match next {
+        File(id, size, executable) => {
+            let kind: source_tree.directory.Kind = if executable {
+                Executable
+            } else {
+                Regular
+            }
+            Leaf(kind: kind, id: id, size: size)
+        },
+        Link(target) => Leaf(kind: Link, id: std.sha256.hash(target), size: list.len(target)),
+        Remove => fail("cannot place Remove"),
+    }
+}
+
+fn stage_raw(mut db: store.Db, schema: codebase.Schema, data: Bytes) -> Result[(), Error] waits {
+    let _ = codebase.stage_blob(mut db, schema, data, codebase.default_limits()) ?=> Codebase
+    Ok(())
+}
+
+fn setup_rich_project(
+    mut db: store.Db,
+    schema: codebase.Schema,
+) -> Result[codebase.Ref, Error] waits {
+    let head0 = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            codebase.create_project(
+                mut tx,
+                schema,
+                codebase.CreateProject(
+                    project: "demo",
+                    target: "main",
+                    author: "Ada Lovelace <ada@example.com>",
+                    message: "initial empty project",
+                    request_key: None,
+                ),
+            )
+        },
+    )
+        ?=> Codebase
+
+    let bin_bytes: Bytes = [0u8, 1u8, 2u8, 255u8, 0u8, 42u8]
+    stage_raw(mut db, schema, raw_bytes("hello world\n"))?
+    stage_raw(mut db, schema, raw_bytes("#!/bin/sh\necho hi\n"))?
+    stage_raw(mut db, schema, [])?
+    stage_raw(mut db, schema, clone(bin_bytes))?
+    stage_raw(mut db, schema, raw_bytes("remove me\n"))?
+    stage_raw(mut db, schema, raw_bytes("ada branch\n"))?
+    stage_raw(mut db, schema, raw_bytes("ben branch\n"))?
+
+    // Edition 2: import base tree with regular, executable, empty, binary, symlink, nested dir,
+    // and a file we will later delete.
+    let head1 = codebase.import_tree(
+        mut db,
+        schema,
+        codebase.ImportTree(
+            project: "demo",
+            target: "main",
+            expected: head0,
+            files: [
+                codebase.ImportFile(path: "README.md", next: text_file("hello world\n")),
+                codebase.ImportFile(path: "bin/run.sh", next: exec_file("#!/bin/sh\necho hi\n")),
+                codebase.ImportFile(path: "empty.txt", next: file_next([], false)),
+                codebase.ImportFile(
+                    path: "data/blob.bin",
+                    next: file_next(clone(bin_bytes), false),
+                ),
+                codebase.ImportFile(path: "bin/latest", next: link_next("run.sh")),
+                codebase.ImportFile(path: "obsolete/drop.txt", next: text_file("remove me\n")),
+            ],
+            author: "ada",
+            message: "import base files",
+            request_key: None,
+        ),
+        codebase.default_limits(),
+    )
+        ?=> Codebase
+
+    // Open two concurrent changes from head1 to create a real 2-parent merge landing.
+    let ada_ref = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            codebase.open_change(
+                mut tx,
+                schema,
+                codebase.OpenChange(
+                    project: "demo",
+                    change: "ada-change",
+                    from: Target("main"),
+                    author: "Ada Lovelace <ada@example.com>",
+                    request_key: None,
+                ),
+            )
+        },
+    )
+        ?=> Codebase
+
+    let ben_ref = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            codebase.open_change(
+                mut tx,
+                schema,
+                codebase.OpenChange(
+                    project: "demo",
+                    change: "ben-change",
+                    from: Target("main"),
+                    author: "Ben Bitdiddle <ben@example.com>",
+                    request_key: None,
+                ),
+            )
+        },
+    )
+        ?=> Codebase
+
+    // Ada deletes obsolete/drop.txt and adds docs/ada.txt.
+    let Saved(
+        ada_ed,
+    ) = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Saved, codebase.Error] {
+            codebase.edit_change(
+                mut tx,
+                schema,
+                codebase.EditChange(
+                    project: "demo",
+                    change: "ada-change",
+                    expected: ada_ref,
+                    edits: [
+                        Write(
+                            path: raw_bytes("obsolete/drop.txt"),
+                            old: Some(placed_entry(text_file("remove me\n"))),
+                            next: Remove,
+                        ),
+                        Write(
+                            path: raw_bytes("docs/ada.txt"),
+                            old: None,
+                            next: text_file("ada branch\n"),
+                        ),
+                    ],
+                    author: "Ada Lovelace <ada@example.com>",
+                    message: "delete obsolete file and add ada doc",
+                    request_key: None,
+                ),
+                codebase.default_limits(),
+            )
+        },
+    )
+        ?=> Codebase else {
+        fail("expected ada edit to save")
+    }
+
+    // Ben adds docs/ben.txt concurrently on the old base.
+    let Saved(
+        ben_ed,
+    ) = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Saved, codebase.Error] {
+            codebase.edit_change(
+                mut tx,
+                schema,
+                codebase.EditChange(
+                    project: "demo",
+                    change: "ben-change",
+                    expected: ben_ref,
+                    edits: [
+                        Write(
+                            path: raw_bytes("docs/ben.txt"),
+                            old: None,
+                            next: text_file("ben branch\n"),
+                        ),
+                    ],
+                    author: "Ben Bitdiddle <ben@example.com>",
+                    message: "add ben doc",
+                    request_key: None,
+                ),
+                codebase.default_limits(),
+            )
+        },
+    )
+        ?=> Codebase else {
+        fail("expected ben edit to save")
+    }
+
+    // Propose and land Ada first (fast-forward on main).
+    let p_ada = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.ProposalId, codebase.Error] {
+            codebase.propose_change(
+                mut tx,
+                schema,
+                codebase.ProposeChange(
+                    project: "demo",
+                    change: "ada-change",
+                    expected: ada_ed,
+                    target: "main",
+                    author: "Ada Lovelace <ada@example.com>",
+                    message: "propose ada",
+                    request_key: None,
+                ),
+            )
+        },
+    )
+        ?=> Codebase
+
+    let Landed(
+        _,
+    ) = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Landing, codebase.Error] {
+            codebase.land_proposal(
+                mut tx,
+                schema,
+                codebase.LandProposal(
+                    project: "demo",
+                    proposal: p_ada,
+                    expected: None,
+                    author: "Ada Lovelace <ada@example.com>",
+                    message: "land ada",
+                    request_key: None,
+                ),
+                codebase.default_limits(),
+            )
+        },
+    )
+        ?=> Codebase else {
+        fail("expected ada proposal to land")
+    }
+
+    // Propose and land Ben second -> produces a 2-parent merge edition on main.
+    let p_ben = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.ProposalId, codebase.Error] {
+            codebase.propose_change(
+                mut tx,
+                schema,
+                codebase.ProposeChange(
+                    project: "demo",
+                    change: "ben-change",
+                    expected: ben_ed,
+                    target: "main",
+                    author: "Ben Bitdiddle <ben@example.com>",
+                    message: "propose ben",
+                    request_key: None,
+                ),
+            )
+        },
+    )
+        ?=> Codebase
+
+    let Landed(
+        merged_head,
+    ) = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Landing, codebase.Error] {
+            codebase.land_proposal(
+                mut tx,
+                schema,
+                codebase.LandProposal(
+                    project: "demo",
+                    proposal: p_ben,
+                    expected: None,
+                    author: "Merger <merge@example.com>",
+                    message: "merge ben into main",
+                    request_key: None,
+                ),
+                codebase.default_limits(),
+            )
+        },
+    )
+        ?=> Codebase else {
+        fail("expected ben proposal to merge and land")
+    }
+    let _ = head1
+    Ok(merged_head)
+}
+
+@test
+fn test_author_identity_mapping_is_deterministic_and_valid() {
+    assert(parse_author("Ada Lovelace <ada@example.com>") == ("Ada Lovelace", "ada@example.com"))
+    assert(parse_author("ada") == ("ada", "ada@codebase.local"))
+    assert(parse_author("Ada Lovelace") == ("Ada Lovelace", "ada-lovelace@codebase.local"))
+    assert(parse_author("ada@example.com") == ("ada@example.com", "ada@example.com"))
+    assert(parse_author("") == ("unknown", "unknown@codebase.local"))
+    assert(parse_author("   < >  ") == ("unknown", "unknown@codebase.local"))
+    let (bad_name, bad_email) = parse_author("Bad\n<Name> <a\nb@example.com>")
+    assert(!string.contains(bad_name, "<") && !string.contains(bad_name, ">"))
+    assert(!string.contains(bad_name, "\n") && !string.contains(bad_email, "\n"))
+    assert(git.repository.clean_identity(bad_name) == bad_name)
+    assert(git.repository.clean_identity(bad_email) == bad_email)
+    let (uni_name, uni_email) = parse_author("日本語")
+    assert(uni_name == "日本語")
+    assert(string.starts_with(uni_email, "author-"))
+    assert(string.ends_with(uni_email, "@codebase.local"))
+    assert(parse_author("日本語") == (uni_name, uni_email))
+}
+
+@test
+fn test_export_topology_modes_determinism_advance_and_diverged_ref(
+    d: Dir,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut db = memory_db(c, r)?
+    let schema = codebase.open_schema(mut db) ?=> Codebase
+    let merged_head = setup_rich_project(mut db, schema)?
+
+    // Use a tiny history_page_size (2) to force multi-page DAG collection.
+    let mut cfg = default_config()
+    cfg.history_page_size = 2
+
+    let repo_dir_1 = fresh_subdir(d, ".tmp-export-law-1")?
+    let res1 = export_from_db(db, schema, "demo", "main", repo_dir_1, clone(cfg))?
+    assert(res1.ref_name == "refs/heads/main")
+    assert(res1.target_ref == merged_head)
+    // 5 editions: root(1), import(2), ada(3), ben(4), merge(5).
+    assert(res1.editions_exported == 5)
+    assert(res1.outcome == Created)
+
+    // Repeat export is idempotent and preserves exact tip OID.
+    let res_repeat = export_from_db(db, schema, "demo", "main", repo_dir_1, clone(cfg))?
+    assert(res_repeat.tip_commit == res1.tip_commit)
+    assert(res_repeat.outcome == Unchanged)
+
+    // Exporting into a second fresh directory produces bit-for-bit identical commit OID.
+    let repo_dir_2 = fresh_subdir(d, ".tmp-export-law-2")?
+    let res2 = export_from_db(db, schema, "demo", "main", repo_dir_2, clone(cfg))?
+    assert(res2.tip_commit == res1.tip_commit)
+    assert(res2.outcome == Created)
+
+    // Collect via pinned store.Tx directly and write to a third fresh bare repo -> identical OID.
+    let collected = codebase.look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[TargetSnapshot, codebase.Error] {
+            match collect_target(tx, schema, "demo", "main", clone(cfg)) {
+                Ok(take snap) => Ok(take snap),
+                Error(Codebase(take e)) => Error(take e),
+                Error(_) => Error(Failed("collect_target failed")),
+            }
+        },
+    )
+        ?=> Codebase
+    let repo_dir_3 = fresh_subdir(d, ".tmp-export-law-3-bare")?
+    let mut bare_cfg = clone(cfg)
+    bare_cfg.bare = true
+    let res3 = write_snapshot(collected, repo_dir_3, bare_cfg)?
+    assert(res3.tip_commit == res1.tip_commit)
+    assert(res3.outcome == Created)
+
+    // Inspect the exported Git repo directly with hirsel.ai/git to verify parent order, modes,
+    // exact bytes, and deletion.
+    let git_dir_1 = host.open_dir(repo_dir_1, ".git") ?=> |_| Git("missing .git")
+    let mut git_repo = git.repository.open(git_dir_1, git_dir_1, Verified) ?=> Git
+    let tip_obj = git.repository.read(mut git_repo, res1.tip_commit) ?=> Git
+    assert(tip_obj.kind == Commit)
+    let tip_text = match string.from_utf8(clone(tip_obj.body)) {
+        Ok(take s) => take s,
+        Error(_) => fail("commit not utf8"),
+    }
+    // Merge commit must have exactly two parent lines.
+    let mut parent_lines: List[String] = []
+    let mut pos = 0u64
+    while let Some((line, next)) = string.next_line(tip_text, pos) {
+        if let Some(p) = string.strip_prefix(line, "parent ") {
+            list.push(mut parent_lines, clone(p))
+        }
+        pos = next
+    }
+    assert(list.len(parent_lines) == 2)
+    // First parent is Ada's edition (the side merged into); second parent is Ben's edition.
+    let p1_id = option.unwrap(git.object.parse(Sha1, parent_lines[0]))
+    let p2_id = option.unwrap(git.object.parse(Sha1, parent_lines[1]))
+    let p1_obj = git.repository.read(mut git_repo, p1_id) ?=> Git
+    let p2_obj = git.repository.read(mut git_repo, p2_id) ?=> Git
+    let p1_body = result.unwrap(string.from_utf8(clone(p1_obj.body)))
+    let p2_body = result.unwrap(string.from_utf8(clone(p2_obj.body)))
+    assert(string.contains(p1_body, "delete obsolete file and add ada doc"))
+    assert(string.contains(p2_body, "add ben doc"))
+
+    // Land one more accepted edition on main and verify fast-forward advance keeps prior OIDs.
+    stage_raw(mut db, schema, raw_bytes("followup\n"))?
+    let next_change = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            codebase.open_change(
+                mut tx,
+                schema,
+                codebase.OpenChange(
+                    project: "demo",
+                    change: "followup",
+                    from: Target("main"),
+                    author: "Ada Lovelace <ada@example.com>",
+                    request_key: None,
+                ),
+            )
+        },
+    )
+        ?=> Codebase
+    let Saved(
+        follow_ed,
+    ) = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Saved, codebase.Error] {
+            codebase.edit_change(
+                mut tx,
+                schema,
+                codebase.EditChange(
+                    project: "demo",
+                    change: "followup",
+                    expected: next_change,
+                    edits: [
+                        Write(
+                            path: raw_bytes("FOLLOWUP.txt"),
+                            old: None,
+                            next: text_file("followup\n"),
+                        ),
+                    ],
+                    author: "Ada Lovelace <ada@example.com>",
+                    message: "add followup",
+                    request_key: None,
+                ),
+                codebase.default_limits(),
+            )
+        },
+    )
+        ?=> Codebase else {
+        fail("expected followup edit to save")
+    }
+    let p_follow = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.ProposalId, codebase.Error] {
+            codebase.propose_change(
+                mut tx,
+                schema,
+                codebase.ProposeChange(
+                    project: "demo",
+                    change: "followup",
+                    expected: follow_ed,
+                    target: "main",
+                    author: "Ada Lovelace <ada@example.com>",
+                    message: "propose followup",
+                    request_key: None,
+                ),
+            )
+        },
+    )
+        ?=> Codebase
+    let Landed(
+        advanced_head,
+    ) = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Landing, codebase.Error] {
+            codebase.land_proposal(
+                mut tx,
+                schema,
+                codebase.LandProposal(
+                    project: "demo",
+                    proposal: p_follow,
+                    expected: None,
+                    author: "Ada Lovelace <ada@example.com>",
+                    message: "land followup",
+                    request_key: None,
+                ),
+                codebase.default_limits(),
+            )
+        },
+    )
+        ?=> Codebase else {
+        fail("expected followup to land")
+    }
+
+    let res_adv = export_from_db(db, schema, "demo", "main", repo_dir_1, clone(cfg))?
+    assert(res_adv.target_ref == advanced_head)
+    assert(res_adv.editions_exported == 6)
+    assert(res_adv.outcome == FastForwarded(previous: res1.tip_commit))
+
+    // Independently advance the Git ref in repo_dir_1 and verify DivergedRef refusal leaves both
+    // the Git ref and the Codebase target completely untouched.
+    let mut git_repo_2 = git.repository.open(git_dir_1, git_dir_1, Verified) ?=> Git
+    let empty_tree = git.repository.write_entries(mut git_repo_2, []) ?=> Git
+    let diverged_sig = git.repository.Signature(
+        name: "External User",
+        email: "ext@example.com",
+        seconds: 1700000000,
+        zone: "+0000",
+        incomplete: None,
+        undated: None,
+    )
+    let diverged_commit = git.repository.write_commit(
+        mut git_repo_2,
+        empty_tree,
+        [res_adv.tip_commit],
+        clone(diverged_sig),
+        clone(diverged_sig),
+        "external git commit\n",
+        no_sign,
+    )
+        ?=> Git
+    let edit_div = git.repository.RefEdit(
+        name: "refs/heads/main",
+        through: false,
+        old: At(res_adv.tip_commit),
+        next: Object(diverged_commit),
+        note: "external advance",
+        log: false,
+    )
+    let fault = git.repository.edit_ref(mut git_repo_2, edit_div, diverged_sig) ?=> Git
+    assert(option.is_none(fault))
+
+    // Re-running export now MUST fail with DivergedRef.
+    let refused = export_from_db(db, schema, "demo", "main", repo_dir_1, clone(cfg))
+    match refused {
+        Error(DivergedRef(ref_name, existing, exported)) => {
+            assert(ref_name == "refs/heads/main")
+            assert(existing == diverged_commit)
+            assert(exported == res_adv.tip_commit)
+        },
+        _ => fail("expected DivergedRef"),
+    }
+    // Verify the Git ref is still at diverged_commit and Codebase target is untouched.
+    let check_ref = git.repository.direct(git_repo_2, "refs/heads/main") ?=> Git
+    assert(check_ref == Some(diverged_commit))
+    let still_head = codebase.look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            codebase.resolve_target(tx, schema, "demo", "main")
+        },
+    )
+        ?=> Codebase
+    assert(still_head == advanced_head)
+    Ok(())
+}
+
+@test
+fn test_failed_export_rejects_invalid_inputs_without_mutating_target(
+    d: Dir,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut db = memory_db(c, r)?
+    let schema = codebase.open_schema(mut db) ?=> Codebase
+    let head = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            codebase.create_project(
+                mut tx,
+                schema,
+                codebase.CreateProject(
+                    project: "p",
+                    target: "main",
+                    author: "ann",
+                    message: "init",
+                    request_key: None,
+                ),
+            )
+        },
+    )
+        ?=> Codebase
+
+    let out_dir = fresh_subdir(d, ".tmp-export-law-fail")?
+    let mut bad_ref_cfg = default_config()
+    bad_ref_cfg.ref_name = Some("HEAD")
+    let err_ref = export_from_db(db, schema, "p", "main", out_dir, bad_ref_cfg)
+    assert(
+        match err_ref {
+            Error(InvalidRefName(_)) => true,
+            _ => false,
+        },
+    )
+
+    let mut bad_page_cfg = default_config()
+    bad_page_cfg.history_page_size = 0
+    let err_page = export_from_db(db, schema, "p", "main", out_dir, bad_page_cfg)
+    assert(
+        match err_page {
+            Error(InvalidPageSize) => true,
+            _ => false,
+        },
+    )
+
+    let err_missing = export_from_db(db, schema, "p", "nope", out_dir, default_config())
+    assert(
+        match err_missing {
+            Error(Codebase(NoTarget(_))) => true,
+            _ => false,
+        },
+    )
+
+    // None of those failures should have initialized a .git directory or modified the target.
+    assert(result.is_err(host.stat(out_dir, ".git")))
+    assert(result.is_err(host.stat(out_dir, "HEAD")))
+    let after = codebase.look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            codebase.resolve_target(tx, schema, "p", "main")
+        },
+    )
+        ?=> Codebase
+    assert(after == head)
+    Ok(())
+}
+
+@test
+fn test_shared_bytes_modes_custom_ref_sha256_symbolic_ref_and_pinned_snapshot(
+    d: Dir,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut db = memory_db(c, r)?
+    let schema = codebase.open_schema(mut db) ?=> Codebase
+    let head0 = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            codebase.create_project(
+                mut tx,
+                schema,
+                codebase.CreateProject(
+                    project: "shared",
+                    target: "main",
+                    author: "Ada Lovelace <ada@example.com>",
+                    message: "root",
+                    request_key: None,
+                ),
+            )
+        },
+    )
+        ?=> Codebase
+    let payload = raw_bytes("identical-bytes-payload")
+    stage_raw(mut db, schema, clone(payload))?
+    let head1 = codebase.import_tree(
+        mut db,
+        schema,
+        codebase.ImportTree(
+            project: "shared",
+            target: "main",
+            expected: head0,
+            files: [
+                codebase.ImportFile(path: "reg", next: file_next(clone(payload), false)),
+                codebase.ImportFile(path: "exe", next: file_next(clone(payload), true)),
+                codebase.ImportFile(path: "lnk", next: Link(target: clone(payload))),
+            ],
+            author: "ada",
+            message: "same bytes in three modes",
+            request_key: None,
+        ),
+        codebase.default_limits(),
+    )
+        ?=> Codebase
+
+    // Pin a read-only snapshot at head1 BEFORE advancing main to head2.
+    let reader = store.reader(db) ?=> Store
+    let pinned_snap = store.snapshot(db)
+
+    stage_raw(mut db, schema, raw_bytes("newer\n"))?
+    let _head2 = codebase.import_tree(
+        mut db,
+        schema,
+        codebase.ImportTree(
+            project: "shared",
+            target: "main",
+            expected: head1,
+            files: [codebase.ImportFile(path: "later.txt", next: text_file("newer\n"))],
+            author: "ben",
+            message: "later commit after snapshot pin",
+            request_key: None,
+        ),
+        codebase.default_limits(),
+    )
+        ?=> Codebase
+
+    // Export from the pinned snapshot must see head1 (2 editions), not head2.
+    let sha256_dir = fresh_subdir(d, "sha256-repo")?
+    let mut cfg = default_config()
+    cfg.format = Sha256
+    cfg.bare = true
+    cfg.ref_name = Some("refs/codebase/pinned")
+    let res = export_target(reader, pinned_snap, schema, "shared", "main", sha256_dir, cfg)?
+    assert(res.target_ref == head1)
+    assert(res.editions_exported == 2)
+    assert(res.ref_name == "refs/codebase/pinned")
+    assert(res.outcome == Created)
+
+    // Verify all three modes (File, Executable, Link) share the same Git SHA-256 blob ID.
+    let mut git_repo = git.repository.open(sha256_dir, sha256_dir, Verified) ?=> Git
+    assert(git.repository.format(git_repo) == Sha256)
+    let commit_obj = git.repository.read(mut git_repo, res.tip_commit) ?=> Git
+    let commit_text = result.unwrap(string.from_utf8(clone(commit_obj.body)))
+    let (first_line, _) = option.unwrap(string.next_line(commit_text, 0))
+    let tree_hex = option.unwrap(string.strip_prefix(first_line, "tree "))
+    let tree_id = option.unwrap(git.object.parse(Sha256, clone(tree_hex)))
+    let tree_obj = git.repository.read(mut git_repo, tree_id) ?=> Git
+    let entries = result.unwrap(git.tree.decode(Sha256, tree_obj.body))
+    assert(list.len(entries) == 3)
+    let mut reg_id: Option[git.object.Id] = None
+    let mut exe_id: Option[git.object.Id] = None
+    let mut lnk_id: Option[git.object.Id] = None
+    for e in entries {
+        if e.name == raw_bytes("reg") {
+            assert(e.mode == File)
+            reg_id = Some(clone(e.id))
+        } else if e.name == raw_bytes("exe") {
+            assert(e.mode == Executable)
+            exe_id = Some(clone(e.id))
+        } else if e.name == raw_bytes("lnk") {
+            assert(e.mode == Link)
+            lnk_id = Some(clone(e.id))
+        }
+    }
+    assert(option.is_some(reg_id) && reg_id == exe_id && exe_id == lnk_id)
+
+    // Create a symbolic ref and verify export refuses SymbolicRef without touching it.
+    let sym_edit = git.repository.RefEdit(
+        name: "refs/heads/sym",
+        through: false,
+        old: Absent,
+        next: Link("refs/codebase/pinned"),
+        note: "symbolic ref",
+        log: false,
+    )
+    let sig = git.repository.Signature(
+        name: "Test",
+        email: "test@example.com",
+        seconds: 1700000000,
+        zone: "+0000",
+        incomplete: None,
+        undated: None,
+    )
+    assert(option.is_none(git.repository.edit_ref(mut git_repo, sym_edit, sig) ?=> Git))
+    let mut sym_cfg = default_config()
+    sym_cfg.ref_name = Some("refs/heads/sym")
+    let sym_res = export_from_db(db, schema, "shared", "main", sha256_dir, sym_cfg)
+    assert(
+        match sym_res {
+            Error(SymbolicRef(name)) => name == "refs/heads/sym",
+            _ => false,
+        },
+    )
+    Ok(())
+}

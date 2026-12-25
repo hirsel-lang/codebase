@@ -1,0 +1,729 @@
+const LOOK_STEPS: u64 = 1099511627776
+
+const READ_ONLY_PIN_BYTES: u64 = 67108864
+
+/// Exports a Codebase `(project, target)` from a pinned read-only `(reader, snapshot)`
+/// to a local Git repository in `destination`.
+///
+/// All reads go through `codebase`'s pinned read API inside short read-only `store.look_scoped`
+/// transactions against `snapshot`. Git objects are streamed to disk with blob and directory
+/// deduplication. Never modifies Store and never performs network/remote operations.
+pub fn export_target(
+    reader: store.Reader,
+    snapshot: store.Snapshot,
+    schema: codebase.Schema,
+    project: String,
+    target: String,
+    destination: Dir,
+    config: Config,
+) -> Result[Exported, Error] waits {
+    let ref_name = resolve_ref_name(target, config.ref_name)?
+    let initial_branch = initial_branch_for(ref_name, target)?
+    if config.history_page_size == 0 {
+        return Error(InvalidPageSize)
+    }
+
+    let (
+        target_ref,
+        ordered,
+    ) = look_pinned(
+        reader,
+        snapshot,
+        scoped fn(tx: store.Tx) -> Result[(codebase.Ref, List[codebase.Edition]), Error] {
+            let head = codebase.resolve_target(tx, schema, clone(project), clone(target))
+                ?=> Codebase
+            let editions = collect_ordered_history(
+                tx,
+                schema,
+                head.edition,
+                config.history_page_size,
+            )?
+            Ok((head, take editions))
+        },
+    )?
+
+    let mut repo = open_or_init_repo(destination, config.bare, config.format, initial_branch)?
+    let existing = read_existing_ref(mut repo, ref_name)?
+
+    let mut blob_cache: Map[codebase.Digest, git.object.Id] = map.new()
+    let mut tree_cache: Map[codebase.Digest, git.object.Id] = map.new()
+    let mut edition_commits: Map[codebase.EditionId, git.object.Id] = map.new()
+
+    let limits = config.limits
+    let mut tip_sig: Option[git.repository.Signature] = None
+    for edition in ordered {
+        let tree_id = export_dir_pinned(
+            reader,
+            snapshot,
+            schema,
+            edition.root,
+            limits,
+            mut repo,
+            mut blob_cache,
+            mut tree_cache,
+        )?
+        let mut parent_ids: List[git.object.Id] = list.with_capacity(list.len(edition.parents))
+        for parent_ed in edition.parents {
+            let Some(parent_git) = map.get(edition_commits, parent_ed) else {
+                return Error(Git("missing exported parent edition \(parent_ed)"))
+            }
+            list.push(mut parent_ids, clone(parent_git))
+        }
+        let sig = edition_signature(edition)
+        let msg = format_message(edition.message)?
+        let commit_id = git.repository.write_commit(
+            mut repo,
+            tree_id,
+            parent_ids,
+            clone(sig),
+            clone(sig),
+            msg,
+            no_sign,
+        )
+            ?=> Git
+        if edition.id == target_ref.edition {
+            tip_sig = Some(take sig)
+        }
+        map.insert(mut edition_commits, edition.id, take commit_id)
+    }
+
+    let Some(tip_commit) = map.get(edition_commits, target_ref.edition) else {
+        return Error(Git("target edition \(target_ref.edition) was not exported"))
+    }
+    let committer = match take tip_sig {
+        Some(take s) => take s,
+        None => return Error(Git("missing committer signature for target edition")),
+    }
+    let outcome = update_target_ref(mut repo, ref_name, existing, clone(tip_commit), committer)?
+    Ok(Exported(
+        project: clone(project),
+        target: clone(target),
+        target_ref,
+        ref_name: take ref_name,
+        tip_commit: clone(tip_commit),
+        editions_exported: list.len(ordered),
+        outcome,
+    ))
+}
+
+/// Pins a read-only `(reader, snapshot)` from `db` once and exports `(project, target)`.
+pub fn export_from_db(
+    db: store.Db,
+    schema: codebase.Schema,
+    project: String,
+    target: String,
+    destination: Dir,
+    config: Config,
+) -> Result[Exported, Error] waits {
+    let reader = store.reader(db) ?=> Store
+    let snapshot = store.snapshot(db)
+    export_target(reader, snapshot, schema, project, target, destination, config)
+}
+
+/// Pins a read-only `(reader, snapshot)` from a `store.ReadOnly` handle and exports
+/// `(project, target)`.
+pub fn export_from_read_only(
+    ro: store.ReadOnly,
+    schema: codebase.Schema,
+    project: String,
+    target: String,
+    destination: Dir,
+    config: Config,
+) -> Result[Exported, Error] waits {
+    let reader = store.read_only_reader(ro, READ_ONLY_PIN_BYTES) ?=> Store
+    let snapshot = store.read_only_snapshot(ro)
+    export_target(reader, snapshot, schema, project, target, destination, config)
+}
+
+/// Collects a target's complete reachable accepted history, directories, and blobs
+/// directly from a caller-provided pinned read-only `store.Tx`.
+pub fn collect_target(
+    tx: store.Tx,
+    schema: codebase.Schema,
+    project: String,
+    target: String,
+    config: Config,
+) -> Result[TargetSnapshot, Error] {
+    let _ = resolve_ref_name(target, config.ref_name)?
+    if config.history_page_size == 0 {
+        return Error(InvalidPageSize)
+    }
+    let target_ref = codebase.resolve_target(tx, schema, clone(project), clone(target)) ?=> Codebase
+    let editions = collect_ordered_history(
+        tx,
+        schema,
+        target_ref.edition,
+        config.history_page_size,
+    )?
+    let mut directories: Map[codebase.Digest, source_tree.directory.Directory] = map.new()
+    let mut blobs: Map[codebase.Digest, Bytes] = map.new()
+    for edition in editions {
+        collect_dir_tx(tx, schema, edition.root, config.limits, mut directories, mut blobs)?
+    }
+    Ok(TargetSnapshot(
+        project: clone(project),
+        target: clone(target),
+        target_ref,
+        editions: take editions,
+        directories: take directories,
+        blobs: take blobs,
+    ))
+}
+
+/// Writes a previously collected `TargetSnapshot` into a local Git repository in `destination`.
+pub fn write_snapshot(
+    snapshot: TargetSnapshot,
+    destination: Dir,
+    config: Config,
+) -> Result[Exported, Error] waits {
+    let ref_name = resolve_ref_name(snapshot.target, config.ref_name)?
+    let initial_branch = initial_branch_for(ref_name, snapshot.target)?
+
+    let mut repo = open_or_init_repo(destination, config.bare, config.format, initial_branch)?
+    let existing = read_existing_ref(mut repo, ref_name)?
+
+    let mut blob_cache: Map[codebase.Digest, git.object.Id] = map.new()
+    let mut tree_cache: Map[codebase.Digest, git.object.Id] = map.new()
+    let mut edition_commits: Map[codebase.EditionId, git.object.Id] = map.new()
+
+    let mut tip_sig: Option[git.repository.Signature] = None
+    for edition in snapshot.editions {
+        let tree_id = export_dir_snapshot(
+            snapshot,
+            edition.root,
+            mut repo,
+            mut blob_cache,
+            mut tree_cache,
+        )?
+        let mut parent_ids: List[git.object.Id] = list.with_capacity(list.len(edition.parents))
+        for parent_ed in edition.parents {
+            let Some(parent_git) = map.get(edition_commits, parent_ed) else {
+                return Error(Git("missing exported parent edition \(parent_ed)"))
+            }
+            list.push(mut parent_ids, clone(parent_git))
+        }
+        let sig = edition_signature(edition)
+        let msg = format_message(edition.message)?
+        let commit_id = git.repository.write_commit(
+            mut repo,
+            tree_id,
+            parent_ids,
+            clone(sig),
+            clone(sig),
+            msg,
+            no_sign,
+        )
+            ?=> Git
+        if edition.id == snapshot.target_ref.edition {
+            tip_sig = Some(take sig)
+        }
+        map.insert(mut edition_commits, edition.id, take commit_id)
+    }
+
+    let Some(tip_commit) = map.get(edition_commits, snapshot.target_ref.edition) else {
+        return Error(Git("target edition \(snapshot.target_ref.edition) was not exported"))
+    }
+    let committer = match take tip_sig {
+        Some(take s) => take s,
+        None => return Error(Git("missing committer signature for target edition")),
+    }
+    let outcome = update_target_ref(mut repo, ref_name, existing, clone(tip_commit), committer)?
+    Ok(Exported(
+        project: clone(snapshot.project),
+        target: clone(snapshot.target),
+        target_ref: snapshot.target_ref,
+        ref_name: take ref_name,
+        tip_commit: clone(tip_commit),
+        editions_exported: list.len(snapshot.editions),
+        outcome,
+    ))
+}
+
+fn no_sign(_: Bytes) -> Result[Option[String], String] waits {
+    Ok(None)
+}
+
+fn look_pinned[R](
+    reader: store.Reader,
+    snapshot: store.Snapshot,
+    body: scoped[view] fn(store.Tx) -> Result[R, Error],
+) -> Result[R, Error] waits {
+    let looked = store.look_scoped(reader, snapshot, Some(LOOK_STEPS), body) ?=> Store
+    match looked {
+        Seen(take seen) => {
+            let store.Seen(value: take value, ..) = take seen
+            take value
+        },
+        Failed(causes, _) => Error(Codebase(Failed(std.task.causes_text(causes)))),
+        Refused(capacity, _) => Error(Store(Full(capacity))),
+        Stopped(..) => Error(Codebase(OutOfTime)),
+    }
+}
+
+fn resolve_ref_name(target: String, custom: Option[String]) -> Result[String, Error] {
+    let name = match custom {
+        Some(explicit) => clone(explicit),
+        None => "refs/heads/\(target)",
+    }
+    if !string.starts_with(name, "refs/") || !git.repository.valid_ref(name) {
+        return Error(InvalidRefName(take name))
+    }
+    if let Some(branch) = string.strip_prefix(name, "refs/heads/") {
+        if result.is_err(git.repository.check_first_branch(clone(branch))) {
+            return Error(InvalidRefName(take name))
+        }
+    }
+    Ok(take name)
+}
+
+fn initial_branch_for(ref_name: String, target: String) -> Result[String, Error] {
+    if let Some(branch) = string.strip_prefix(ref_name, "refs/heads/") {
+        let _ = git.repository.check_first_branch(clone(branch))
+            ?=> |_| InvalidRefName(clone(ref_name))
+        return Ok(clone(branch))
+    }
+    if result.is_ok(git.repository.check_first_branch(clone(target))) {
+        return Ok(clone(target))
+    }
+    Ok("main")
+}
+
+fn collect_ordered_history(
+    tx: store.Tx,
+    schema: codebase.Schema,
+    tip_edition: codebase.EditionId,
+    page_size: u64,
+) -> Result[List[codebase.Edition], Error] {
+    let mut seen: Map[codebase.EditionId, codebase.Edition] = map.new()
+    let mut frontier: List[codebase.EditionId] = [tip_edition]
+    while !list.is_empty(frontier) {
+        let start = pop_max_id(mut frontier)
+        if map.contains(seen, start) {
+            continue
+        }
+        let page = codebase.walk_history(tx, schema, start, page_size) ?=> Codebase
+        let mut newly_added: List[codebase.EditionId] = []
+        for take ed in take page {
+            let id = ed.id
+            if !map.contains(seen, id) {
+                map.insert(mut seen, id, take ed)
+                list.push(mut newly_added, id)
+            }
+        }
+        for id in newly_added {
+            let Some(ed) = map.get(seen, id) else {
+                continue
+            }
+            for parent_id in ed.parents {
+                if !map.contains(seen, parent_id) {
+                    push_sorted_id(mut frontier, parent_id)
+                }
+            }
+        }
+    }
+    topo_sort_editions(seen)
+}
+
+fn push_sorted_id(mut frontier: List[codebase.EditionId], id: codebase.EditionId) {
+    list.push(mut frontier, id)
+    let mut at = list.len(frontier) - 1
+    while at > 0 && frontier[at - 1] > frontier[at] {
+        list.swap(mut frontier, at - 1, at)
+        at -= 1
+    }
+}
+
+fn pop_max_id(mut frontier: List[codebase.EditionId]) -> codebase.EditionId {
+    let next = option.unwrap(list.pop(mut frontier))
+    while !list.is_empty(frontier) && frontier[list.len(frontier) - 1] == next {
+        let _ = list.pop(mut frontier)
+    }
+    next
+}
+
+fn topo_sort_editions(
+    seen: Map[codebase.EditionId, codebase.Edition],
+) -> Result[List[codebase.Edition], Error] {
+    let mut ids: List[codebase.EditionId] = list.with_capacity(map.len(seen))
+    for (id, _) in seen {
+        list.push(mut ids, id)
+    }
+    list.sort_stable(
+        mut ids,
+        fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+
+    let mut indegree: Map[codebase.EditionId, u64] = map.new()
+    let mut children: Map[codebase.EditionId, List[codebase.EditionId]] = map.new()
+    for id in ids {
+        let Some(ed) = map.get(seen, id) else {
+            return Error(Codebase(NoEdition(id)))
+        }
+        let mut unique_parents: Map[codebase.EditionId, ()] = map.new()
+        let mut count = 0u64
+        for p in ed.parents {
+            if !map.contains(seen, p) {
+                return Error(Codebase(NoEdition(p)))
+            }
+            if !map.contains(unique_parents, p) {
+                map.insert(mut unique_parents, p, ())
+                count += 1
+                let mut list_for_p = match map.get(children, p) {
+                    Some(existing) => clone(existing),
+                    None => [],
+                }
+                list.push(mut list_for_p, id)
+                map.insert(mut children, p, take list_for_p)
+            }
+        }
+        map.insert(mut indegree, id, count)
+    }
+
+    let mut ready: List[codebase.EditionId] = []
+    for id in ids {
+        if map.get(indegree, id) == Some(0) {
+            push_ready_desc(mut ready, id)
+        }
+    }
+
+    let mut ordered: List[codebase.Edition] = list.with_capacity(list.len(ids))
+    while !list.is_empty(ready) {
+        let id = option.unwrap(list.pop(mut ready))
+        let Some(ed) = map.get(seen, id) else {
+            return Error(Codebase(NoEdition(id)))
+        }
+        list.push(mut ordered, clone(ed))
+        if let Some(kids) = map.get(children, id) {
+            for kid in kids {
+                let Some(deg) = map.get(indegree, kid) else {
+                    continue
+                }
+                let next_deg = deg - 1
+                map.insert(mut indegree, kid, next_deg)
+                if next_deg == 0 {
+                    push_ready_desc(mut ready, kid)
+                }
+            }
+        }
+    }
+
+    if list.len(ordered) != list.len(ids) {
+        for id in ids {
+            if let Some(deg) = map.get(indegree, id) && deg > 0 {
+                return Error(HistoryCycle(id))
+            }
+        }
+        return Error(HistoryCycle(0))
+    }
+    Ok(take ordered)
+}
+
+// Keeps `ready` in descending order so `list.pop` yields the smallest EditionId first.
+fn push_ready_desc(mut ready: List[codebase.EditionId], id: codebase.EditionId) {
+    list.push(mut ready, id)
+    let mut at = list.len(ready) - 1
+    while at > 0 && ready[at - 1] < ready[at] {
+        list.swap(mut ready, at - 1, at)
+        at -= 1
+    }
+}
+
+fn collect_dir_tx(
+    tx: store.Tx,
+    schema: codebase.Schema,
+    dir_id: codebase.Digest,
+    limits: codebase.Limits,
+    mut directories: Map[codebase.Digest, source_tree.directory.Directory],
+    mut blobs: Map[codebase.Digest, Bytes],
+) -> Result[(), Error] {
+    if map.contains(directories, dir_id) {
+        return Ok(())
+    }
+    let node = codebase.read_directory(tx, schema, dir_id, limits) ?=> Codebase
+    let entries = source_tree.directory.entries(node)
+    map.insert(mut directories, dir_id, take node)
+    for (_, entry) in entries {
+        match entry {
+            Leaf(id: blob_id, ..) => {
+                if !map.contains(blobs, blob_id) {
+                    let data = codebase.read_blob_bytes(tx, schema, blob_id, limits) ?=> Codebase
+                    map.insert(mut blobs, blob_id, take data)
+                }
+            },
+            Folder(id: child_id, summary: summary) => {
+                if summary.leaves > 0 {
+                    collect_dir_tx(tx, schema, child_id, limits, mut directories, mut blobs)?
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn export_dir_pinned(
+    reader: store.Reader,
+    snapshot: store.Snapshot,
+    schema: codebase.Schema,
+    dir_id: codebase.Digest,
+    limits: codebase.Limits,
+    mut repo: git.repository.Repository,
+    mut blob_cache: Map[codebase.Digest, git.object.Id],
+    mut tree_cache: Map[codebase.Digest, git.object.Id],
+) -> Result[git.object.Id, Error] waits {
+    if let Some(cached) = map.get(tree_cache, dir_id) {
+        return Ok(clone(cached))
+    }
+    let entries = look_pinned(
+        reader,
+        snapshot,
+        scoped fn(tx: store.Tx) -> Result[List[(Bytes, source_tree.directory.Entry)], Error] {
+            let node = codebase.read_directory(tx, schema, dir_id, limits) ?=> Codebase
+            Ok(source_tree.directory.entries(node))
+        },
+    )?
+    let mut git_entries: List[git.tree.Entry] = list.with_capacity(list.len(entries))
+    for (name, entry) in entries {
+        match entry {
+            Leaf(kind: kind, id: blob_id, ..) => {
+                let git_blob_id = match map.get(blob_cache, blob_id) {
+                    Some(cached) => clone(cached),
+                    None => {
+                        let data = look_pinned(
+                            reader,
+                            snapshot,
+                            scoped fn(tx: store.Tx) -> Result[Bytes, Error] {
+                                Ok(
+                                    codebase.read_blob_bytes(tx, schema, blob_id, limits)
+                                        ?=> Codebase,
+                                )
+                            },
+                        )?
+                        let id = git.repository.write_sound(mut repo, Blob, data) ?=> Git
+                        map.insert(mut blob_cache, blob_id, clone(id))
+                        take id
+                    },
+                }
+                list.push(
+                    mut git_entries,
+                    git.tree.Entry(
+                        mode: map_leaf_mode(kind),
+                        name: clone(name),
+                        id: take git_blob_id,
+                    ),
+                )
+            },
+            Folder(id: child_id, summary: summary) => {
+                if summary.leaves == 0 {
+                    continue
+                }
+                let child_git_id = export_dir_pinned(
+                    reader,
+                    snapshot,
+                    schema,
+                    child_id,
+                    limits,
+                    mut repo,
+                    mut blob_cache,
+                    mut tree_cache,
+                )?
+                list.push(
+                    mut git_entries,
+                    git.tree.Entry(mode: Directory, name: clone(name), id: take child_git_id),
+                )
+            },
+        }
+    }
+    let tree_id = git.repository.write_entries(mut repo, git_entries) ?=> Git
+    map.insert(mut tree_cache, dir_id, clone(tree_id))
+    Ok(take tree_id)
+}
+
+fn export_dir_snapshot(
+    snapshot: TargetSnapshot,
+    dir_id: codebase.Digest,
+    mut repo: git.repository.Repository,
+    mut blob_cache: Map[codebase.Digest, git.object.Id],
+    mut tree_cache: Map[codebase.Digest, git.object.Id],
+) -> Result[git.object.Id, Error] waits {
+    if let Some(cached) = map.get(tree_cache, dir_id) {
+        return Ok(clone(cached))
+    }
+    let Some(node) = map.get(snapshot.directories, dir_id) else {
+        return Error(Codebase(NoDirectory(dir_id)))
+    }
+    let entries = source_tree.directory.entries(node)
+    let mut git_entries: List[git.tree.Entry] = list.with_capacity(list.len(entries))
+    for (name, entry) in entries {
+        match entry {
+            Leaf(kind: kind, id: blob_id, ..) => {
+                let git_blob_id = match map.get(blob_cache, blob_id) {
+                    Some(cached) => clone(cached),
+                    None => {
+                        let Some(data) = map.get(snapshot.blobs, blob_id) else {
+                            return Error(Codebase(NoContent(blob_id)))
+                        }
+                        let id = git.repository.write_sound(mut repo, Blob, clone(data)) ?=> Git
+                        map.insert(mut blob_cache, blob_id, clone(id))
+                        take id
+                    },
+                }
+                list.push(
+                    mut git_entries,
+                    git.tree.Entry(
+                        mode: map_leaf_mode(kind),
+                        name: clone(name),
+                        id: take git_blob_id,
+                    ),
+                )
+            },
+            Folder(id: child_id, summary: summary) => {
+                if summary.leaves == 0 {
+                    continue
+                }
+                let child_git_id = export_dir_snapshot(
+                    snapshot,
+                    child_id,
+                    mut repo,
+                    mut blob_cache,
+                    mut tree_cache,
+                )?
+                list.push(
+                    mut git_entries,
+                    git.tree.Entry(mode: Directory, name: clone(name), id: take child_git_id),
+                )
+            },
+        }
+    }
+    let tree_id = git.repository.write_entries(mut repo, git_entries) ?=> Git
+    map.insert(mut tree_cache, dir_id, clone(tree_id))
+    Ok(take tree_id)
+}
+
+fn map_leaf_mode(kind: source_tree.directory.Kind) -> git.tree.Mode noalloc {
+    match kind {
+        Regular => File,
+        Executable => Executable,
+        Link => Link,
+    }
+}
+
+fn open_or_init_repo(
+    destination: Dir,
+    bare: bool,
+    format: git.object.Format,
+    initial_branch: String,
+) -> Result[git.repository.Repository, Error] waits {
+    let has_head = result.is_ok(host.stat(destination, "HEAD"))
+    let has_objects = result.is_ok(host.stat(destination, "objects"))
+    if has_head && has_objects {
+        return Ok(git.repository.open(destination, destination, Verified) ?=> Git)
+    }
+    if result.is_ok(host.stat(destination, ".git")) {
+        let git_dir = host.open_dir(destination, ".git")
+            ?=> |_| Git("cannot open existing .git directory")
+        return Ok(git.repository.open(git_dir, git_dir, Verified) ?=> Git)
+    }
+    Ok(git.repository.initialize(destination, bare, format, initial_branch) ?=> Git)
+}
+
+fn read_existing_ref(
+    mut repo: git.repository.Repository,
+    ref_name: String,
+) -> Result[Option[git.object.Id], Error] waits {
+    let Some(raw) = git.repository.stored_ref(repo, clone(ref_name)) ?=> Git else {
+        return Ok(None)
+    }
+    if string.starts_with(raw.value, "ref: ") {
+        return Error(SymbolicRef(clone(ref_name)))
+    }
+    let Some(take id) = git.object.parse(git.repository.format(repo), raw.value) else {
+        return Error(Git("corrupt Git reference \(ref_name)"))
+    }
+    match git.repository.object_kind(mut repo, clone(id)) ?=> Git {
+        Some(Commit) => Ok(Some(take id)),
+        _ => Error(NonCommitRef(ref_name: clone(ref_name), id: take id)),
+    }
+}
+
+fn update_target_ref(
+    mut repo: git.repository.Repository,
+    ref_name: String,
+    existing: Option[git.object.Id],
+    tip_commit: git.object.Id,
+    committer: git.repository.Signature,
+) -> Result[RefOutcome, Error] waits {
+    match existing {
+        None => {
+            let edit = git.repository.RefEdit(
+                name: clone(ref_name),
+                through: false,
+                old: Absent,
+                next: Object(clone(tip_commit)),
+                note: "codebase export",
+                log: false,
+            )
+            if let Some(fault) = git.repository.edit_ref(mut repo, edit, committer) ?=> Git {
+                return Error(Git("ref update rejected for \(ref_name): \(edit_fault_text(fault))"))
+            }
+            Ok(Created)
+        },
+        Some(old_id) => {
+            if old_id == tip_commit {
+                return Ok(Unchanged)
+            }
+            let is_ff = git.repository.is_ancestor(
+                mut repo,
+                git.object.hex(old_id),
+                git.object.hex(tip_commit),
+            )
+                ?=> Git
+            if !is_ff {
+                return Error(DivergedRef(
+                    ref_name: clone(ref_name),
+                    existing: old_id,
+                    exported: tip_commit,
+                ))
+            }
+            let edit = git.repository.RefEdit(
+                name: clone(ref_name),
+                through: false,
+                old: At(clone(old_id)),
+                next: Object(clone(tip_commit)),
+                note: "codebase export",
+                log: false,
+            )
+            if let Some(fault) = git.repository.edit_ref(mut repo, edit, committer) ?=> Git {
+                return Error(Git("ref update rejected for \(ref_name): \(edit_fault_text(fault))"))
+            }
+            Ok(FastForwarded(previous: old_id))
+        },
+    }
+}
+
+fn edit_fault_text(fault: git.repository.EditFault) -> String {
+    match fault {
+        BadName(name) => "bad reference name '\(name)'",
+        FileHeld(_, path) => "reference lock held for '\(path)'",
+        PackedHeld => "packed-refs lock held",
+        Unresolved(name) => "unresolved reference '\(name)'",
+        Damaged => "damaged reference store",
+        AlreadyThere => "reference already exists",
+        Differs(
+            actual,
+            expected,
+        ) => "reference moved concurrently (found \(actual), expected \(expected))",
+        InTheWay(name, other) => "reference '\(name)' conflicts with '\(other)'",
+        Twice(a, b) => "symbolic reference loop between '\(a)' and '\(b)'",
+        TwiceBelow(a, b) => "symbolic reference '\(a)' and target '\(b)' both updated",
+        Repeated(name) => "repeated reference '\(name)'",
+        Clash(a, b, _) => "directory/file clash between '\(a)' and '\(b)'",
+        NotLink(name) => "expected symbolic reference to '\(name)'",
+        LinkDiffers(a, b) => "symbolic reference differs ('\(a)' vs '\(b)')",
+        DanglingLink => "dangling symbolic reference",
+        NoObject(name, id) => "missing object \(id) for '\(name)'",
+        NotCommit(name, id) => "non-commit object \(id) for '\(name)'",
+        LogsBelow(name) => "reflog clash below '\(name)'",
+    }
+}

@@ -1,0 +1,63 @@
+pkg_v1.Package(
+    name: "hirsel.ai/codebase_export",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [
+        ("types.hirsel", "codebase_export"),
+        ("identity.hirsel", "codebase_export"),
+        ("export.hirsel", "codebase_export"),
+        ("main.hirsel", "main"),
+    ],
+    dependencies: [
+        (
+            "codebase",
+            Path(
+                package: "hirsel.ai/codebase",
+                major: 0,
+                path: "../core",
+                authority: [Dir, Clock],
+            ),
+        ),
+        (
+            "source_tree",
+            Published(
+                package: "hirsel.ai/source_tree",
+                major: 1,
+                root: "sha256:9057d907e3288c55a5cd0bfae798dd7408fe47650a1c7c0a6d4db400b86c6891",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/git",
+                    rev: "554fbcfde9564cc2a99d84cd70a3d837253dee4a",
+                    dir: Some("source_tree"),
+                ),
+                authority: [],
+            ),
+        ),
+        (
+            "git",
+            Published(
+                package: "hirsel.ai/git",
+                major: 1,
+                root: "sha256:7b46fde57c29390971b84d490e2876f642c2e7b629a633b122240b1e77b155c0",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/git",
+                    rev: "554fbcfde9564cc2a99d84cd70a3d837253dee4a",
+                    dir: Some("git"),
+                ),
+                authority: [Dir, Tasks],
+            ),
+        ),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+    ],
+    program: Some(Program(
+        module: Some("main"),
+        grants: Some([Clock, Random, Tasks, Dir("."), Args, Stdout, Stderr]),
+    )),
+    tests: Some(Tests(
+        sources: [("laws.hirsel", "codebase_export")],
+        grants: [Clock, Random, Tasks, Dir(".")],
+        runs: [],
+        root_limit: Some(2147483648),
+    )),
+)
