@@ -1,0 +1,308 @@
+// Frames between a compiler and whoever has the tree it builds, over two byte streams. A frame is a
+// tag, the length of its payload as a u32 and the payload. All numbers are little-endian. The
+// compiler asks and gets one reply before it asks again, and ends with a result.
+
+/// The bytes before a payload.
+pub const FRAME_HEADER: u64 = 5
+
+/// A file of 64 MiB and room for its framing.
+pub const MAX_FRAME_PAYLOAD: u64 = 68157440
+
+const NEED_DIRS: u8 = 1
+
+const NEED_FILES: u8 = 2
+
+const RESULT: u8 = 3
+
+const DIRS_REPLY: u8 = 129
+
+const FILES_REPLY: u8 = 130
+
+pub type ProtocolError: codec + key + shareable + send =
+/// The bytes end before the frame does.
+    Truncated
+    | TrailingBytes
+    | UnknownTag(u8)
+    | UnknownStatus(u8)
+    /// The payload is, or would be, larger than `MAX_FRAME_PAYLOAD`.
+    | Oversize(u64)
+    /// A request names nothing.
+    | NoItems
+
+pub type FrameHeader: plain {
+    tag: u8,
+    payload: u64,
+}
+
+/// What a compiler sends.
+pub type Request: send =
+    NeedDirs(List[Digest])
+    | NeedFiles(List[Digest])
+    /// The last frame, with the command's own output.
+    | Finished(exit_code: u8, output: Bytes)
+
+pub type Item: send + key =
+    Missing
+    | Found(Bytes)
+    /// There, but larger than is served.
+    | TooLarge(u64)
+
+/// What a compiler gets, with one item for each ID it asked for, in that order.
+pub type Reply: send = Dirs(List[Item]) | Files(List[Item])
+
+/// Reads the first `FRAME_HEADER` bytes of a frame. Refuses a payload that is too large, so that no
+/// room is made for one.
+pub fn decode_header(header: Bytes) -> Result[FrameHeader, Error] {
+    if list.len(header) < FRAME_HEADER {
+        return Error(Protocol(Truncated))
+    }
+    let tag = header[0]
+    if !(tag >= NEED_DIRS && tag <= RESULT) && tag != DIRS_REPLY && tag != FILES_REPLY {
+        return Error(Protocol(UnknownTag(tag)))
+    }
+    let length: u32 = list.word_le(header, 1)
+    let payload: u64 = int.widen(length)
+    if payload > MAX_FRAME_PAYLOAD {
+        return Error(Protocol(Oversize(payload)))
+    }
+    Ok(FrameHeader(tag, payload))
+}
+
+pub fn encode_request(request: Request) -> Result[Bytes, Error] {
+    match request {
+        NeedDirs(ids) => encode_ids(NEED_DIRS, ids),
+        NeedFiles(ids) => encode_ids(NEED_FILES, ids),
+        Finished(exit_code: exit_code, output: output) => {
+            let mut frame = frame_of(RESULT, 1 + list.len(output))?
+            list.push(mut frame, exit_code)
+            list.append(mut frame, output)
+            Ok(take frame)
+        },
+    }
+}
+
+/// Reads one whole frame from a compiler.
+pub fn decode_request(frame: Bytes) -> Result[Request, Error] {
+    let header = whole_frame(frame)?
+    let mut at = FRAME_HEADER
+    if header.tag == RESULT {
+        need(frame, at, 1)?
+        return Ok(Finished(
+            exit_code: frame[at],
+            output: clone(list.slice(frame, at + 1, list.len(frame))),
+        ))
+    }
+    if header.tag != NEED_DIRS && header.tag != NEED_FILES {
+        return Error(Protocol(UnknownTag(header.tag)))
+    }
+    let count = take_u32(frame, mut at)?
+    if count == 0 {
+        return Error(Protocol(NoItems))
+    }
+    need(frame, at, count * 32)?
+    let mut ids: List[Digest] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        list.push(mut ids, option.unwrap(inline.from_bytes(list.slice(frame, at, at + 32))))
+        at += 32
+    }
+    if at != list.len(frame) {
+        return Error(Protocol(TrailingBytes))
+    }
+    if header.tag == NEED_DIRS {
+        Ok(NeedDirs(take ids))
+    } else {
+        Ok(NeedFiles(take ids))
+    }
+}
+
+pub fn encode_reply(reply: Reply) -> Result[Bytes, Error] {
+    let (tag, items) = match reply {
+        Dirs(items) => (DIRS_REPLY, view items),
+        Files(items) => (FILES_REPLY, view items),
+    }
+    let mut size = 4u64
+    for item in items {
+        size += item_size(item)
+    }
+    let mut frame = frame_of(tag, size)?
+    let count: u32 = int.narrow(list.len(items))
+    list.put_word_le(mut frame, count)
+    for item in items {
+        match item {
+            Missing => list.push(mut frame, 0),
+            Found(data) => {
+                list.push(mut frame, 1)
+                let length: u32 = int.narrow(list.len(data))
+                list.put_word_le(mut frame, length)
+                list.append(mut frame, data)
+            },
+            TooLarge(actual) => {
+                list.push(mut frame, 2)
+                list.put_word_le(mut frame, actual)
+            },
+        }
+    }
+    Ok(take frame)
+}
+
+/// Reads one whole frame sent to a compiler.
+pub fn decode_reply(frame: Bytes) -> Result[Reply, Error] {
+    let header = whole_frame(frame)?
+    if header.tag != DIRS_REPLY && header.tag != FILES_REPLY {
+        return Error(Protocol(UnknownTag(header.tag)))
+    }
+    let mut at = FRAME_HEADER
+    let count = take_u32(frame, mut at)?
+    // Each item takes a byte or more, so a count alone makes no room.
+    need(frame, at, count)?
+    let mut items: List[Item] = []
+    for _ in 0u64 .. count {
+        need(frame, at, 1)?
+        let status = frame[at]
+        at += 1
+        if status == 0 {
+            list.push(mut items, Missing)
+        } else if status == 1 {
+            let length = take_u32(frame, mut at)?
+            need(frame, at, length)?
+            list.push(mut items, Found(clone(list.slice(frame, at, at + length))))
+            at += length
+        } else if status == 2 {
+            need(frame, at, 8)?
+            list.push(mut items, TooLarge(list.word_le(frame, at)))
+            at += 8
+        } else {
+            return Error(Protocol(UnknownStatus(status)))
+        }
+    }
+    if at != list.len(frame) {
+        return Error(Protocol(TrailingBytes))
+    }
+    if header.tag == DIRS_REPLY {
+        Ok(Dirs(take items))
+    } else {
+        Ok(Files(take items))
+    }
+}
+
+/// Answers a compiler from a pinned view, or returns None for its result. Files over
+/// `limits.tree.file` and directories over `limits.tree.directory` are `TooLarge`. Refuses a request
+/// whose reply would not fit in a frame before it reads any file.
+pub fn serve_request(
+    tx: store.Tx,
+    schema: Schema,
+    request: Request,
+    limits: Limits,
+) -> Result[Option[Reply], Error] {
+    let mut items: List[Item] = []
+    let mut size = 4u64
+    match request {
+        Finished(..) => Ok(None),
+        NeedDirs(ids) => {
+            if list.is_empty(ids) {
+                return Error(Protocol(NoItems))
+            }
+            for id in ids {
+                let item = match store.fetch(tx, schema.directories, id) ?=> Store {
+                    None => Missing,
+                    Some(take data) => if list.len(data) > limits.tree.directory {
+                        TooLarge(list.len(data))
+                    } else {
+                        Found(take data)
+                    },
+                }
+                size += item_size(item)
+                check_payload(size)?
+                list.push(mut items, take item)
+            }
+            Ok(Some(Dirs(take items)))
+        },
+        NeedFiles(ids) => {
+            if list.is_empty(ids) {
+                return Error(Protocol(NoItems))
+            }
+            for id in ids {
+                size += match store.blob_stat(tx, schema.contents, id) ?=> Store {
+                    None => 1,
+                    Some(info) => if info.size > limits.tree.file {
+                        9
+                    } else {
+                        5 + info.size
+                    },
+                }
+                check_payload(size)?
+            }
+            for id in ids {
+                let item = match read_blob_bytes(tx, schema, id, limits) {
+                    Ok(take data) => Found(take data),
+                    Error(NoContent(_)) => Missing,
+                    Error(TooLarge(size: actual, ..)) => TooLarge(actual),
+                    Error(take why) => return Error(take why),
+                }
+                list.push(mut items, take item)
+            }
+            Ok(Some(Files(take items)))
+        },
+    }
+}
+
+fn item_size(item: Item) -> u64 {
+    match item {
+        Missing => 1,
+        Found(data) => 5 + list.len(data),
+        TooLarge(_) => 9,
+    }
+}
+
+fn check_payload(size: u64) -> Result[(), Error] {
+    if size > MAX_FRAME_PAYLOAD {
+        return Error(Protocol(Oversize(size)))
+    }
+    Ok(())
+}
+
+fn frame_of(tag: u8, payload: u64) -> Result[Bytes, Error] {
+    check_payload(payload)?
+    let mut frame: Bytes = list.with_capacity(FRAME_HEADER + payload)
+    list.push(mut frame, tag)
+    let length: u32 = int.narrow(payload)
+    list.put_word_le(mut frame, length)
+    Ok(take frame)
+}
+
+fn encode_ids(tag: u8, ids: List[Digest]) -> Result[Bytes, Error] {
+    if list.is_empty(ids) {
+        return Error(Protocol(NoItems))
+    }
+    let mut frame = frame_of(tag, 4 + 32 * list.len(ids))?
+    let count: u32 = int.narrow(list.len(ids))
+    list.put_word_le(mut frame, count)
+    for id in ids {
+        list.append(mut frame, bytebuf.view_inline(id, 0, 32))
+    }
+    Ok(take frame)
+}
+
+fn whole_frame(frame: Bytes) -> Result[FrameHeader, Error] {
+    let header = decode_header(frame)?
+    need(frame, FRAME_HEADER, header.payload)?
+    if list.len(frame) != FRAME_HEADER + header.payload {
+        return Error(Protocol(TrailingBytes))
+    }
+    Ok(header)
+}
+
+// Whether `size` more bytes follow. A count of u32 times 32 stays far below what a u64 holds.
+fn need(frame: Bytes, at: u64, size: u64) -> Result[(), Error] {
+    if list.len(frame) - at < size {
+        return Error(Protocol(Truncated))
+    }
+    Ok(())
+}
+
+fn take_u32(frame: Bytes, mut at: u64) -> Result[u64, Error] {
+    need(frame, at, 4)?
+    let number: u32 = list.word_le(frame, at)
+    at += 4
+    Ok(int.widen(number))
+}

@@ -1,0 +1,178 @@
+/// Content that the Store holds, as an edit names it.
+pub type Content: codec + key + shareable + send {
+    id: Digest,
+    size: u64,
+}
+
+/// Stores the bytes of a file under their SHA-256, unless the Store has them. Several transactions
+/// write large content. It is durable with the first durable commit that follows, which includes
+/// that of any edit that names it.
+pub fn stage_blob(
+    mut db: store.Db,
+    schema: Schema,
+    data: Bytes,
+    limits: Limits,
+) -> Result[Content, Error] waits {
+    let size = list.len(data)
+    check_size(FileBytes, size, order.min(limits.tree.file, CONTENT_LIMIT))?
+    stage(mut db, schema, data)
+}
+
+/// Stores the target of a symbolic link, as `stage_blob` does for a file. Edits store the targets
+/// they name themselves.
+pub fn stage_link(
+    mut db: store.Db,
+    schema: Schema,
+    target: Bytes,
+    limits: Limits,
+) -> Result[Content, Error] waits {
+    check_link(target, limits)?
+    stage(mut db, schema, target)
+}
+
+/// As `stage_blob`, in the caller's transaction. The Store refuses a transaction of more than about
+/// 16 MiB.
+pub fn put_blob(
+    mut tx: store.Tx,
+    schema: Schema,
+    data: Bytes,
+    limits: Limits,
+) -> Result[Content, Error] {
+    check_size(FileBytes, list.len(data), order.min(limits.tree.file, CONTENT_LIMIT))?
+    put_content(mut tx, schema, data)
+}
+
+/// Removes up to `limit` rows of uploads that began before `stale_before_ms` and never became
+/// content, and returns how many it removed. Zero means that none are left.
+pub fn sweep_uploads(
+    mut tx: store.Tx,
+    schema: Schema,
+    stale_before_ms: u64,
+    limit: u64,
+) -> Result[u64, Error] {
+    Ok(store.blob_sweep(mut tx, schema.contents, stale_before_ms, limit) ?=> Store)
+}
+
+fn check_link(target: Bytes, limits: Limits) -> Result[(), Error] {
+    if list.is_empty(target) {
+        return Error(InvalidLink(EmptyLink))
+    }
+    if list.contains(target, 0) {
+        return Error(InvalidLink(NulInLink))
+    }
+    check_size(LinkBytes, list.len(target), limits.tree.link)
+}
+
+fn stage(mut db: store.Db, schema: Schema, data: Bytes) -> Result[Content, Error] waits {
+    let content = Content(id: std.sha256.hash(data), size: list.len(data))
+    let chunk: u64 = int.widen(CHUNK)
+    if content.size <= chunk {
+        let _ = transact(
+            mut db,
+            scoped fn(mut tx: store.Tx) -> Result[(), Error] {
+                attach(mut tx, schema, content, data)
+            },
+        )?
+        return Ok(content)
+    }
+    let (
+        begun,
+        _,
+    ) = transact(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Option[store.BlobUpload], Error] {
+            if has_content(tx, schema, content)? {
+                return Ok(None)
+            }
+            Ok(Some(store.blob_begin(mut tx, schema.contents) ?=> Store))
+        },
+    )?
+    let Some(upload) = begun else {
+        return Ok(content)
+    }
+    let staged = finish_upload(mut db, schema, content, upload, data)
+    if !result.is_ok(staged) {
+        // What this can't remove is left to `sweep_uploads`.
+        let _ = transact(
+            mut db,
+            scoped fn(mut tx: store.Tx) -> Result[bool, Error] {
+                Ok(store.blob_abort(mut tx, schema.contents, upload) ?=> Store)
+            },
+        )
+    }
+    staged?
+    Ok(content)
+}
+
+fn finish_upload(
+    mut db: store.Db,
+    schema: Schema,
+    content: Content,
+    upload: store.BlobUpload,
+    data: Bytes,
+) -> Result[(), Error] waits {
+    let mut from = 0u64
+    while from < content.size {
+        let to = order.min(from + int.widen(CHUNK), content.size)
+        let _ = transact(
+            mut db,
+            scoped fn(mut tx: store.Tx) -> Result[(), Error] {
+                let _ = store.blob_append(
+                    mut tx,
+                    schema.contents,
+                    upload,
+                    list.slice(data, from, to),
+                )
+                    ?=> Store
+                Ok(())
+            },
+        )?
+        from = to
+    }
+    let _ = transact(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[(), Error] {
+            // An attach would replace what another upload of the same bytes attached meanwhile.
+            if has_content(tx, schema, content)? {
+                let _ = store.blob_abort(mut tx, schema.contents, upload) ?=> Store
+            } else {
+                let _ = store.blob_attach(mut tx, schema.contents, content.id, upload) ?=> Store
+            }
+            Ok(())
+        },
+    )?
+    Ok(())
+}
+
+fn put_content(mut tx: store.Tx, schema: Schema, data: Bytes) -> Result[Content, Error] {
+    let content = Content(id: std.sha256.hash(data), size: list.len(data))
+    attach(mut tx, schema, content, data)?
+    Ok(content)
+}
+
+fn attach(mut tx: store.Tx, schema: Schema, content: Content, data: Bytes) -> Result[(), Error] {
+    if has_content(tx, schema, content)? {
+        return Ok(())
+    }
+    let upload = store.blob_begin(mut tx, schema.contents) ?=> Store
+    let mut from = 0u64
+    while from < content.size {
+        let to = order.min(from + int.widen(CHUNK), content.size)
+        let _ = store.blob_append(mut tx, schema.contents, upload, list.slice(data, from, to))
+            ?=> Store
+        from = to
+    }
+    let _ = store.blob_attach(mut tx, schema.contents, content.id, upload) ?=> Store
+    Ok(())
+}
+
+// Whether the Store has this content, which must then have the size given.
+fn has_content(tx: store.Tx, schema: Schema, content: Content) -> Result[bool, Error] {
+    let Some(info) = store.blob_stat(tx, schema.contents, content.id) ?=> Store else {
+        return Ok(false)
+    }
+    if info.size != content.size {
+        return Error(WrongSize(id: content.id, stored: info.size, named: content.size))
+    }
+    Ok(true)
+}

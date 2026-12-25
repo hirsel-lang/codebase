@@ -1,0 +1,55 @@
+// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("claim_rule@1", LockRow(
+            kind: Toolchain,
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/aws_sigv4@1", LockRow(
+            kind: Published(
+                version: "1.0.5",
+                root: "sha256:8d73dc17e3960daa161782080e92dcfec28ae64ee912c328b5818ea433734118",
+                source: Via("hirsel.ai/s3@2"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/codebase@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "core",
+            ),
+            edges: ["hirsel.ai/source_tree@1", "std@1", "store@1"],
+        )),
+        ("hirsel.ai/codebase_cli@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "cli",
+            ),
+            edges: ["hirsel.ai/codebase@0", "hirsel.ai/source_tree@1", "std@1", "store@1"],
+        )),
+        ("hirsel.ai/s3@2", LockRow(
+            kind: Published(
+                version: "2.0.6",
+                root: "sha256:96e98f3efe04596996f86bdf5e290aff9f61e25cff21a322e4a1bf1eda38346f",
+                source: Via("store@1"),
+            ),
+            edges: ["hirsel.ai/aws_sigv4@1", "std@1"],
+        )),
+        ("hirsel.ai/source_tree@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:9057d907e3288c55a5cd0bfae798dd7408fe47650a1c7c0a6d4db400b86c6891",
+                source: Git(url: "https://github.com/hirsel-lang/git", rev: "554fbcfde9564cc2a99d84cd70a3d837253dee4a", dir: Some("source_tree")),
+            ),
+            edges: ["std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+        ("store@1", LockRow(
+            kind: Toolchain,
+            edges: ["claim_rule@1", "hirsel.ai/s3@2", "std@1"],
+        )),
+    ],
+)

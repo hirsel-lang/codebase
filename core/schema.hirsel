@@ -1,0 +1,338 @@
+//! Source revisions, changes, proposals and build receipts kept in one Store.
+//!
+//! Reads take a pinned `store.Tx`. Workflow operations take a `mut store.Tx`, so an application
+//! can check who may act, act and record its own rows in one transaction. The operations that need
+//! several transactions take the `store.Db` and wait.
+
+/// The SHA-256 of exact bytes, or the ID of a directory.
+pub type Digest = source_tree.directory.Digest
+
+/// Counts from 1 over the whole Store. An edition's parents have lower IDs than it.
+pub type EditionId = u64
+
+pub type ProposalId = u64
+
+pub type ConflictId = u64
+
+pub type ReceiptId = u64
+
+/// Where a target or a change stands. Each update adds 1 to the generation, also one that goes back
+/// to an earlier root, so a Ref read before an update never equals one read after it.
+pub type Ref: codec + key + shareable + send {
+    edition: EditionId,
+    root: Digest,
+    generation: u64,
+}
+
+/// An immutable revision of a project.
+pub type Edition: shareable + send {
+    id: EditionId,
+    project: String,
+    /// The change it was saved in, or None for one made on a target.
+    change: Option[String],
+    /// Empty for the first of a project. A merge has the side it was merged into first.
+    parents: List[EditionId],
+    /// The edition its change started from or was last rebased onto.
+    base: Option[EditionId],
+    root: Digest,
+    summary: source_tree.directory.Summary,
+    author: String,
+    message: String,
+    created_ms: u64,
+}
+
+/// What one operation accepts. Crossing a limit is an error and never cuts a result short.
+pub type Limits: shareable + send {
+    tree: source_tree.directory.Limits,
+}
+
+pub type Error: send =
+    Store(store.Error)
+    /// The transaction was cut short by a fault, which this describes. Nothing was written.
+    | Failed(String)
+    | OutOfTime
+    /// A batch of edits or a merge was refused.
+    | Tree(source_tree.tree.Refusal)
+    /// Bytes under a directory's ID are not that directory, or exceed a limit.
+    | Directory(id: Digest, why: source_tree.directory.Refusal)
+    | NoProject(String)
+    | NoTarget(String)
+    | NoEdition(EditionId)
+    | NoChange(String)
+    | NoProposal(ProposalId)
+    | NoConflict(ConflictId)
+    | NoDirectory(Digest)
+    | NoContent(Digest)
+    /// The project, target or change is already there. Names are never used again.
+    | Exists(String)
+    | InvalidName(String)
+    | InvalidPath(String)
+    | InvalidLink(source_tree.directory.Refusal)
+    /// The bytes under this ID are not its content.
+    | WrongContent(Digest)
+    /// An edit gives content another size than it has.
+    | WrongSize(id: Digest, stored: u64, named: u64)
+    | TooLarge(what: Bounded, size: u64, limit: u64)
+    /// A page of no entries would never end.
+    | ZeroLimit
+    /// The edition belongs to another project.
+    | Foreign(EditionId)
+    /// The change or target has moved on from the Ref that the request names.
+    | StaleRef(current: Ref)
+    /// The target was reverted after the proposal observed it.
+    | ObsoleteProposal(ProposalId)
+    /// The proposal has landed, or a resolution took its place.
+    | ProposalClosed(ProposalId)
+    | NothingToLand(EditionId)
+    /// The edition is not the target's head or one that led to it.
+    | NotInHistory(EditionId)
+    | ConflictClosed(ConflictId)
+    /// No choice, or more than one, for this path of the conflict.
+    | Unresolved(path: String)
+    | NoClash(path: String)
+    /// The receipt is for another root than its edition has.
+    | WrongRoot(edition: EditionId, root: Digest)
+    /// The receipt is for another edition, root, job, lock or toolchain.
+    | ReceiptMismatch(ReceiptId)
+    /// The key was used in this project for a different request.
+    | KeyReused(String)
+    | Protocol(ProtocolError)
+
+pub type Bounded: codec + key + shareable + send =
+    FileBytes
+    | LinkBytes
+    | DirectoryBytes
+    | HeldBytes
+    | TextBytes
+    | DiagnosticBytes
+    | Reviews
+    | History
+
+/// The handles of the library's collections in one Store.
+pub opaque type Schema: shareable + send {
+    directories: store.Table[Digest, Bytes],
+    contents: store.Blobs[Digest],
+    projects: store.Table[String, ProjectRow],
+    editions: store.Table[EditionId, EditionRow],
+    // By project and name.
+    targets: store.Table[(String, String), TargetRow],
+    changes: store.Table[(String, String), Change],
+    proposals: store.Table[ProposalId, Proposal],
+    conflicts: store.Table[ConflictId, ConflictRow],
+    receipts: store.Table[(EditionId, ReceiptId), Receipt],
+    // By project and request key.
+    requests: store.Table[(String, String), RequestRow],
+    last_edition: store.Cell[u64],
+    last_proposal: store.Cell[u64],
+    last_conflict: store.Cell[u64],
+    last_receipt: store.Cell[u64],
+}
+
+type ProjectRow: codec + shareable + send {
+    first: EditionId,
+    created_ms: u64,
+}
+
+type EditionRow: codec + shareable + send {
+    project: String,
+    change: Option[String],
+    parents: List[EditionId],
+    base: Option[EditionId],
+    root: Digest,
+    leaves: u64,
+    path_bytes: u64,
+    longest: u64,
+    author: String,
+    message: String,
+    created_ms: u64,
+}
+
+type TargetRow: codec + shareable + send {
+    head: Ref,
+    // The generation of the last revert. Proposals that observed an earlier one are obsolete.
+    reverted: u64,
+}
+
+// What a request with a key was answered with.
+type RequestRow: codec + shareable + send {
+    fingerprint: Digest,
+    answer: Answer,
+}
+
+type Answer: codec + shareable + send = Moved(Ref) | Numbered(u64) | Clashed(ConflictId)
+
+const CHUNK: u32 = 1048576
+
+const CONTENT_LIMIT: u64 = 67108864
+
+/// Sized for a repository of some ten thousand files, with room to grow.
+pub fn default_limits() -> Limits {
+    Limits(
+        tree: source_tree.directory.Limits(
+            path: 4096,
+            link: 4096,
+            file: 67108864,
+            charge: 16777216,
+            directory: 4194304,
+            edits: 65536,
+            folders: 65536,
+            held: 67108864,
+        ),
+    )
+}
+
+/// Declares the collections, all named `codebase.*`, next to those of the application. Fits
+/// `store.bind_declaration`, `store.bind_read_only` and `store.bind_snapshot`.
+pub fn declare_schema(mut d: store.Declare) -> Result[Schema, store.Error] {
+    let directories: store.TableDecl[
+        Digest,
+        Bytes,
+    ] = store.declare_table(mut d, "codebase.directories")?
+    let projects: store.TableDecl[
+        String,
+        ProjectRow,
+    ] = store.declare_table(mut d, "codebase.projects")?
+    let editions: store.TableDecl[
+        EditionId,
+        EditionRow,
+    ] = store.declare_table(mut d, "codebase.editions")?
+    let targets: store.TableDecl[
+        (String, String),
+        TargetRow,
+    ] = store.declare_table(mut d, "codebase.targets")?
+    let changes: store.TableDecl[
+        (String, String),
+        Change,
+    ] = store.declare_table(mut d, "codebase.changes")?
+    let proposals: store.TableDecl[
+        ProposalId,
+        Proposal,
+    ] = store.declare_table(mut d, "codebase.proposals")?
+    let conflicts: store.TableDecl[
+        ConflictId,
+        ConflictRow,
+    ] = store.declare_table(mut d, "codebase.conflicts")?
+    let receipts: store.TableDecl[
+        (EditionId, ReceiptId),
+        Receipt,
+    ] = store.declare_table(mut d, "codebase.receipts")?
+    let requests: store.TableDecl[
+        (String, String),
+        RequestRow,
+    ] = store.declare_table(mut d, "codebase.requests")?
+    Ok(Schema(
+        directories: store.finish(mut d, take directories)?,
+        contents: store.declare_blobs(
+            mut d,
+            "codebase.contents",
+            std.codec.key_of(),
+            store.BlobLimits(chunk: CHUNK, max: CONTENT_LIMIT),
+        )?,
+        projects: store.finish(mut d, take projects)?,
+        editions: store.finish(mut d, take editions)?,
+        targets: store.finish(mut d, take targets)?,
+        changes: store.finish(mut d, take changes)?,
+        proposals: store.finish(mut d, take proposals)?,
+        conflicts: store.finish(mut d, take conflicts)?,
+        receipts: store.finish(mut d, take receipts)?,
+        requests: store.finish(mut d, take requests)?,
+        last_edition: store.declare_cell(mut d, "codebase.last_edition", std.codec.of())?,
+        last_proposal: store.declare_cell(mut d, "codebase.last_proposal", std.codec.of())?,
+        last_conflict: store.declare_cell(mut d, "codebase.last_conflict", std.codec.of())?,
+        last_receipt: store.declare_cell(mut d, "codebase.last_receipt", std.codec.of())?,
+    ))
+}
+
+/// Creates the collections in a new Store and finds them again in one that has them.
+pub fn open_schema(mut db: store.Db) -> Result[Schema, Error] waits {
+    Ok(store.bind_declaration(mut db, Migrate, declare_schema) ?=> Store)
+}
+
+/// Runs `body` in one transaction and returns once its writes are durable. An error undoes them.
+/// `body` can run more than once. It must not hash or compile: do that before.
+pub fn commit[R](
+    mut db: store.Db,
+    body: scoped[view] fn(mut store.Tx) -> Result[R, Error],
+) -> Result[R, Error] waits {
+    let (value, ticket) = transact(mut db, body)?
+    store.durable(mut db, ticket) ?=> Store
+    Ok(take value)
+}
+
+/// Runs `body` against the Store as it is now.
+pub fn look[R](
+    db: store.Db,
+    body: scoped[view] fn(store.Tx) -> Result[R, Error],
+) -> Result[R, Error] waits {
+    let reader = store.reader(db) ?=> Store
+    let looked = store.look_scoped(reader, store.snapshot(db), Some(STEPS), body) ?=> Store
+    match looked {
+        Seen(take seen) => {
+            let store.Seen(value: take value, ..) = take seen
+            take value
+        },
+        Failed(causes, _) => Error(Failed(std.task.causes_text(causes))),
+        Refused(capacity, _) => Error(Store(Full(capacity))),
+        Stopped(..) => Error(OutOfTime),
+    }
+}
+
+// Every loop in a body ends by a limit of its own, so this only stops a fault.
+const STEPS: u64 = 1099511627776
+
+// Commits without waiting for the disk. A later durable ticket covers this one.
+fn transact[R](
+    mut db: store.Db,
+    body: scoped[view] fn(mut store.Tx) -> Result[R, Error],
+) -> Result[(R, store.Ticket), Error] waits {
+    match store.run_scoped(mut db, Some(STEPS), body) ?=> Store {
+        Committed(take done) => {
+            let store.Done(value: take value, ticket: ticket, ..) = take done
+            Ok((take value, ticket))
+        },
+        Aborted(take undone) => {
+            let store.Undone(value: take why, ..) = take undone
+            Error(take why)
+        },
+        Failed(Raised(causes)) => Error(Failed(std.task.causes_text(causes))),
+        Failed(Conflict(name)) => Error(Store(Conflict(clone(name)))),
+        Failed(Drift(name)) => Error(Store(Drift(clone(name)))),
+        Refused(capacity) => Error(Store(Full(capacity))),
+        Stopped(_) => Error(OutOfTime),
+    }
+}
+
+fn next_number(mut tx: store.Tx, last: store.Cell[u64]) -> Result[u64, Error] {
+    let found = store.cell_fetch(tx, last) ?=> Store
+    let number = option.unwrap_or(found, 0) + 1
+    store.cell_set(mut tx, last, number) ?=> Store
+    Ok(number)
+}
+
+const NAME_LIMIT: u64 = 255
+
+const TEXT_LIMIT: u64 = 65536
+
+fn check_name(name: String) -> Result[(), Error] {
+    let raw = string.as_bytes(name)
+    if list.is_empty(raw) || list.len(raw) > NAME_LIMIT {
+        return Error(InvalidName(clone(name)))
+    }
+    for byte in raw {
+        if byte < 32 || byte == 127 {
+            return Error(InvalidName(clone(name)))
+        }
+    }
+    Ok(())
+}
+
+fn check_text(text: String) -> Result[(), Error] {
+    check_size(TextBytes, string.byte_len(text), TEXT_LIMIT)
+}
+
+fn check_size(what: Bounded, size: u64, limit: u64) -> Result[(), Error] {
+    if size > limit {
+        return Error(TooLarge(what, size, limit))
+    }
+    Ok(())
+}

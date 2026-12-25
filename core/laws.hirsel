@@ -1,0 +1,1377 @@
+// Trees are held against lists written by hand: a line for each file, with its path, `-` for a
+// regular file, `x` for an executable or `>` for a link, and its content.
+
+fn memory(c: Clock, r: Random) -> Result[store.Db, Error] {
+    let opening = store.writer_opening(Memory, 536870912, store.default_settings())
+    Ok(store.memory(c, r, opening) ?=> Store)
+}
+
+fn begin(mut db: store.Db) -> Result[(Schema, Ref), Error] waits {
+    let schema = open_schema(mut db)?
+    let head = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            create_project(
+                mut tx,
+                schema,
+                CreateProject(
+                    project: "p",
+                    target: "main",
+                    author: "ann",
+                    message: "start",
+                    request_key: None,
+                ),
+            )
+        },
+    )?
+    Ok((schema, head))
+}
+
+fn raw(text: String) -> Bytes {
+    clone(string.as_bytes(text))
+}
+
+fn file(text: String) -> source_tree.tree.Next {
+    File(id: std.sha256.hash(string.as_bytes(text)), size: string.byte_len(text), executable: false)
+}
+
+fn program(text: String) -> source_tree.tree.Next {
+    File(id: std.sha256.hash(string.as_bytes(text)), size: string.byte_len(text), executable: true)
+}
+
+fn link(target: String) -> source_tree.tree.Next {
+    Link(target: raw(target))
+}
+
+fn entry(next: source_tree.tree.Next) -> source_tree.directory.Entry {
+    option.unwrap(placed(next))
+}
+
+fn add(path: String, take next: source_tree.tree.Next) -> source_tree.tree.Change {
+    Write(path: raw(path), old: None, next: take next)
+}
+
+fn change_to(
+    path: String,
+    old: source_tree.tree.Next,
+    take next: source_tree.tree.Next,
+) -> source_tree.tree.Change {
+    Write(path: raw(path), old: Some(entry(old)), next: take next)
+}
+
+fn stage_texts(mut db: store.Db, s: Schema, texts: List[String]) -> Result[(), Error] waits {
+    for text in texts {
+        let _ = stage_blob(mut db, s, string.as_bytes(text), default_limits())?
+    }
+    Ok(())
+}
+
+fn open_at(
+    mut db: store.Db,
+    s: Schema,
+    change: String,
+    take from: ChangeStart,
+) -> Result[Ref, Error] waits {
+    let request = OpenChange(
+        project: "p",
+        change: clone(change),
+        from: take from,
+        author: "ann",
+        request_key: None,
+    )
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            open_change(mut tx, s, request)
+        },
+    )
+}
+
+fn import_files(
+    mut db: store.Db,
+    s: Schema,
+    expected: Ref,
+    take files: List[ImportFile],
+    request_key: Option[String],
+) -> Result[Ref, Error] waits {
+    let request = ImportTree(
+        project: "p",
+        target: "main",
+        expected,
+        files: take files,
+        author: "ann",
+        message: "import",
+        request_key: clone(request_key),
+    )
+    import_tree(mut db, s, request, default_limits())
+}
+
+fn edit_keyed(
+    mut db: store.Db,
+    s: Schema,
+    change: String,
+    expected: Ref,
+    take edits: List[source_tree.tree.Change],
+    key: Option[String],
+) -> Result[Saved, Error] waits {
+    let request = EditChange(
+        project: "p",
+        change: clone(change),
+        expected,
+        edits: take edits,
+        author: "ann",
+        message: "edit",
+        request_key: clone(key),
+    )
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Saved, Error] {
+            edit_change(mut tx, s, request, default_limits())
+        },
+    )
+}
+
+fn save_edits(
+    mut db: store.Db,
+    s: Schema,
+    change: String,
+    expected: Ref,
+    take edits: List[source_tree.tree.Change],
+) -> Result[Ref, Error] waits {
+    match edit_keyed(mut db, s, change, expected, take edits, None)? {
+        Saved(tip) => Ok(tip),
+        Stale(_) => fail("the edit was stale"),
+    }
+}
+
+// A change from main with these edits saved in it.
+fn branch_with(
+    mut db: store.Db,
+    s: Schema,
+    change: String,
+    take edits: List[source_tree.tree.Change],
+) -> Result[Ref, Error] waits {
+    let tip = open_at(mut db, s, change, Target("main"))?
+    save_edits(mut db, s, change, tip, take edits)
+}
+
+fn propose(
+    mut db: store.Db,
+    s: Schema,
+    change: String,
+    tip: Ref,
+) -> Result[ProposalId, Error] waits {
+    let request = ProposeChange(
+        project: "p",
+        change: clone(change),
+        expected: tip,
+        target: "main",
+        author: "ann",
+        message: "please",
+        request_key: None,
+    )
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[ProposalId, Error] {
+            propose_change(mut tx, s, request)
+        },
+    )
+}
+
+fn land_on(
+    mut db: store.Db,
+    s: Schema,
+    proposal: ProposalId,
+    expected: Option[Ref],
+) -> Result[Landing, Error] waits {
+    let request = LandProposal(
+        project: "p",
+        proposal,
+        expected,
+        author: "bob",
+        message: "land",
+        request_key: None,
+    )
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Landing, Error] {
+            land_proposal(mut tx, s, request, default_limits())
+        },
+    )
+}
+
+fn land(mut db: store.Db, s: Schema, change: String, tip: Ref) -> Result[Ref, Error] waits {
+    let proposal = propose(mut db, s, change, tip)?
+    match land_on(mut db, s, proposal, None)? {
+        Landed(head) => Ok(head),
+        Conflicted(_) => fail("the landing conflicts"),
+    }
+}
+
+fn rebase(mut db: store.Db, s: Schema, change: String, tip: Ref) -> Result[Rebase, Error] waits {
+    let request = RebaseChange(
+        project: "p",
+        change: clone(change),
+        expected: tip,
+        target: "main",
+        author: "ann",
+        message: "rebase",
+        request_key: None,
+    )
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Rebase, Error] {
+            rebase_change(mut tx, s, request, default_limits())
+        },
+    )
+}
+
+fn resolve(
+    mut db: store.Db,
+    s: Schema,
+    conflict: ConflictId,
+    take choices: List[Choice],
+    take edits: List[source_tree.tree.Change],
+) -> Result[Ref, Error] waits {
+    let request = ResolveConflict(
+        project: "p",
+        conflict,
+        choices: take choices,
+        edits: take edits,
+        author: "ann",
+        message: "settle",
+        request_key: None,
+    )
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            resolve_conflict(mut tx, s, request, default_limits())
+        },
+    )
+}
+
+fn revert(mut db: store.Db, s: Schema, expected: Ref, to: EditionId) -> Result[Ref, Error] waits {
+    let request = RevertTarget(
+        project: "p",
+        target: "main",
+        expected,
+        to,
+        author: "bob",
+        message: "back",
+        request_key: None,
+    )
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            revert_target(mut tx, s, request)
+        },
+    )
+}
+
+fn main_head(db: store.Db, s: Schema) -> Result[Ref, Error] waits {
+    look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[Ref, Error] {
+            resolve_target(tx, s, "p", "main")
+        },
+    )
+}
+
+fn tip_of(db: store.Db, s: Schema, change: String) -> Result[Ref, Error] waits {
+    look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[Ref, Error] {
+            Ok(read_change(tx, s, "p", change)?.tip)
+        },
+    )
+}
+
+fn conflict_at(db: store.Db, s: Schema, id: ConflictId) -> Result[Conflict, Error] waits {
+    look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[Conflict, Error] {
+            read_conflict(tx, s, id)
+        },
+    )
+}
+
+// All pages of a tree, two files a page.
+fn lines(tx: store.Tx, s: Schema, root: Digest) -> Result[List[String], Error] {
+    let mut found: List[String] = []
+    let mut after: Option[String] = None
+    loop {
+        let page = list_tree_page(tx, s, root, after, 2, default_limits())?
+        for (path, entry) in page.entries {
+            let Leaf(kind: kind, id: id, size: size) = entry else {
+                fail("a page has a folder")
+            }
+            let data = read_blob_bytes(tx, s, id, default_limits())?
+            assert(list.len(data) == size)
+            let mark = match kind {
+                Regular => "-",
+                Executable => "x",
+                Link => ">",
+            }
+            list.push(mut found, "\(path) \(mark) \(text_of(data))")
+        }
+        after = clone(page.next_cursor)
+        if option.is_none(after) {
+            return Ok(take found)
+        }
+    }
+}
+
+fn tree(db: store.Db, s: Schema, root: Digest) -> Result[List[String], Error] waits {
+    look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[List[String], Error] {
+            lines(tx, s, root)
+        },
+    )
+}
+
+fn ours(path: String) -> Choice {
+    Choice(path: clone(path), settle: Ours)
+}
+
+fn theirs(path: String) -> Choice {
+    Choice(path: clone(path), settle: Theirs)
+}
+
+// SHA-256 of nothing, from FIPS 180-4's example values.
+const EMPTY_ID: String = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+@test
+fn test_the_same_bytes_are_a_file_a_program_and_a_link(
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    let empty = stage_blob(mut db, s, [], default_limits())?
+    assert(std.digest.sha256_hex([]) == EMPTY_ID)
+    let mut expected: Bytes = []
+    assert(std.hex.decode(mut expected, string.as_bytes(EMPTY_ID)))
+    assert(list.starts_with(bytebuf.view_inline(empty.id, 0, 32), expected))
+    stage_texts(mut db, s, ["a/b"])?
+    let first = branch_with(
+        mut db,
+        s,
+        "c",
+        [
+            add("file", file("a/b")),
+            add("run", program("a/b")),
+            add("link", link("a/b")),
+            add("none", file("")),
+        ],
+    )?
+    assert(tree(db, s, first.root)? == ["file - a/b", "link > a/b", "none - ", "run x a/b"])
+    let second = save_edits(
+        mut db,
+        s,
+        "c",
+        first,
+        [change_to("file", file("a/b"), program("a/b"))],
+    )?
+    assert(tree(db, s, second.root)? == ["file x a/b", "link > a/b", "none - ", "run x a/b"])
+    let changed = look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[List[source_tree.tree.Difference], Error] {
+            diff_roots(tx, s, first.root, second.root, default_limits())
+        },
+    )?
+    assert(list.len(changed) == 1 && changed[0].path == raw("file"))
+    assert(
+        changed[0].left == Some(entry(file("a/b")))
+            && changed[0].right == Some(entry(program("a/b"))),
+    )
+    Ok(())
+}
+
+// Bytes that differ from chunk to chunk, so that chunks out of order show.
+fn long_content(size: u64) -> Bytes {
+    let mut data: Bytes = list.with_capacity(size)
+    let mut word = 0u64
+    while list.len(data) + 8 <= size {
+        list.put_word_le(mut data, word * 1099511627689)
+        word += 1
+    }
+    while list.len(data) < size {
+        list.push(mut data, 7)
+    }
+    take data
+}
+
+@test
+fn test_long_content_is_kept_once_and_whole(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    for size in [1048576u64, 1048577u64, 3145733u64] {
+        let data = long_content(size)
+        let content = stage_blob(mut db, s, data, default_limits())?
+        assert(content.size == size)
+        let first = look(
+            db,
+            scoped fn(tx: store.Tx) -> Result[u64, Error] {
+                assert(read_blob_bytes(tx, s, content.id, default_limits())? == data)
+                assert(read_blob_size(tx, s, content.id)? == size)
+                Ok(content_info(tx, s, content.id)?.upload)
+            },
+        )?
+        assert(stage_blob(mut db, s, data, default_limits())? == content)
+        let again = commit(
+            mut db,
+            scoped fn(mut tx: store.Tx) -> Result[u64, Error] {
+                assert(put_blob(mut tx, s, data, default_limits())? == content)
+                Ok(content_info(tx, s, content.id)?.upload)
+            },
+        )?
+        assert(again == first)
+    }
+    // Nothing that was staged twice is left over, but what was begun and dropped is swept.
+    let sweep = scoped fn(mut tx: store.Tx) -> Result[u64, Error] {
+        sweep_uploads(mut tx, s, 18446744073709551615, 100)
+    }
+    assert(commit(mut db, sweep)? == 0)
+    let _ = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[(), Error] {
+            let upload = store.blob_begin(mut tx, s.contents) ?=> Store
+            let _ = store.blob_append(mut tx, s.contents, upload, raw("half")) ?=> Store
+            Ok(())
+        },
+    )?
+    assert(commit(mut db, sweep)? > 0)
+    assert(commit(mut db, sweep)? == 0)
+    Ok(())
+}
+
+// A program would otherwise find a revision it can't read, or read a file of another size.
+@test
+fn test_a_tree_can_only_name_content_that_is_there(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, start) = begin(mut db)?
+    let tip = open_at(mut db, s, "c", Target("main"))?
+    let absent = file("never staged")
+    let Error(
+        NoContent(id),
+    ) = edit_keyed(mut db, s, "c", tip, [add("f", clone(absent))], None) else {
+        fail("absent content was accepted")
+    }
+    assert(id == std.sha256.hash(raw("never staged")))
+    let Error(
+        NoContent(_),
+    ) = import_files(mut db, s, start, [ImportFile(path: "f", next: clone(absent))], None) else {
+        fail("an import of absent content was accepted")
+    }
+    assert(main_head(db, s)? == start)
+    stage_texts(mut db, s, ["four"])?
+    let lie: source_tree.tree.Next = File(
+        id: std.sha256.hash(raw("four")),
+        size: 5,
+        executable: false,
+    )
+    let Error(
+        WrongSize(stored: 4, named: 5, ..),
+    ) = edit_keyed(mut db, s, "c", tip, [add("f", take lie)], None) else {
+        fail("a wrong size was accepted")
+    }
+    assert(tip_of(db, s, "c")? == tip)
+    Ok(())
+}
+
+fn on_disk(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[store.Db, Error] waits {
+    let opening = store.writer_opening(Directory, 536870912, store.default_settings())
+    Ok(store.open(tasks, d, c, r, opening) ?=> Store)
+}
+
+@test
+fn test_a_closed_store_reopens_with_all_that_was_saved(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "codebase-")
+    let dir = result.unwrap(host.mkdtemp(d, mut name))
+    let mut db = on_disk(dir, c, r, tasks)?
+    let (s, start) = begin(mut db)?
+    // More than one transaction takes.
+    let long = long_content(25165829)
+    let content = stage_blob(mut db, s, long, default_limits())?
+    stage_texts(mut db, s, ["one", "two", ""])?
+    let head = import_files(
+        mut db,
+        s,
+        start,
+        [
+            ImportFile(path: "src/lib/a", next: file("one")),
+            ImportFile(path: "src/run", next: program("two")),
+            ImportFile(path: "empty", next: file("")),
+            ImportFile(path: "src/link", next: link("lib/a")),
+            ImportFile(
+                path: "zlong",
+                next: File(id: content.id, size: content.size, executable: false),
+            ),
+        ],
+        Some("import-1"),
+    )?
+    // Another importer that still knows the target as it was must not undo this.
+    let Error(StaleRef(current: now)) = import_files(mut db, s, start, [], None) else {
+        fail("an import over a newer head was accepted")
+    }
+    assert(now == head)
+    let tip = open_at(mut db, s, "c", Target("main"))?
+    let edits: List[
+        source_tree.tree.Change,
+    ] = [
+        change_to("src/lib/a", file("one"), file("two")),
+        change_to("zlong", File(id: content.id, size: content.size, executable: false), Remove),
+    ]
+    let Saved(saved) = edit_keyed(mut db, s, "c", tip, clone(edits), Some("edit-1"))? else {
+        fail("the edit was stale")
+    }
+    store.close(take db) ?=> Store
+    let mut again = on_disk(dir, c, r, tasks)?
+    let s = open_schema(mut again)?
+    assert(main_head(again, s)? == head)
+    assert(tip_of(again, s, "c")? == saved)
+    assert(
+        tree(again, s, saved.root)?
+            == ["empty - ", "src/lib/a - two", "src/link > lib/a", "src/run x two"],
+    )
+    look(
+        again,
+        scoped fn(tx: store.Tx) -> Result[(), Error] {
+            assert(read_blob_bytes(tx, s, content.id, default_limits())? == long)
+            let edition = read_edition(tx, s, saved.edition)?
+            assert(edition.parents == [head.edition] && edition.root == saved.root)
+            assert(edition.change == Some("c") && edition.base == Some(head.edition))
+            // empty, src/lib/a, src/link and src/run
+            assert(edition.summary.leaves == 4 && edition.summary.path_bytes == 5 + 9 + 8 + 7)
+            Ok(())
+        },
+    )?
+    // The reply was lost with the process, so the caller sends the edit again.
+    let Saved(retried) = edit_keyed(mut again, s, "c", tip, take edits, Some("edit-1"))? else {
+        fail("the retry was stale")
+    }
+    assert(retried == saved && tip_of(again, s, "c")? == saved)
+    store.close(take again) ?=> Store
+    Ok(())
+}
+
+@test
+fn test_a_pinned_reader_keeps_its_revision(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["one", "two"])?
+    let tip = branch_with(mut db, s, "c", [add("d/f", file("one"))])?
+    let old = land(mut db, s, "c", tip)?
+    let reader = store.reader(db) ?=> Store
+    let pinned = store.snapshot(db)
+    let next = save_edits(mut db, s, "c", tip, [change_to("d/f", file("one"), file("two"))])?
+    let new = land(mut db, s, "c", next)?
+    let seen = store.look_scoped(
+        reader,
+        pinned,
+        None,
+        scoped fn(tx: store.Tx) -> Result[(Ref, List[String]), Error] {
+            let head = resolve_target(tx, s, "p", "main")?
+            Ok((head, lines(tx, s, head.root)?))
+        },
+    )
+        ?=> Store
+    let Seen(take found) = take seen else {
+        fail("the pinned look failed")
+    }
+    let store.Seen(value: take found, ..) = take found
+    let (head, files) = found?
+    assert(head == old && files == ["d/f - one"])
+    assert(main_head(db, s)? == new)
+    assert(tree(db, s, new.root)? == ["d/f - two"])
+    Ok(())
+}
+
+// The byte order of whole paths has `a.b` before `a/x`, though the name `a` is before `a.b`.
+@test
+fn test_pages_and_paths_follow_whole_paths(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["1"])?
+    let tip = branch_with(
+        mut db,
+        s,
+        "c",
+        [
+            add("a/x", file("1")),
+            add("b", file("1")),
+            add("a.b", file("1")),
+            add("a/y/z", file("1")),
+            add("a0", file("1")),
+        ],
+    )?
+    let all = ["a.b", "a/x", "a/y/z", "a0", "b"]
+    look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[(), Error] {
+            let cursors: List[
+                (Option[String], u64),
+            ] = [
+                (None, 0),
+                (Some("a"), 0),
+                (Some("a.b"), 1),
+                (Some("a/"), 1),
+                (Some("a/x"), 2),
+                // Neither is there.
+                (Some("a/x/1"), 2),
+                (Some("a/y/zz"), 3),
+                (Some("b"), 5),
+            ]
+            for (after, first) in cursors {
+                for limit in 1u64 .. 7 {
+                    let page = list_tree_page(tx, s, tip.root, after, limit, default_limits())?
+                    let last = order.min(first + limit, 5)
+                    assert(list.len(page.entries) == last - first)
+                    for i in first .. last {
+                        assert(page.entries[i - first].0 == all[i])
+                    }
+                    assert(
+                        page.next_cursor
+                            == if last < 5 {
+                                Some(clone(all[last - 1]))
+                            } else {
+                                None
+                            },
+                    )
+                }
+            }
+            let one = Some(entry(file("1")))
+            assert(read_path(tx, s, tip.root, "a/y/z", default_limits())? == one)
+            assert(read_path(tx, s, tip.root, "a/y/z/w", default_limits())? == None)
+            assert(read_path(tx, s, tip.root, "c/d", default_limits())? == None)
+            for path in ["", "/a", "a/", "a//x", "a/../b", "./a"] {
+                let Error(
+                    InvalidPath(_),
+                ) = read_path(tx, s, tip.root, path, default_limits()) else {
+                    fail("a bad path was looked up")
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+@test
+fn test_moves_and_drafts_that_do_not_build_are_saved(
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["fn main() {", "two"])?
+    let first = branch_with(
+        mut db,
+        s,
+        "c",
+        [add("src/main", file("fn main() {")), add("src/two", program("two"))],
+    )?
+    let folder = look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[Option[source_tree.directory.Entry], Error] {
+            read_path(tx, s, first.root, "src", default_limits())
+        },
+    )?
+    let second = save_edits(
+        mut db,
+        s,
+        "c",
+        first,
+        [Move(from: raw("src"), entry: option.unwrap(folder), to: raw("lib/src"), old: None)],
+    )?
+    assert(tree(db, s, second.root)? == ["lib/src/main - fn main() {", "lib/src/two x two"])
+    assert(second.generation == first.generation + 1)
+    Ok(())
+}
+
+@test
+fn test_an_edit_of_an_older_tip_is_kept_beside_the_newer(
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["0", "ann", "bob", "new", "both"])?
+    let base = branch_with(mut db, s, "c", [add("f", file("0")), add("g", file("0"))])?
+    let tip = save_edits(mut db, s, "c", base, [change_to("f", file("0"), file("ann"))])?
+    let late: List[
+        source_tree.tree.Change,
+    ] = [change_to("f", file("0"), file("bob")), add("n", file("new"))]
+    let Stale(id) = edit_keyed(mut db, s, "c", base, clone(late), Some("k"))? else {
+        fail("a stale edit was saved")
+    }
+    let Stale(same) = edit_keyed(mut db, s, "c", base, take late, Some("k"))? else {
+        fail("a stale edit was saved")
+    }
+    assert(same == id && tip_of(db, s, "c")? == tip)
+    let conflict = conflict_at(db, s, id)?
+    assert(conflict.kind == StaleWrite && conflict.ours == tip && conflict.base_root == base.root)
+    assert(tree(db, s, conflict.theirs_root)? == ["f - bob", "g - 0", "n - new"])
+    assert(tree(db, s, conflict.draft_root)? == ["f - ann", "g - 0", "n - new"])
+    assert(list.len(conflict.clashes) == 1)
+    let clash = view conflict.clashes[0]
+    assert(clash.path == "f" && clash.why == BothChanged)
+    assert(clash.base == Some(entry(file("0"))) && clash.ours == Some(entry(file("ann"))))
+    assert(clash.theirs == Some(entry(file("bob"))))
+    let Error(Unresolved(path: open)) = resolve(mut db, s, id, [], []) else {
+        fail("an open clash was passed over")
+    }
+    assert(open == "f")
+    let Error(NoClash(path: other)) = resolve(mut db, s, id, [ours("f"), ours("g")], []) else {
+        fail("a choice for no clash was accepted")
+    }
+    assert(other == "g")
+    let settled = resolve(
+        mut db,
+        s,
+        id,
+        [Choice(path: "f", settle: Put(program("both")))],
+        [change_to("g", file("0"), Remove)],
+    )?
+    assert(tree(db, s, settled.root)? == ["f x both", "n - new"])
+    assert(tip_of(db, s, "c")? == settled && settled.generation == tip.generation + 1)
+    let Error(ConflictClosed(_)) = resolve(mut db, s, id, [ours("f")], []) else {
+        fail("a conflict was settled twice")
+    }
+    // A draft from before the change went on would drop what was saved since.
+    let old: List[source_tree.tree.Change] = [change_to("f", file("0"), file("bob"))]
+    let Stale(second) = edit_keyed(mut db, s, "c", base, take old, None)? else {
+        fail("a stale edit was saved")
+    }
+    let newer = save_edits(mut db, s, "c", settled, [add("since", file("new"))])?
+    let Error(StaleRef(current: now)) = resolve(mut db, s, second, [ours("f")], []) else {
+        fail("a resolution dropped a later edit")
+    }
+    assert(now == newer && tip_of(db, s, "c")? == newer)
+    Ok(())
+}
+
+// The Ref is current but what the edit says is there is not.
+@test
+fn test_an_edit_with_a_wrong_guard_is_kept_beside_the_tip(
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["0", "1", "2"])?
+    let tip = branch_with(
+        mut db,
+        s,
+        "c",
+        [add("f", file("0")), add("from", file("1")), add("to", file("2"))],
+    )?
+    let edits: List[
+        source_tree.tree.Change,
+    ] = [
+        change_to("f", file("1"), file("2")),
+        add("good", file("1")),
+        Move(from: raw("from"), entry: entry(file("1")), to: raw("to"), old: None),
+    ]
+    let Stale(id) = edit_keyed(mut db, s, "c", tip, take edits, None)? else {
+        fail("a wrong guard was passed")
+    }
+    assert(tip_of(db, s, "c")? == tip)
+    let conflict = conflict_at(db, s, id)?
+    assert(tree(db, s, conflict.draft_root)? == ["f - 0", "from - 1", "good - 1", "to - 2"])
+    assert(tree(db, s, conflict.theirs_root)? == ["f - 2", "good - 1", "to - 1"])
+    assert(list.len(conflict.clashes) == 2)
+    let f = view conflict.clashes[0]
+    assert(f.path == "f" && f.why == WrongGuard && f.base == Some(entry(file("1"))))
+    assert(f.ours == Some(entry(file("0"))) && f.theirs == Some(entry(file("2"))))
+    let to = view conflict.clashes[1]
+    assert(to.path == "to" && to.base == None && to.ours == Some(entry(file("2"))))
+    let settled = resolve(mut db, s, id, [theirs("f"), ours("to")], [])?
+    assert(tree(db, s, settled.root)? == ["f - 2", "from - 1", "good - 1", "to - 2"])
+    Ok(())
+}
+
+@test
+fn test_a_request_sent_twice_is_done_once(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["1", "2"])?
+    let start = open_at(mut db, s, "c", Target("main"))?
+    let first = edit_keyed(mut db, s, "c", start, [add("f", file("1"))], Some("k"))?
+    let Saved(tip) = first else {
+        fail("the edit was stale")
+    }
+    let next = save_edits(mut db, s, "c", tip, [change_to("f", file("1"), file("2"))])?
+    // The tip has moved on, yet the answer is that of the first time.
+    let Saved(again) = edit_keyed(mut db, s, "c", start, [add("f", file("1"))], Some("k"))? else {
+        fail("the retry was stale")
+    }
+    assert(again == tip && tip_of(db, s, "c")? == next)
+    let Error(
+        KeyReused(_),
+    ) = edit_keyed(mut db, s, "c", start, [add("f", file("2"))], Some("k")) else {
+        fail("a key was good for two requests")
+    }
+    let landing = LandProposal(
+        project: "p",
+        proposal: propose(mut db, s, "c", next)?,
+        expected: None,
+        author: "bob",
+        message: "land",
+        request_key: Some("k2"),
+    )
+    let twice = scoped fn(mut tx: store.Tx) -> Result[Landing, Error] {
+        land_proposal(mut tx, s, landing, default_limits())
+    }
+    let Landed(head) = commit(mut db, twice)? else {
+        fail("the landing conflicts")
+    }
+    let Landed(same) = commit(mut db, twice)? else {
+        fail("the landing conflicts")
+    }
+    assert(same == head && main_head(db, s)? == head && head.generation == 2)
+    Ok(())
+}
+
+@test
+fn test_two_changes_of_other_files_both_land(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, start) = begin(mut db)?
+    stage_texts(mut db, s, ["0", "1", "2"])?
+    let first = branch_with(mut db, s, "setup", [add("d/a", file("0")), add("d/b", file("0"))])?
+    let base = land(mut db, s, "setup", first)?
+    assert(base == Ref(edition: first.edition, root: first.root, generation: 2))
+    let left = branch_with(mut db, s, "left", [change_to("d/a", file("0"), file("1"))])?
+    let right = branch_with(mut db, s, "right", [change_to("d/b", file("0"), file("2"))])?
+    let proposal = propose(mut db, s, "right", right)?
+    let review = ReviewProposal(
+        project: "p",
+        proposal,
+        edition: right.edition,
+        reviewer: "cam",
+        verdict: Approve,
+        note: "good",
+        request_key: None,
+    )
+    let _ = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[u64, Error] {
+            review_proposal(mut tx, s, review)
+        },
+    )?
+    let moved = land(mut db, s, "left", left)?
+    let Error(StaleRef(current: found)) = land_on(mut db, s, proposal, Some(base)) else {
+        fail("landed on a head that nobody named")
+    }
+    assert(found == moved)
+    let Landed(head) = land_on(mut db, s, proposal, Some(moved))? else {
+        fail("the landing conflicts")
+    }
+    assert(tree(db, s, head.root)? == ["d/a - 1", "d/b - 2"] && head.generation == 4)
+    let Error(ProposalClosed(_)) = land_on(mut db, s, proposal, None) else {
+        fail("landed twice")
+    }
+    look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[(), Error] {
+            let kept = read_proposal(tx, s, proposal)?
+            assert(list.len(kept.reviews) == 1 && kept.reviews[0].reviewer == "cam")
+            assert(kept.edition == right.edition && kept.observed == base)
+            assert(read_edition(tx, s, head.edition)?.parents == [left.edition, right.edition])
+            // The two sides share `first` and `start`, which come once each, after both.
+            let mut ids: List[EditionId] = []
+            for edition in walk_history(tx, s, head.edition, 100)? {
+                list.push(mut ids, edition.id)
+            }
+            assert(ids == [head.edition, right.edition, left.edition, first.edition, start.edition])
+            assert(list.len(walk_history(tx, s, head.edition, 2)?) == 2)
+            Ok(())
+        },
+    )
+}
+
+@test
+fn test_a_landing_that_conflicts_leaves_the_target(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["0", "1", "2", "3"])?
+    let first = branch_with(mut db, s, "setup", [add("f", file("0")), add("gone", file("0"))])?
+    let _ = land(mut db, s, "setup", first)?
+    let left = branch_with(
+        mut db,
+        s,
+        "left",
+        [change_to("f", file("0"), file("1")), change_to("gone", file("0"), Remove)],
+    )?
+    let right = branch_with(
+        mut db,
+        s,
+        "right",
+        [
+            change_to("f", file("0"), file("2")),
+            change_to("gone", file("0"), file("3")),
+            add("new", file("3")),
+        ],
+    )?
+    let proposal = propose(mut db, s, "right", right)?
+    let head = land(mut db, s, "left", left)?
+    let Conflicted(id) = land_on(mut db, s, proposal, None)? else {
+        fail("one change overwrote the other")
+    }
+    let Conflicted(same) = land_on(mut db, s, proposal, None)? else {
+        fail("one change overwrote the other")
+    }
+    assert(same == id && main_head(db, s)? == head)
+    let conflict = conflict_at(db, s, id)?
+    assert(conflict.kind == MergeConflict && conflict.proposal == Some(proposal))
+    assert(conflict.ours == head && conflict.theirs_edition == Some(right.edition))
+    assert(tree(db, s, conflict.draft_root)? == ["f - 1", "new - 3"])
+    assert(conflict.clashes[0].path == "f" && conflict.clashes[1].path == "gone")
+    assert(conflict.clashes[1].ours == None)
+    assert(conflict.clashes[1].theirs == Some(entry(file("3"))))
+    let settled = resolve(mut db, s, id, [ours("f"), theirs("gone")], [])?
+    assert(main_head(db, s)? == head)
+    assert(tree(db, s, settled.root)? == ["f - 1", "gone - 3", "new - 3"])
+    let Error(ProposalClosed(_)) = land_on(mut db, s, proposal, None) else {
+        fail("the unsettled edition can still land")
+    }
+    // The settled edition descends from the head, so it lands as it was tested.
+    let landed = land(mut db, s, "right", settled)?
+    assert(landed.edition == settled.edition && landed.root == settled.root)
+    Ok(())
+}
+
+// The entries of a folder are in the Store by its ID, but an edit takes files only.
+@test
+fn test_a_file_against_a_folder_is_settled_either_way(
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["0", "1", "2"])?
+    let first = branch_with(mut db, s, "setup", [add("x", file("0")), add("d/k", file("0"))])?
+    let _ = land(mut db, s, "setup", first)?
+    // Left edits in the folder d and has a file at x. Right has it the other way round.
+    let left = branch_with(
+        mut db,
+        s,
+        "left",
+        [change_to("d/k", file("0"), file("1")), change_to("x", file("0"), file("1"))],
+    )?
+    let mut rights: List[(Ref, ConflictId)] = []
+    let _ = land(mut db, s, "left", left)?
+    for name in ["r1", "r2"] {
+        let tip = open_at(mut db, s, name, At(first.edition))?
+        let right = save_edits(
+            mut db,
+            s,
+            name,
+            tip,
+            [
+                change_to("d/k", file("0"), Remove),
+                add("d", file("2")),
+                change_to("x", file("0"), Remove),
+                add("x/one", file("2")),
+                add("x/link", link("one")),
+            ],
+        )?
+        let Conflicted(id) = rebase(mut db, s, name, right)? else {
+            fail("a file and a folder were joined")
+        }
+        assert(tip_of(db, s, name)? == right)
+        list.push(mut rights, (right, id))
+    }
+    let (_, id) = rights[0]
+    let conflict = conflict_at(db, s, id)?
+    let mut keep: List[Choice] = []
+    let mut take_all: List[Choice] = []
+    for clash in conflict.clashes {
+        list.push(mut keep, ours(clash.path))
+        list.push(mut take_all, theirs(clash.path))
+    }
+    let kept = resolve(mut db, s, id, take keep, [])?
+    assert(kept.root == conflict.draft_root)
+    let (right, other) = rights[1]
+    let taken = resolve(mut db, s, other, take take_all, [])?
+    assert(tree(db, s, taken.root)? == ["d - 2", "x/link > one", "x/one - 2"])
+    assert(taken.root == right.root)
+    Ok(())
+}
+
+@test
+fn test_a_rebase_brings_in_the_target(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["0", "1", "2"])?
+    let first = branch_with(mut db, s, "setup", [add("f", file("0"))])?
+    let _ = land(mut db, s, "setup", first)?
+    let tip = branch_with(mut db, s, "c", [add("mine", file("1"))])?
+    let other = branch_with(mut db, s, "other", [change_to("f", file("0"), file("2"))])?
+    let head = land(mut db, s, "other", other)?
+    let Rebased(next) = rebase(mut db, s, "c", tip)? else {
+        fail("the rebase conflicts")
+    }
+    assert(tree(db, s, next.root)? == ["f - 2", "mine - 1"] && main_head(db, s)? == head)
+    let Rebased(same) = rebase(mut db, s, "c", next)? else {
+        fail("the rebase conflicts")
+    }
+    assert(same == next)
+    let landed = land(mut db, s, "c", next)?
+    assert(landed.edition == next.edition)
+    // Later work merges with the rebased edition as its base, not the first one.
+    let more = save_edits(mut db, s, "c", next, [change_to("mine", file("1"), file("2"))])?
+    let last = branch_with(mut db, s, "last", [change_to("f", file("2"), file("0"))])?
+    let _ = land(mut db, s, "last", last)?
+    let end = land(mut db, s, "c", more)?
+    assert(tree(db, s, end.root)? == ["f - 0", "mine - 2"])
+    Ok(())
+}
+
+@test
+fn test_a_revert_lets_nothing_older_through(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, start) = begin(mut db)?
+    stage_texts(mut db, s, ["1", "2", "3"])?
+    let first = branch_with(mut db, s, "a", [add("f", file("1"))])?
+    let good = land(mut db, s, "a", first)?
+    let waiting = branch_with(mut db, s, "waiting", [add("w", file("3"))])?
+    let proposal = propose(mut db, s, "waiting", waiting)?
+    let second = save_edits(mut db, s, "a", first, [change_to("f", file("1"), file("2"))])?
+    let bad = land(mut db, s, "a", second)?
+    let Error(NotInHistory(_)) = revert(mut db, s, bad, waiting.edition) else {
+        fail("reverted to what never was on the target")
+    }
+    let back = revert(mut db, s, bad, good.edition)?
+    // The content is that of `good` again, but nothing that knew `good` may act on it.
+    assert(back.root == good.root && back.edition > bad.edition)
+    assert(back.generation == bad.generation + 1)
+    let Error(ObsoleteProposal(_)) = land_on(mut db, s, proposal, None) else {
+        fail("a proposal from before the revert landed")
+    }
+    let Error(StaleRef(current: now)) = revert(mut db, s, good, start.edition) else {
+        fail("a Ref from before the revert was good again")
+    }
+    assert(now == back && main_head(db, s)? == back)
+    // Proposed anew, the same edition lands and what was reverted stays out.
+    let head = land(mut db, s, "waiting", waiting)?
+    assert(tree(db, s, head.root)? == ["f - 1", "w - 3"])
+    Ok(())
+}
+
+fn job(command: String) -> BuildJob {
+    BuildJob(
+        command: clone(command),
+        member: "core",
+        platform: "x86_64-linux",
+        profile: "dev",
+        flags: ["--frozen"],
+    )
+}
+
+fn record(
+    mut db: store.Db,
+    s: Schema,
+    edition: EditionId,
+    root: Digest,
+    passed: bool,
+    diagnostics: String,
+) -> Result[ReceiptId, Error] waits {
+    let request = RecordReceipt(
+        edition,
+        root,
+        job: job("build"),
+        lock: Some(std.sha256.hash(raw("lock"))),
+        toolchain: "hirsel 0.6.0",
+        passed,
+        output: None,
+        diagnostics: clone(diagnostics),
+        request_key: None,
+    )
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[ReceiptId, Error] {
+            record_receipt(mut tx, s, request)
+        },
+    )
+}
+
+@test
+fn test_a_receipt_speaks_for_its_own_edition_only(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["good", "bad"])?
+    let good = branch_with(mut db, s, "c", [add("f", file("good"))])?
+    let passed = record(mut db, s, good.edition, good.root, true, "")?
+    let broken = save_edits(mut db, s, "c", good, [change_to("f", file("good"), file("bad"))])?
+    let failed = record(mut db, s, broken.edition, broken.root, false, "f:1: no")?
+    // The compiler was still at the older root when the draft was saved.
+    let Error(
+        WrongRoot(edition: edition, root: root),
+    ) = record(mut db, s, broken.edition, good.root, true, "") else {
+        fail("an old result was taken for the draft")
+    }
+    assert(edition == broken.edition && root == good.root)
+    let Error(NoEdition(99)) = record(mut db, s, 99, good.root, true, "") else {
+        fail("a receipt for no edition")
+    }
+    let fixed = save_edits(mut db, s, "c", broken, [change_to("f", file("bad"), file("good"))])?
+    assert(fixed.root == good.root)
+    look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[(), Error] {
+            let receipts = list_receipts_for_edition(tx, s, broken.edition, 10)?
+            assert(list.len(receipts) == 1 && receipts[0].id == failed)
+            assert(!receipts[0].passed && receipts[0].diagnostics == "f:1: no")
+            let last = latest_good_receipt(tx, s, broken.edition, job("build"), 10)?
+            let Some(take receipt) = take last else {
+                fail("a failed draft hid the last good receipt")
+            }
+            assert(receipt.id == passed && receipt.edition == good.edition)
+            let none = latest_good_receipt(tx, s, broken.edition, job("test"), 10)?
+            assert(option.is_none(none))
+            let mut inputs = ReceiptInputs(
+                edition: good.edition,
+                root: good.root,
+                job: job("build"),
+                lock: Some(std.sha256.hash(raw("lock"))),
+                toolchain: "hirsel 0.6.0",
+            )
+            assert(verify_receipt_matches(tx, s, passed, inputs)?.passed)
+            inputs.toolchain = "hirsel 0.6.1"
+            let Error(ReceiptMismatch(_)) = verify_receipt_matches(tx, s, passed, inputs) else {
+                fail("a receipt of another toolchain matched")
+            }
+            inputs.toolchain = "hirsel 0.6.0"
+            inputs.lock = None
+            let Error(ReceiptMismatch(_)) = verify_receipt_matches(tx, s, passed, inputs) else {
+                fail("a receipt of another lock matched")
+            }
+            inputs.lock = Some(std.sha256.hash(raw("lock")))
+            inputs.edition = fixed.edition
+            let Error(ReceiptMismatch(_)) = verify_receipt_matches(tx, s, passed, inputs) else {
+                fail("a receipt of another edition matched")
+            }
+            Ok(())
+        },
+    )
+}
+
+@test
+fn test_a_batch_over_a_limit_leaves_nothing(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["1"])?
+    let tip = open_at(mut db, s, "c", Target("main"))?
+    let request = EditChange(
+        project: "p",
+        change: "c",
+        expected: tip,
+        edits: [add("a/b/c", file("1")), add("d", file("1"))],
+        author: "ann",
+        message: "edit",
+        request_key: Some("k"),
+    )
+    let mut few = default_limits()
+    few.tree.edits = 1
+    let mut shallow = default_limits()
+    shallow.tree.folders = 1
+    let mut small = default_limits()
+    small.tree.held = 40
+    for limits in [few, shallow, small] {
+        let Error(
+            Tree(TooLarge(_)),
+        ) = commit(
+            mut db,
+            scoped fn(mut tx: store.Tx) -> Result[Saved, Error] {
+                edit_change(mut tx, s, request, limits)
+            },
+        ) else {
+            fail("a limit was passed")
+        }
+    }
+    assert(tip_of(db, s, "c")? == tip)
+    // The key is still free, and the edition after the project's first has the next number.
+    let Saved(next) = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Saved, Error] {
+            edit_change(mut tx, s, request, default_limits())
+        },
+    )? else {
+        fail("the edit was stale")
+    }
+    assert(next.edition == tip.edition + 1)
+    Ok(())
+}
+
+fn of_byte(byte: u8) -> Digest {
+    let mut data: Bytes = []
+    list.fill(mut data, 32, byte)
+    option.unwrap(inline.from_bytes(data))
+}
+
+fn joined(parts: List[Bytes]) -> Bytes {
+    let mut all: Bytes = []
+    for part in parts {
+        list.append(mut all, part)
+    }
+    take all
+}
+
+// The frames are written out from the protocol's description.
+@test
+fn test_frames_are_as_the_compiler_has_them() -> Result[(), Error] {
+    let ids: List[Digest] = [of_byte(17), of_byte(34)]
+    let mut both: Bytes = []
+    list.fill(mut both, 32, 17)
+    list.fill(mut both, 32, 34)
+    let dirs = joined([[1, 68, 0, 0, 0, 2, 0, 0, 0], clone(both)])
+    let files = joined([[2, 68, 0, 0, 0, 2, 0, 0, 0], clone(both)])
+    let result: Bytes = [3, 3, 0, 0, 0, 9, b'o', b'k']
+    assert(encode_request(NeedDirs([ids[0], ids[1]]))? == dirs)
+    assert(encode_request(NeedFiles([ids[0], ids[1]]))? == files)
+    assert(encode_request(Finished(exit_code: 9, output: raw("ok")))? == result)
+    let NeedDirs(first) = decode_request(dirs)? else {
+        fail("not NeedDirs")
+    }
+    let NeedFiles(second) = decode_request(files)? else {
+        fail("not NeedFiles")
+    }
+    assert(first == [ids[0], ids[1]] && second == first)
+    let Finished(exit_code: 9, output: output) = decode_request(result)? else {
+        fail("not the result")
+    }
+    assert(output == raw("ok"))
+    let items: List[Item] = [Missing, Found(raw("ab")), Found([]), TooLarge(4328719365)]
+    let body: Bytes = [
+        26,
+        0,
+        0,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        1,
+        2,
+        0,
+        0,
+        0,
+        b'a',
+        b'b',
+        1,
+        0,
+        0,
+        0,
+        0,
+        2,
+        5,
+        4,
+        3,
+        2,
+        1,
+        0,
+        0,
+        0,
+    ]
+    let dirs_reply = joined([[129], clone(body)])
+    let files_reply = joined([[130], clone(body)])
+    assert(encode_reply(Dirs(clone(items)))? == dirs_reply)
+    assert(encode_reply(Files(clone(items)))? == files_reply)
+    let Dirs(read) = decode_reply(dirs_reply)? else {
+        fail("not DirsReply")
+    }
+    let Files(more) = decode_reply(files_reply)? else {
+        fail("not FilesReply")
+    }
+    assert(read == items && more == items)
+    Ok(())
+}
+
+fn refusal[T](take result: Result[T, Error]) -> ProtocolError {
+    match result {
+        Error(Protocol(why)) => why,
+        _ => fail("a bad frame was read"),
+    }
+}
+
+@test
+fn test_bad_frames_are_refused() {
+    // The header alone settles the size: 65 MiB is the last that is let through.
+    assert(result.unwrap(decode_header([130, 0, 0, 16, 4])).payload == 68157440)
+    assert(refusal(decode_header([130, 1, 0, 16, 4])) == Oversize(68157441))
+    assert(refusal(decode_header([1, 0, 0, 0])) == Truncated)
+    assert(refusal(decode_header([4, 0, 0, 0, 0])) == UnknownTag(4))
+    assert(refusal(decode_request([1, 4, 0, 0, 0, 0, 0, 0, 0])) == NoItems)
+    // It says one ID, or 2^32 - 1, and has none.
+    assert(refusal(decode_request([1, 4, 0, 0, 0, 1, 0, 0, 0])) == Truncated)
+    assert(refusal(decode_request([1, 4, 0, 0, 0, 255, 255, 255, 255])) == Truncated)
+    assert(refusal(decode_request([3, 0, 0, 0, 0])) == Truncated)
+    assert(refusal(decode_request([3, 1, 0, 0, 0, 0, 0])) == TrailingBytes)
+    assert(refusal(decode_request([129, 4, 0, 0, 0, 0, 0, 0, 0])) == UnknownTag(129))
+    assert(refusal(decode_reply([1, 4, 0, 0, 0, 0, 0, 0, 0])) == UnknownTag(1))
+    assert(refusal(decode_reply([129, 5, 0, 0, 0, 1, 0, 0, 0, 3])) == UnknownStatus(3))
+    assert(refusal(decode_reply([129, 6, 0, 0, 0, 1, 0, 0, 0, 0, 0])) == TrailingBytes)
+    assert(refusal(decode_reply([129, 9, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0])) == Truncated)
+    assert(refusal(encode_request(NeedFiles([]))) == NoItems)
+}
+
+@test
+fn test_a_compiler_gets_what_it_asks_for(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["", "12345", "123456"])?
+    let tip = branch_with(mut db, s, "c", [add("d/five", file("12345")), add("none", file(""))])?
+    let mebibyte = stage_blob(mut db, s, long_content(1048576), default_limits())?
+    let mut limits = default_limits()
+    limits.tree.file = 5
+    // One row more than an empty directory's single byte.
+    limits.tree.directory = 1
+    look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[(), Error] {
+            let absent = of_byte(1)
+            let five = std.sha256.hash(raw("12345"))
+            let six = std.sha256.hash(raw("123456"))
+            let none = std.sha256.hash([])
+            let asked = NeedFiles([six, absent, five, none, five])
+            let Some(Files(items)) = serve_request(tx, s, asked, limits)? else {
+                fail("no files")
+            }
+            assert(
+                items
+                    == [TooLarge(6), Missing, Found(raw("12345")), Found([]), Found(raw("12345"))],
+            )
+            let Some(
+                Dirs(items),
+            ) = serve_request(tx, s, NeedDirs([absent, tip.root]), default_limits())? else {
+                fail("no directories")
+            }
+            assert(list.len(items) == 2 && items[0] == Missing)
+            let Found(data) = view items[1] else {
+                fail("no root")
+            }
+            let node = decoded(tip.root, clone(data), default_limits())?
+            assert(option.is_some(source_tree.directory.find(node, raw("none"))))
+            let Some(Dirs(small)) = serve_request(tx, s, NeedDirs([tip.root]), limits)? else {
+                fail("no directories")
+            }
+            assert(small == [TooLarge(list.len(data))])
+            // 64 of them and their framing fit in 65 MiB, and 65 don't.
+            let mut many: List[Digest] = []
+            list.fill(mut many, 65, mebibyte.id)
+            let refused = serve_request(tx, s, NeedFiles(take many), default_limits())
+            assert(refusal(take refused) == Oversize(4 + 65 * (5 + 1048576)))
+            let end = serve_request(tx, s, Finished(exit_code: 0, output: []), limits)?
+            assert(option.is_none(end))
+            Ok(())
+        },
+    )
+}

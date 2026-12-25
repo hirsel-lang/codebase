@@ -1,0 +1,430 @@
+/// Where a target stands.
+pub fn resolve_target(
+    tx: store.Tx,
+    schema: Schema,
+    project: String,
+    target: String,
+) -> Result[Ref, Error] {
+    Ok(target_row(tx, schema, project, target)?.head)
+}
+
+pub fn read_edition(tx: store.Tx, schema: Schema, edition_id: EditionId) -> Result[Edition, Error] {
+    let Some(take row) = store.fetch(tx, schema.editions, edition_id) ?=> Store else {
+        return Error(NoEdition(edition_id))
+    }
+    let EditionRow(
+        project: take project,
+        change: take change,
+        parents: take parents,
+        base: base,
+        root: root,
+        leaves: leaves,
+        path_bytes: path_bytes,
+        longest: longest,
+        author: take author,
+        message: take message,
+        created_ms: created_ms,
+    ) = take row
+    Ok(Edition(
+        id: edition_id,
+        project: take project,
+        change: take change,
+        parents: take parents,
+        base,
+        root,
+        summary: source_tree.directory.Summary(leaves, path_bytes, longest),
+        author: take author,
+        message: take message,
+        created_ms,
+    ))
+}
+
+/// The edition and those that led to it, each once and from the highest ID down, so each comes
+/// before its parents. At most `limit` of them: start again from the parents of the last few to go
+/// on.
+pub fn walk_history(
+    tx: store.Tx,
+    schema: Schema,
+    start_edition: EditionId,
+    limit: u64,
+) -> Result[List[Edition], Error] {
+    let mut found: List[Edition] = []
+    let mut front: List[Reached] = [Reached(id: start_edition, sides: 1)]
+    while list.len(found) < limit {
+        let Some(next) = pop_reached(mut front) else {
+            break
+        }
+        let edition = read_edition(tx, schema, next.id)?
+        for parent in edition.parents {
+            reach(mut front, Reached(id: parent, sides: 1))
+        }
+        list.push(mut found, take edition)
+    }
+    Ok(take found)
+}
+
+/// The encoding of a directory as stored, unchecked.
+pub fn read_directory_bytes(tx: store.Tx, schema: Schema, dir_id: Digest) -> Result[Bytes, Error] {
+    let Some(take data) = store.fetch(tx, schema.directories, dir_id) ?=> Store else {
+        return Error(NoDirectory(dir_id))
+    }
+    Ok(take data)
+}
+
+/// A directory, checked against its ID.
+pub fn read_directory(
+    tx: store.Tx,
+    schema: Schema,
+    dir_id: Digest,
+    limits: Limits,
+) -> Result[source_tree.directory.Directory, Error] {
+    let data = read_directory_bytes(tx, schema, dir_id)?
+    decoded(dir_id, take data, limits)
+}
+
+pub fn read_blob_size(tx: store.Tx, schema: Schema, blob_id: Digest) -> Result[u64, Error] {
+    Ok(content_info(tx, schema, blob_id)?.size)
+}
+
+/// The bytes of a file or of a link's target, checked against their ID. Whether they are a file, an
+/// executable or a link is said by the directory entry.
+pub fn read_blob_bytes(
+    tx: store.Tx,
+    schema: Schema,
+    blob_id: Digest,
+    limits: Limits,
+) -> Result[Bytes, Error] {
+    let info = content_info(tx, schema, blob_id)?
+    check_size(FileBytes, info.size, limits.tree.file)?
+    let mut data: Bytes = list.with_capacity(info.size)
+    for n in 0u64 .. info.chunks {
+        let Some(chunk) = store.blob_chunk(tx, schema.contents, info, n) ?=> Store else {
+            return Error(WrongContent(blob_id))
+        }
+        list.append(mut data, chunk)
+    }
+    if std.sha256.hash(data) != blob_id {
+        return Error(WrongContent(blob_id))
+    }
+    Ok(take data)
+}
+
+/// The entry at a path below a root, or None. Reads one directory for each name in the path.
+pub fn read_path(
+    tx: store.Tx,
+    schema: Schema,
+    root: Digest,
+    path: String,
+    limits: Limits,
+) -> Result[Option[source_tree.directory.Entry], Error] {
+    check_path(path, limits)?
+    let raw = string.as_bytes(path)
+    let end = list.len(raw)
+    let mut folder = root
+    let mut from = 0u64
+    loop {
+        let mut to = from
+        while to < end && raw[to] != b'/' {
+            to += 1
+        }
+        let node = read_directory(tx, schema, folder, limits)?
+        let name = list.slice(raw, from, to)
+        if to == end {
+            return Ok(source_tree.directory.find(node, name))
+        }
+        let Some(Folder(id: id, ..)) = source_tree.directory.find(node, name) else {
+            return Ok(None)
+        }
+        folder = id
+        from = to + 1
+    }
+}
+
+/// The files and links of a tree in the byte order of their paths.
+pub type TreePage: shareable + send {
+    entries: List[(String, source_tree.directory.Entry)],
+    /// Give this as `after_path` for the next page. None after the last entry.
+    next_cursor: Option[String],
+}
+
+/// Up to `limit` files and links after a path, which need not exist. Folders wholly before it are
+/// not read. A page ends early once it has read `limits.tree.held` bytes of directories.
+pub fn list_tree_page(
+    tx: store.Tx,
+    schema: Schema,
+    root: Digest,
+    after_path: Option[String],
+    limit: u64,
+    limits: Limits,
+) -> Result[TreePage, Error] {
+    if limit == 0 {
+        return Error(ZeroLimit)
+    }
+    let mut held = 0u64
+    let mut entries: List[(String, source_tree.directory.Entry)] = []
+    let mut open: List[Listing] = [listing(tx, schema, "", root, limits, mut held)?]
+    while !list.is_empty(open) {
+        let top = list.len(open) - 1
+        if open[top].at == list.len(open[top].rows) {
+            let _ = list.pop(mut open)
+            continue
+        }
+        let (name, entry) = clone(open[top].rows[open[top].at])
+        let mut path = clone(open[top].start)
+        string.push(mut path, text_of(name))
+        match entry {
+            Leaf(..) => {
+                if !is_after(path, after_path) {
+                    open[top].at += 1
+                    continue
+                }
+                if list.len(entries) == limit {
+                    return Ok(cut_page(take entries))
+                }
+                list.push(mut entries, (take path, entry))
+                open[top].at += 1
+            },
+            Folder(id: id, ..) => {
+                string.push(mut path, "/")
+                if is_passed(path, after_path) {
+                    open[top].at += 1
+                    continue
+                }
+                if held >= limits.tree.held && !list.is_empty(entries) {
+                    return Ok(cut_page(take entries))
+                }
+                if list.len(entries) == limit {
+                    // A folder is never empty, so more follows.
+                    return Ok(cut_page(take entries))
+                }
+                open[top].at += 1
+                list.push(mut open, listing(tx, schema, path, id, limits, mut held)?)
+            },
+        }
+    }
+    Ok(TreePage(entries: take entries, next_cursor: None))
+}
+
+/// Where two trees differ, in the byte order of the paths. Folders that are equal are not read.
+pub fn diff_roots(
+    tx: store.Tx,
+    schema: Schema,
+    left_root: Digest,
+    right_root: Digest,
+    limits: Limits,
+) -> Result[List[source_tree.tree.Difference], Error] {
+    let mut held = 0u64
+    let mut found: List[source_tree.tree.Difference] = []
+    let mut work = source_tree.tree.compare(left_root, right_root, limits.tree)
+    loop {
+        let wanted = source_tree.tree.needed_to_diff(work)
+        let have = load(tx, schema, wanted, limits, mut held)?
+        let (take rows, take left) = source_tree.tree.diff(take work, have) ?=> Tree
+        for take row in take rows {
+            list.push(mut found, take row)
+        }
+        let Some(take more) = take left else {
+            break
+        }
+        work = take more
+    }
+    list.sort_stable(
+        mut found,
+        fn(x: source_tree.tree.Difference, y: source_tree.tree.Difference) -> Order {
+            list.compare_bytes(x.path, y.path)
+        },
+    )
+    Ok(take found)
+}
+
+type Listing: send {
+    // Empty, or the path of the folder with a slash.
+    start: String,
+    rows: List[(Bytes, source_tree.directory.Entry)],
+    at: u64,
+}
+
+fn listing(
+    tx: store.Tx,
+    schema: Schema,
+    start: String,
+    id: Digest,
+    limits: Limits,
+    mut held: u64,
+) -> Result[Listing, Error] {
+    check_size(HeldBytes, held, limits.tree.held)?
+    let node = read_directory(tx, schema, id, limits)?
+    held += list.len(source_tree.directory.encoding(node))
+    Ok(Listing(start: clone(start), rows: source_tree.directory.entries(node), at: 0))
+}
+
+fn cut_page(take entries: List[(String, source_tree.directory.Entry)]) -> TreePage {
+    let last = clone(entries[list.len(entries) - 1].0)
+    TreePage(entries: take entries, next_cursor: Some(take last))
+}
+
+fn is_after(path: String, after: Option[String]) -> bool {
+    match after {
+        None => true,
+        Some(last) => list.compare_bytes(string.as_bytes(path), string.as_bytes(last)) == Greater,
+    }
+}
+
+// Whether all paths that start with `folder`, which ends with a slash, are at or before `after`.
+fn is_passed(folder: String, after: Option[String]) -> bool {
+    match after {
+        None => false,
+        Some(last) => {
+            list.compare_bytes(string.as_bytes(folder), string.as_bytes(last)) == Less
+                && !string.starts_with(last, folder)
+        },
+    }
+}
+
+// Names in a checked directory are UTF-8.
+fn text_of(raw: Bytes) -> String {
+    match string.from_utf8(clone(raw)) {
+        Ok(take text) => take text,
+        Error(_) => fail("a checked name is not UTF-8"),
+    }
+}
+
+fn check_path(path: String, limits: Limits) -> Result[(), Error] {
+    let raw = string.as_bytes(path)
+    if list.len(raw) > limits.tree.path || list.contains(raw, 0) {
+        return Error(InvalidPath(clone(path)))
+    }
+    let mut from = 0u64
+    for at in 0u64 .. list.len(raw) + 1 {
+        if at < list.len(raw) && raw[at] != b'/' {
+            continue
+        }
+        let name = string.slice(path, from, at)
+        if name == "" || name == "." || name == ".." {
+            return Error(InvalidPath(clone(path)))
+        }
+        from = at + 1
+    }
+    Ok(())
+}
+
+fn decoded(
+    id: Digest,
+    take data: Bytes,
+    limits: Limits,
+) -> Result[source_tree.directory.Directory, Error] {
+    match source_tree.directory.decode(id, take data, limits.tree) {
+        Ok(take node) => Ok(take node),
+        Error(why) => Error(Directory(id, why)),
+    }
+}
+
+const LOAD_BATCH: u64 = 16
+
+// Reads the directories in small batches and stops before they exceed `held` in all.
+fn load(
+    tx: store.Tx,
+    schema: Schema,
+    ids: List[Digest],
+    limits: Limits,
+    mut held: u64,
+) -> Result[List[source_tree.directory.Directory], Error] {
+    let mut nodes: List[source_tree.directory.Directory] = list.with_capacity(list.len(ids))
+    let mut from = 0u64
+    while from < list.len(ids) {
+        let to = order.min(from + LOAD_BATCH, list.len(ids))
+        let batch = list.slice(ids, from, to)
+        let rows = store.fetch_many(tx, schema.directories, batch) ?=> Store
+        let mut i = from
+        for take row in take rows {
+            let Some(take data) = take row else {
+                return Error(NoDirectory(ids[i]))
+            }
+            held += list.len(data)
+            check_size(HeldBytes, held, limits.tree.held)?
+            list.push(mut nodes, decoded(ids[i], take data, limits)?)
+            i += 1
+        }
+        from = to
+    }
+    Ok(take nodes)
+}
+
+fn content_info(tx: store.Tx, schema: Schema, id: Digest) -> Result[store.BlobInfo, Error] {
+    let Some(take info) = store.blob_stat(tx, schema.contents, id) ?=> Store else {
+        return Error(NoContent(id))
+    }
+    Ok(take info)
+}
+
+fn target_row(
+    tx: store.Tx,
+    schema: Schema,
+    project: String,
+    target: String,
+) -> Result[TargetRow, Error] {
+    if let Some(row) = store.fetch(tx, schema.targets, (clone(project), clone(target))) ?=> Store {
+        return Ok(row)
+    }
+    check_project(tx, schema, project)?
+    Error(NoTarget(clone(target)))
+}
+
+fn check_project(tx: store.Tx, schema: Schema, project: String) -> Result[(), Error] {
+    if store.contains(tx, schema.projects, project) ?=> Store {
+        return Ok(())
+    }
+    Error(NoProject(clone(project)))
+}
+
+// An edition that a walk will come to, and the starts, one bit each, that lead to it.
+type Reached: plain {
+    id: EditionId,
+    sides: u8,
+}
+
+// Parents have lower IDs, so once the highest is taken no more can lead to it.
+fn pop_reached(mut front: List[Reached]) -> Option[Reached] {
+    let mut next = list.pop(mut front)?
+    while !list.is_empty(front) && front[list.len(front) - 1].id == next.id {
+        next.sides |= option.unwrap(list.pop(mut front)).sides
+    }
+    Some(next)
+}
+
+// Keeps the front in the order of the IDs.
+fn reach(mut front: List[Reached], next: Reached) {
+    list.push(mut front, next)
+    let mut at = list.len(front) - 1
+    while at > 0 && front[at - 1].id > front[at].id {
+        list.swap(mut front, at - 1, at)
+        at -= 1
+    }
+}
+
+const HISTORY_LIMIT: u64 = 1000000
+
+// The common ancestor with the highest ID, which no other common ancestor descends from. An
+// edition is an ancestor of itself.
+fn common_ancestor(
+    tx: store.Tx,
+    schema: Schema,
+    left: EditionId,
+    right: EditionId,
+) -> Result[Option[EditionId], Error] {
+    let mut front: List[Reached] = []
+    reach(mut front, Reached(id: left, sides: 1))
+    reach(mut front, Reached(id: right, sides: 2))
+    for _ in 0u64 .. HISTORY_LIMIT {
+        let Some(next) = pop_reached(mut front) else {
+            return Ok(None)
+        }
+        if next.sides == 3 {
+            return Ok(Some(next.id))
+        }
+        for parent in read_edition(tx, schema, next.id)?.parents {
+            reach(mut front, Reached(id: parent, sides: next.sides))
+        }
+    }
+    Error(TooLarge(what: History, size: HISTORY_LIMIT + 1, limit: HISTORY_LIMIT))
+}

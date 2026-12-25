@@ -1,0 +1,1813 @@
+// Every request has a `request_key`. With a key, the answer is kept, and the same request with the
+// same key in the same project gets that answer again and changes nothing. A key is never good for
+// another request. A request that failed keeps nothing.
+
+/// A line of work of its own, such as that of one author or agent.
+pub type Change: codec + shareable + send {
+    project: String,
+    name: String,
+    /// The edition it started from or was last rebased onto.
+    base: EditionId,
+    tip: Ref,
+    author: String,
+    created_ms: u64,
+}
+
+/// A change's edition put forward for a target.
+pub type Proposal: codec + shareable + send {
+    id: ProposalId,
+    project: String,
+    change: String,
+    target: String,
+    /// Stays as proposed when the change goes on.
+    edition: EditionId,
+    root: Digest,
+    /// The target when this was proposed.
+    observed: Ref,
+    author: String,
+    message: String,
+    created_ms: u64,
+    state: ProposalState,
+    /// In the order they were given. Whether they allow a landing is for the application to say.
+    reviews: List[Review],
+    /// The last conflict of an attempt to land it.
+    conflict: Option[ConflictId],
+}
+
+pub type ProposalState: codec + shareable + send =
+    Open
+    /// The target as the landing left it.
+    | Landed(Ref)
+    /// A resolution made this edition of the change, which needs a proposal of its own.
+    | Superseded(EditionId)
+
+pub type Verdict: codec + key + shareable + send = Approve | Reject | Comment
+
+pub type Review: codec + shareable + send {
+    reviewer: String,
+    verdict: Verdict,
+    note: String,
+    at_ms: u64,
+}
+
+pub type ConflictKind: codec + key + shareable + send =
+/// An edit named an older Ref of its change, or guarded a path by what is no longer there.
+    StaleWrite
+    /// A landing or a rebase found edits that a three-way merge can't decide.
+    | MergeConflict
+
+pub type ClashReason: codec + key + shareable + send =
+/// Both sides changed the file or link, each in its own way.
+    BothChanged
+    /// One side has a file or link where the other has a folder.
+    | FileAgainstFolder
+    /// The edit's guard names another entry than `ours`.
+    | WrongGuard
+
+/// A path to be decided, with what each side has there.
+pub type Clash: send {
+    path: String,
+    why: ClashReason,
+    base: Option[source_tree.directory.Entry],
+    ours: Option[source_tree.directory.Entry],
+    theirs: Option[source_tree.directory.Entry],
+}
+
+/// Two competing edits, both kept whole. Nothing was overwritten or marked up.
+pub type Conflict: send {
+    id: ConflictId,
+    project: String,
+    change: String,
+    kind: ConflictKind,
+    /// For a merge, the target.
+    target: Option[String],
+    /// For a landing, its proposal.
+    proposal: Option[ProposalId],
+    base_root: Digest,
+    /// What stands: the change's tip for a stale write, or the target's head for a merge.
+    ours: Ref,
+    /// The tree of the edit that lost, or of the change.
+    theirs_root: Digest,
+    /// For a merge, the change's edition.
+    theirs_edition: Option[EditionId],
+    /// The merged tree. At the path of each clash it has what `ours` has.
+    draft_root: Digest,
+    clashes: List[Clash],
+    author: String,
+    message: String,
+    created_ms: u64,
+    /// The edition that settled it.
+    resolved: Option[EditionId],
+}
+
+pub type Saved: codec + shareable + send = Saved(Ref) | Stale(ConflictId)
+
+pub type Landing: codec + shareable + send = Landed(Ref) | Conflicted(ConflictId)
+
+pub type Rebase: codec + shareable + send = Rebased(Ref) | Conflicted(ConflictId)
+
+pub type CreateProject: send {
+    project: String,
+    target: String,
+    author: String,
+    message: String,
+    request_key: Option[String],
+}
+
+pub type ImportFile: send {
+    path: String,
+    /// `File` names content that is staged. `Remove` is refused.
+    next: source_tree.tree.Next,
+}
+
+pub type ImportTree: send {
+    project: String,
+    target: String,
+    /// The target as the importer knows it.
+    expected: Ref,
+    /// The whole new tree, in any order.
+    files: List[ImportFile],
+    author: String,
+    message: String,
+    request_key: Option[String],
+}
+
+pub type ChangeStart: codec + shareable + send = Target(String) | At(EditionId)
+
+pub type OpenChange: send {
+    project: String,
+    change: String,
+    from: ChangeStart,
+    author: String,
+    request_key: Option[String],
+}
+
+pub type EditChange: send {
+    project: String,
+    change: String,
+    /// The tip that the edits were made on.
+    expected: Ref,
+    /// Guarded by the entries in the tree of `expected`. All take effect together.
+    edits: List[source_tree.tree.Change],
+    author: String,
+    message: String,
+    request_key: Option[String],
+}
+
+pub type ProposeChange: send {
+    project: String,
+    change: String,
+    /// The tip to propose.
+    expected: Ref,
+    target: String,
+    author: String,
+    message: String,
+    request_key: Option[String],
+}
+
+pub type ReviewProposal: send {
+    project: String,
+    proposal: ProposalId,
+    /// The edition that was reviewed, which must be the proposed one.
+    edition: EditionId,
+    reviewer: String,
+    verdict: Verdict,
+    note: String,
+    request_key: Option[String],
+}
+
+pub type LandProposal: send {
+    project: String,
+    proposal: ProposalId,
+    /// Lands only on this head, such as the one whose merge was tested. None takes any.
+    expected: Option[Ref],
+    author: String,
+    message: String,
+    request_key: Option[String],
+}
+
+pub type RebaseChange: send {
+    project: String,
+    change: String,
+    expected: Ref,
+    target: String,
+    author: String,
+    message: String,
+    request_key: Option[String],
+}
+
+pub type Settle: send = Ours | Theirs | Put(source_tree.tree.Next)
+
+pub type Choice: send {
+    path: String,
+    settle: Settle,
+}
+
+pub type ResolveConflict: send {
+    project: String,
+    conflict: ConflictId,
+    /// One for each clash.
+    choices: List[Choice],
+    /// Further edits, guarded by the entries in the conflict's draft.
+    edits: List[source_tree.tree.Change],
+    author: String,
+    message: String,
+    request_key: Option[String],
+}
+
+pub type RevertTarget: send {
+    project: String,
+    target: String,
+    expected: Ref,
+    /// An edition that led to the target's head, whose tree the target gets back.
+    to: EditionId,
+    author: String,
+    message: String,
+    request_key: Option[String],
+}
+
+type EntryRow: codec + shareable + send =
+    LeafRow(kind: KindRow, id: Digest, size: u64)
+    | FolderRow(id: Digest, leaves: u64, path_bytes: u64, longest: u64)
+
+type KindRow: codec + shareable + send = RegularRow | ExecutableRow | LinkRow
+
+type ClashRow: codec + shareable + send {
+    path: String,
+    why: ClashReason,
+    base: Option[EntryRow],
+    ours: Option[EntryRow],
+    theirs: Option[EntryRow],
+}
+
+type ConflictRow: codec + shareable + send {
+    project: String,
+    change: String,
+    kind: ConflictKind,
+    target: Option[String],
+    proposal: Option[ProposalId],
+    base_root: Digest,
+    ours: Ref,
+    theirs_root: Digest,
+    theirs_edition: Option[EditionId],
+    draft_root: Digest,
+    clashes: List[ClashRow],
+    author: String,
+    message: String,
+    created_ms: u64,
+    resolved: Option[EditionId],
+}
+
+/// Creates a project with one target, at an edition without files.
+pub fn create_project(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: CreateProject,
+) -> Result[Ref, Error] {
+    let mut print = printed("create_project")
+    print_text(mut print, request.target)
+    print_text(mut print, request.author)
+    print_text(mut print, request.message)
+    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    if let Some(answer) = call.answer {
+        return moved(answer)
+    }
+    check_name(request.project)?
+    check_name(request.target)?
+    if store.contains(tx, schema.projects, request.project) ?=> Store {
+        return Error(Exists(clone(request.project)))
+    }
+    let empty = source_tree.directory.empty()
+    let root = source_tree.directory.id(empty)
+    keep_directory(mut tx, schema, empty)?
+    let edition = add_edition(
+        mut tx,
+        schema,
+        request.project,
+        None,
+        [],
+        None,
+        root,
+        request.author,
+        request.message,
+    )?
+    let head = Ref(edition, root, generation: 1)
+    let created_ms = store.info(mut tx).at
+    store.put(mut tx, schema.projects, request.project, ProjectRow(first: edition, created_ms))
+        ?=> Store
+    store.put(
+        mut tx,
+        schema.targets,
+        (clone(request.project), clone(request.target)),
+        TargetRow(head, reverted: 0),
+    )
+        ?=> Store
+    end_call(mut tx, schema, call, Moved(head))?
+    Ok(head)
+}
+
+/// Gives a target an edition of exactly these files. The directories are written over several
+/// transactions and the edition last, so an import that stops half way leaves the target as it was
+/// and can be run again. Returns once the import is durable.
+pub fn import_tree(
+    mut db: store.Db,
+    schema: Schema,
+    request: ImportTree,
+    limits: Limits,
+) -> Result[Ref, Error] waits {
+    let mut print = printed("import_tree")
+    print_text(mut print, request.target)
+    print_ref(mut print, request.expected)
+    print_number(mut print, list.len(request.files))
+    let mut edits: List[source_tree.tree.Change] = list.with_capacity(list.len(request.files))
+    for file in request.files {
+        if let Remove = file.next {
+            return Error(InvalidPath(clone(file.path)))
+        }
+        print_text(mut print, file.path)
+        print_next(mut print, file.next)
+        list.push(
+            mut edits,
+            Write(path: clone(string.as_bytes(file.path)), old: None, next: clone(file.next)),
+        )
+    }
+    print_text(mut print, request.author)
+    print_text(mut print, request.message)
+    let nothing = source_tree.directory.empty()
+    let work = source_tree.tree.edit(source_tree.directory.id(nothing), clone(edits), limits.tree)
+        ?=> Tree
+    let have: List[source_tree.directory.Directory] = [take nothing]
+    let progress = source_tree.tree.apply(take work, have) ?=> Tree
+    let Applied(root: root, delta: take delta) = take progress else {
+        return Error(NoDirectory(source_tree.directory.id(have[0])))
+    }
+    keep_in_batches(mut db, schema, edits, delta)?
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            let call = begin_call(tx, schema, request.project, request.request_key, print)?
+            if let Some(answer) = call.answer {
+                return moved(answer)
+            }
+            let target = target_row(tx, schema, request.project, request.target)?
+            check_ref(request.expected, target.head)?
+            check_contents(tx, schema, edits)?
+            // An empty import has no delta, and its root may be new to the Store.
+            keep_directory(mut tx, schema, have[0])?
+            let edition = add_edition(
+                mut tx,
+                schema,
+                request.project,
+                None,
+                [target.head.edition],
+                None,
+                root,
+                request.author,
+                request.message,
+            )?
+            let head = Ref(edition, root, generation: target.head.generation + 1)
+            put_target(mut tx, schema, request.project, request.target, head, target.reverted)?
+            end_call(mut tx, schema, call, Moved(head))?
+            Ok(head)
+        },
+    )
+}
+
+/// Starts a change from a target's head or from any edition of the project. Its generation starts
+/// at 1.
+pub fn open_change(mut tx: store.Tx, schema: Schema, request: OpenChange) -> Result[Ref, Error] {
+    let mut print = printed("open_change")
+    print_text(mut print, request.change)
+    match request.from {
+        Target(target) => {
+            print_number(mut print, 0)
+            print_text(mut print, target)
+        },
+        At(edition) => {
+            print_number(mut print, 1)
+            print_number(mut print, edition)
+        },
+    }
+    print_text(mut print, request.author)
+    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    if let Some(answer) = call.answer {
+        return moved(answer)
+    }
+    check_project(tx, schema, request.project)?
+    check_name(request.change)?
+    check_text(request.author)?
+    let key = (clone(request.project), clone(request.change))
+    if store.contains(tx, schema.changes, key) ?=> Store {
+        return Error(Exists(clone(request.change)))
+    }
+    let (edition, root) = match request.from {
+        Target(target) => {
+            let head = resolve_target(tx, schema, request.project, target)?
+            (head.edition, head.root)
+        },
+        At(edition) => (edition, edition_in(tx, schema, request.project, edition)?.root),
+    }
+    let tip = Ref(edition, root, generation: 1)
+    let change = Change(
+        project: clone(request.project),
+        name: clone(request.change),
+        base: edition,
+        tip,
+        author: clone(request.author),
+        created_ms: store.info(mut tx).at,
+    )
+    store.put(mut tx, schema.changes, key, change) ?=> Store
+    end_call(mut tx, schema, call, Moved(tip))?
+    Ok(tip)
+}
+
+pub fn read_change(
+    tx: store.Tx,
+    schema: Schema,
+    project: String,
+    change: String,
+) -> Result[Change, Error] {
+    if let Some(
+        take found,
+    ) = store.fetch(tx, schema.changes, (clone(project), clone(change))) ?=> Store {
+        return Ok(take found)
+    }
+    check_project(tx, schema, project)?
+    Error(NoChange(clone(change)))
+}
+
+/// Saves edits as a new edition of the change. The tree need not build. An edit that was made on
+/// another tip, or whose guard doesn't hold, is kept whole as a `StaleWrite` conflict, and the tip
+/// stays. Edits that change nothing leave the tip too.
+pub fn edit_change(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: EditChange,
+    limits: Limits,
+) -> Result[Saved, Error] {
+    let mut print = printed("edit_change")
+    print_text(mut print, request.change)
+    print_ref(mut print, request.expected)
+    print_edits(mut print, request.edits)
+    print_text(mut print, request.author)
+    print_text(mut print, request.message)
+    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    if let Some(answer) = call.answer {
+        return match answer {
+            Moved(tip) => Ok(Saved(tip)),
+            Clashed(conflict) => Ok(Stale(conflict)),
+            Numbered(_) => fail("a kept answer is of another operation"),
+        }
+    }
+    let change = read_change(tx, schema, request.project, request.change)?
+    let tip = change.tip
+    if edition_in(tx, schema, request.project, request.expected.edition)?.root
+        != request.expected.root {
+        return Error(StaleRef(current: tip))
+    }
+    check_contents(tx, schema, request.edits)?
+    let mut held = 0u64
+    let expected = request.expected.root
+    match applied(tx, schema, expected, clone(request.edits), limits, mut held) {
+        Ok(take made) => {
+            keep_links(mut tx, schema, request.edits)?
+            keep_directories(mut tx, schema, made.delta)?
+            if request.expected == tip {
+                if made.root == tip.root {
+                    end_call(mut tx, schema, call, Moved(tip))?
+                    return Ok(Saved(tip))
+                }
+                let next = save(
+                    mut tx,
+                    schema,
+                    change,
+                    [tip.edition],
+                    change.base,
+                    made.root,
+                    request.author,
+                    request.message,
+                )?
+                end_call(mut tx, schema, call, Moved(next))?
+                return Ok(Saved(next))
+            }
+            let joined = merged(tx, schema, expected, tip.root, made.root, limits, mut held)?
+            keep_directories(mut tx, schema, joined.delta)?
+            let id = add_stale(
+                mut tx,
+                schema,
+                request,
+                tip,
+                made.root,
+                joined.root,
+                clash_rows(joined.conflicts),
+            )?
+            end_call(mut tx, schema, call, Clashed(id))?
+            Ok(Stale(id))
+        },
+        Error(Tree(Stale(..))) => {
+            keep_links(mut tx, schema, request.edits)?
+            let (
+                theirs,
+                draft,
+                take clashes,
+            ) = wrong_guards(mut tx, schema, tip.root, request.edits, limits)?
+            let id = add_stale(mut tx, schema, request, tip, theirs, draft, take clashes)?
+            end_call(mut tx, schema, call, Clashed(id))?
+            Ok(Stale(id))
+        },
+        Error(take why) => Error(take why),
+    }
+}
+
+/// Puts the change's tip forward for a target.
+pub fn propose_change(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: ProposeChange,
+) -> Result[ProposalId, Error] {
+    let mut print = printed("propose_change")
+    print_text(mut print, request.change)
+    print_ref(mut print, request.expected)
+    print_text(mut print, request.target)
+    print_text(mut print, request.author)
+    print_text(mut print, request.message)
+    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    if let Some(answer) = call.answer {
+        return numbered(answer)
+    }
+    check_text(request.author)?
+    check_text(request.message)?
+    let change = read_change(tx, schema, request.project, request.change)?
+    check_ref(request.expected, change.tip)?
+    let observed = resolve_target(tx, schema, request.project, request.target)?
+    if common_ancestor(tx, schema, observed.edition, change.tip.edition)?
+        == Some(change.tip.edition) {
+        return Error(NothingToLand(change.tip.edition))
+    }
+    let id = next_number(mut tx, schema.last_proposal)?
+    let proposal = Proposal(
+        id,
+        project: clone(request.project),
+        change: clone(request.change),
+        target: clone(request.target),
+        edition: change.tip.edition,
+        root: change.tip.root,
+        observed,
+        author: clone(request.author),
+        message: clone(request.message),
+        created_ms: store.info(mut tx).at,
+        state: Open,
+        reviews: [],
+        conflict: None,
+    )
+    store.put(mut tx, schema.proposals, id, proposal) ?=> Store
+    end_call(mut tx, schema, call, Numbered(id))?
+    Ok(id)
+}
+
+const REVIEW_LIMIT: u64 = 1024
+
+/// Adds a review of the proposed edition and returns the number of reviews.
+pub fn review_proposal(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: ReviewProposal,
+) -> Result[u64, Error] {
+    let mut print = printed("review_proposal")
+    print_number(mut print, request.proposal)
+    print_number(mut print, request.edition)
+    print_text(mut print, request.reviewer)
+    print_number(
+        mut print,
+        match request.verdict {
+            Approve => 0,
+            Reject => 1,
+            Comment => 2,
+        },
+    )
+    print_text(mut print, request.note)
+    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    if let Some(answer) = call.answer {
+        return numbered(answer)
+    }
+    check_text(request.reviewer)?
+    check_text(request.note)?
+    let mut proposal = open_proposal(tx, schema, request.project, request.proposal)?
+    if proposal.edition != request.edition {
+        let change = read_change(tx, schema, proposal.project, proposal.change)?
+        return Error(StaleRef(current: change.tip))
+    }
+    let count = list.len(proposal.reviews) + 1
+    check_size(Reviews, count, REVIEW_LIMIT)?
+    list.push(
+        mut proposal.reviews,
+        Review(
+            reviewer: clone(request.reviewer),
+            verdict: request.verdict,
+            note: clone(request.note),
+            at_ms: store.info(mut tx).at,
+        ),
+    )
+    store.put(mut tx, schema.proposals, proposal.id, proposal) ?=> Store
+    end_call(mut tx, schema, call, Numbered(count))?
+    Ok(count)
+}
+
+/// Lands a proposal. The target takes the proposed edition if that descends from its head, and else
+/// a merge of the two. If they conflict, a `MergeConflict` is kept and the target stays.
+pub fn land_proposal(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: LandProposal,
+    limits: Limits,
+) -> Result[Landing, Error] {
+    let mut print = printed("land_proposal")
+    print_number(mut print, request.proposal)
+    match request.expected {
+        None => print_number(mut print, 0),
+        Some(expected) => {
+            print_number(mut print, 1)
+            print_ref(mut print, expected)
+        },
+    }
+    print_text(mut print, request.author)
+    print_text(mut print, request.message)
+    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    if let Some(answer) = call.answer {
+        return match answer {
+            Moved(head) => Ok(Landed(head)),
+            Clashed(conflict) => Ok(Conflicted(conflict)),
+            Numbered(_) => fail("a kept answer is of another operation"),
+        }
+    }
+    let mut proposal = open_proposal(tx, schema, request.project, request.proposal)?
+    let target = target_row(tx, schema, request.project, proposal.target)?
+    let head = target.head
+    if let Some(expected) = request.expected {
+        check_ref(expected, head)?
+    }
+    if proposal.observed.generation < target.reverted {
+        return Error(ObsoleteProposal(proposal.id))
+    }
+    let base = shared_base(tx, schema, head.edition, proposal.edition)?
+    if base == proposal.edition {
+        return Error(NothingToLand(proposal.edition))
+    }
+    let (edition, root) = if base == head.edition {
+        (proposal.edition, proposal.root)
+    } else {
+        if let Some(id) = proposal.conflict {
+            let known = conflict_row(tx, schema, request.project, id)?
+            if known.ours == head && option.is_none(known.resolved) {
+                end_call(mut tx, schema, call, Clashed(id))?
+                return Ok(Conflicted(id))
+            }
+        }
+        let mut held = 0u64
+        let base_root = read_edition(tx, schema, base)?.root
+        let joined = merged(tx, schema, base_root, head.root, proposal.root, limits, mut held)?
+        keep_directories(mut tx, schema, joined.delta)?
+        if !list.is_empty(joined.conflicts) {
+            let id = add_conflict(
+                mut tx,
+                schema,
+                ConflictRow(
+                    project: clone(request.project),
+                    change: clone(proposal.change),
+                    kind: MergeConflict,
+                    target: Some(clone(proposal.target)),
+                    proposal: Some(proposal.id),
+                    base_root,
+                    ours: head,
+                    theirs_root: proposal.root,
+                    theirs_edition: Some(proposal.edition),
+                    draft_root: joined.root,
+                    clashes: clash_rows(joined.conflicts),
+                    author: clone(request.author),
+                    message: clone(request.message),
+                    created_ms: 0,
+                    resolved: None,
+                ),
+            )?
+            proposal.conflict = Some(id)
+            store.put(mut tx, schema.proposals, proposal.id, proposal) ?=> Store
+            end_call(mut tx, schema, call, Clashed(id))?
+            return Ok(Conflicted(id))
+        }
+        let edition = add_edition(
+            mut tx,
+            schema,
+            request.project,
+            None,
+            [head.edition, proposal.edition],
+            None,
+            joined.root,
+            request.author,
+            request.message,
+        )?
+        (edition, joined.root)
+    }
+    let next = Ref(edition, root, generation: head.generation + 1)
+    put_target(mut tx, schema, request.project, proposal.target, next, target.reverted)?
+    proposal.state = Landed(next)
+    store.put(mut tx, schema.proposals, proposal.id, proposal) ?=> Store
+    end_call(mut tx, schema, call, Moved(next))?
+    Ok(Landed(next))
+}
+
+/// Brings a target's head into a change. The tip stays if the head already led to it, or if the two
+/// conflict, which keeps a `MergeConflict`.
+pub fn rebase_change(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: RebaseChange,
+    limits: Limits,
+) -> Result[Rebase, Error] {
+    let mut print = printed("rebase_change")
+    print_text(mut print, request.change)
+    print_ref(mut print, request.expected)
+    print_text(mut print, request.target)
+    print_text(mut print, request.author)
+    print_text(mut print, request.message)
+    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    if let Some(answer) = call.answer {
+        return match answer {
+            Moved(tip) => Ok(Rebased(tip)),
+            Clashed(conflict) => Ok(Conflicted(conflict)),
+            Numbered(_) => fail("a kept answer is of another operation"),
+        }
+    }
+    let change = read_change(tx, schema, request.project, request.change)?
+    let tip = change.tip
+    check_ref(request.expected, tip)?
+    let head = resolve_target(tx, schema, request.project, request.target)?
+    let base = shared_base(tx, schema, head.edition, tip.edition)?
+    if base == head.edition {
+        end_call(mut tx, schema, call, Moved(tip))?
+        return Ok(Rebased(tip))
+    }
+    if base == tip.edition {
+        // All of the change has landed, so it goes on from the head.
+        let next = Ref(edition: head.edition, root: head.root, generation: tip.generation + 1)
+        put_tip(mut tx, schema, change, next, head.edition)?
+        end_call(mut tx, schema, call, Moved(next))?
+        return Ok(Rebased(next))
+    }
+    let mut held = 0u64
+    let base_root = read_edition(tx, schema, base)?.root
+    let joined = merged(tx, schema, base_root, head.root, tip.root, limits, mut held)?
+    keep_directories(mut tx, schema, joined.delta)?
+    if !list.is_empty(joined.conflicts) {
+        let id = add_conflict(
+            mut tx,
+            schema,
+            ConflictRow(
+                project: clone(request.project),
+                change: clone(request.change),
+                kind: MergeConflict,
+                target: Some(clone(request.target)),
+                proposal: None,
+                base_root,
+                ours: head,
+                theirs_root: tip.root,
+                theirs_edition: Some(tip.edition),
+                draft_root: joined.root,
+                clashes: clash_rows(joined.conflicts),
+                author: clone(request.author),
+                message: clone(request.message),
+                created_ms: 0,
+                resolved: None,
+            ),
+        )?
+        end_call(mut tx, schema, call, Clashed(id))?
+        return Ok(Conflicted(id))
+    }
+    let next = save(
+        mut tx,
+        schema,
+        change,
+        [head.edition, tip.edition],
+        head.edition,
+        joined.root,
+        request.author,
+        request.message,
+    )?
+    end_call(mut tx, schema, call, Moved(next))?
+    Ok(Rebased(next))
+}
+
+/// Settles every clash of a conflict and saves the result as a new edition of its change, to be
+/// tested and proposed like any other. A target never moves by this. The change must still be where
+/// the conflict found it.
+pub fn resolve_conflict(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: ResolveConflict,
+    limits: Limits,
+) -> Result[Ref, Error] {
+    let mut print = printed("resolve_conflict")
+    print_number(mut print, request.conflict)
+    print_number(mut print, list.len(request.choices))
+    for choice in request.choices {
+        print_text(mut print, choice.path)
+        match choice.settle {
+            Ours => print_number(mut print, 0),
+            Theirs => print_number(mut print, 1),
+            Put(next) => {
+                print_number(mut print, 2)
+                print_next(mut print, next)
+            },
+        }
+    }
+    print_edits(mut print, request.edits)
+    print_text(mut print, request.author)
+    print_text(mut print, request.message)
+    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    if let Some(answer) = call.answer {
+        return moved(answer)
+    }
+    let mut conflict = conflict_row(tx, schema, request.project, request.conflict)?
+    if option.is_some(conflict.resolved) {
+        return Error(ConflictClosed(request.conflict))
+    }
+    let change = read_change(tx, schema, request.project, conflict.change)?
+    let side = option.unwrap_or(conflict.theirs_edition, conflict.ours.edition)
+    if change.tip.edition != side {
+        return Error(StaleRef(current: change.tip))
+    }
+    let mut edits = settled(tx, schema, conflict, request.choices, limits)?
+    for edit in request.edits {
+        list.push(mut edits, clone(edit))
+    }
+    check_contents(tx, schema, edits)?
+    let mut held = 0u64
+    let made = applied(tx, schema, conflict.draft_root, clone(edits), limits, mut held)?
+    keep_links(mut tx, schema, edits)?
+    keep_directories(mut tx, schema, made.delta)?
+    let mut parents: List[EditionId] = [conflict.ours.edition]
+    let mut base = change.base
+    if let Some(theirs) = conflict.theirs_edition {
+        list.push(mut parents, theirs)
+        base = conflict.ours.edition
+    }
+    let next = save(
+        mut tx,
+        schema,
+        change,
+        parents,
+        base,
+        made.root,
+        request.author,
+        request.message,
+    )?
+    conflict.resolved = Some(next.edition)
+    store.put(mut tx, schema.conflicts, request.conflict, conflict) ?=> Store
+    if let Some(id) = conflict.proposal {
+        let mut proposal = proposal_in(tx, schema, request.project, id)?
+        if let Open = proposal.state {
+            proposal.state = Superseded(next.edition)
+            store.put(mut tx, schema.proposals, id, proposal) ?=> Store
+        }
+    }
+    end_call(mut tx, schema, call, Moved(next))?
+    Ok(next)
+}
+
+pub fn read_proposal(
+    tx: store.Tx,
+    schema: Schema,
+    proposal: ProposalId,
+) -> Result[Proposal, Error] {
+    let Some(take found) = store.fetch(tx, schema.proposals, proposal) ?=> Store else {
+        return Error(NoProposal(proposal))
+    }
+    Ok(take found)
+}
+
+pub fn read_conflict(
+    tx: store.Tx,
+    schema: Schema,
+    conflict: ConflictId,
+) -> Result[Conflict, Error] {
+    let Some(take row) = store.fetch(tx, schema.conflicts, conflict) ?=> Store else {
+        return Error(NoConflict(conflict))
+    }
+    let mut clashes: List[Clash] = list.with_capacity(list.len(row.clashes))
+    for clash in row.clashes {
+        list.push(
+            mut clashes,
+            Clash(
+                path: clone(clash.path),
+                why: clash.why,
+                base: entry_from(clash.base),
+                ours: entry_from(clash.ours),
+                theirs: entry_from(clash.theirs),
+            ),
+        )
+    }
+    Ok(Conflict(
+        id: conflict,
+        project: clone(row.project),
+        change: clone(row.change),
+        kind: row.kind,
+        target: clone(row.target),
+        proposal: row.proposal,
+        base_root: row.base_root,
+        ours: row.ours,
+        theirs_root: row.theirs_root,
+        theirs_edition: row.theirs_edition,
+        draft_root: row.draft_root,
+        clashes: take clashes,
+        author: clone(row.author),
+        message: clone(row.message),
+        created_ms: row.created_ms,
+        resolved: row.resolved,
+    ))
+}
+
+/// Gives a target the tree of an earlier edition back, as a new edition with the next generation.
+/// Proposals that observed the target before this no longer land, and Refs read before it no longer
+/// match. The editions between stay in the history.
+pub fn revert_target(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: RevertTarget,
+) -> Result[Ref, Error] {
+    let mut print = printed("revert_target")
+    print_text(mut print, request.target)
+    print_ref(mut print, request.expected)
+    print_number(mut print, request.to)
+    print_text(mut print, request.author)
+    print_text(mut print, request.message)
+    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    if let Some(answer) = call.answer {
+        return moved(answer)
+    }
+    let head = target_row(tx, schema, request.project, request.target)?.head
+    check_ref(request.expected, head)?
+    let root = edition_in(tx, schema, request.project, request.to)?.root
+    if common_ancestor(tx, schema, head.edition, request.to)? != Some(request.to) {
+        return Error(NotInHistory(request.to))
+    }
+    let edition = add_edition(
+        mut tx,
+        schema,
+        request.project,
+        None,
+        [head.edition],
+        None,
+        root,
+        request.author,
+        request.message,
+    )?
+    let next = Ref(edition, root, generation: head.generation + 1)
+    put_target(mut tx, schema, request.project, request.target, next, next.generation)?
+    end_call(mut tx, schema, call, Moved(next))?
+    Ok(next)
+}
+
+type Made: send {
+    root: Digest,
+    delta: List[source_tree.directory.Directory],
+}
+
+type Joined: send {
+    root: Digest,
+    delta: List[source_tree.directory.Directory],
+    conflicts: List[source_tree.tree.Conflict],
+}
+
+fn applied(
+    tx: store.Tx,
+    schema: Schema,
+    root: Digest,
+    take edits: List[source_tree.tree.Change],
+    limits: Limits,
+    mut held: u64,
+) -> Result[Made, Error] {
+    let mut work = source_tree.tree.edit(root, take edits, limits.tree) ?=> Tree
+    loop {
+        let have = load(tx, schema, source_tree.tree.needed(work), limits, mut held)?
+        match source_tree.tree.apply(take work, have) ?=> Tree {
+            Applied(root: made, delta: take delta) => {
+                return Ok(Made(root: made, delta: take delta))
+            },
+            More(take left) => {
+                work = take left
+            },
+        }
+    }
+}
+
+fn merged(
+    tx: store.Tx,
+    schema: Schema,
+    base: Digest,
+    ours: Digest,
+    theirs: Digest,
+    limits: Limits,
+    mut held: u64,
+) -> Result[Joined, Error] {
+    let mut work = source_tree.tree.combine(base, ours, theirs, limits.tree)
+    loop {
+        let have = load(tx, schema, source_tree.tree.needed_to_merge(work), limits, mut held)?
+        match source_tree.tree.merge(take work, have) ?=> Tree {
+            Merged(root: root, delta: take delta) => {
+                return Ok(Joined(root, delta: take delta, conflicts: []))
+            },
+            Conflicted(draft: root, delta: take delta, conflicts: take conflicts) => {
+                return Ok(Joined(root, delta: take delta, conflicts: take conflicts))
+            },
+            MoreToMerge(take left) => {
+                work = take left
+            },
+        }
+    }
+}
+
+// Splits edits whose guards don't all hold in the tree. Returns the tree with all that the edits
+// would write, the tree with only those whose guards hold, and what is at the others' paths. Where
+// the edits don't fit together without their guards, the tree itself stands in, and the clashes
+// still have every entry.
+fn wrong_guards(
+    mut tx: store.Tx,
+    schema: Schema,
+    root: Digest,
+    edits: List[source_tree.tree.Change],
+    limits: Limits,
+) -> Result[(Digest, Digest, List[ClashRow]), Error] {
+    let mut clashes: List[ClashRow] = []
+    let mut sound: List[source_tree.tree.Change] = []
+    let mut all: List[source_tree.tree.Change] = []
+    for edit in edits {
+        match edit {
+            Write(path: path, old: old, next: next) => {
+                let found = read_path(tx, schema, root, text_of(path), limits)?
+                if holds(old, found) {
+                    list.push(mut sound, clone(edit))
+                } else {
+                    list.push(mut clashes, clash_row(path, WrongGuard, old, found, placed(next)))
+                }
+                list.push(mut all, Write(path: clone(path), old: leaf_of(found), next: clone(next)))
+            },
+            Move(from: from, entry: entry, to: to, old: old) => {
+                let source = read_path(tx, schema, root, text_of(from), limits)?
+                let found = read_path(tx, schema, root, text_of(to), limits)?
+                if source == Some(entry) && holds(old, found) {
+                    list.push(mut sound, clone(edit))
+                    list.push(mut all, clone(edit))
+                    continue
+                }
+                if source != Some(entry) {
+                    list.push(mut clashes, clash_row(from, WrongGuard, Some(entry), source, None))
+                }
+                list.push(mut clashes, clash_row(to, WrongGuard, old, found, Some(entry)))
+                if source == Some(entry) {
+                    list.push(
+                        mut all,
+                        Move(from: clone(from), entry, to: clone(to), old: leaf_of(found)),
+                    )
+                }
+            },
+        }
+    }
+    let draft = tree_of(mut tx, schema, root, take sound, limits)?
+    let theirs = tree_of(mut tx, schema, root, take all, limits)?
+    Ok((theirs, draft, take clashes))
+}
+
+fn tree_of(
+    mut tx: store.Tx,
+    schema: Schema,
+    root: Digest,
+    take edits: List[source_tree.tree.Change],
+    limits: Limits,
+) -> Result[Digest, Error] {
+    let mut held = 0u64
+    match applied(tx, schema, root, take edits, limits, mut held) {
+        Ok(take made) => {
+            keep_directories(mut tx, schema, made.delta)?
+            Ok(made.root)
+        },
+        Error(Tree(TooLarge(limit))) => Error(Tree(TooLarge(limit))),
+        Error(Tree(_)) => Ok(root),
+        Error(take why) => Error(take why),
+    }
+}
+
+// As the tree has it: no guard is one against a file or link only.
+fn holds(
+    old: Option[source_tree.directory.Entry],
+    found: Option[source_tree.directory.Entry],
+) -> bool {
+    match old {
+        None => option.is_none(leaf_of(found)),
+        Some(entry) => found == Some(entry),
+    }
+}
+
+fn leaf_of(entry: Option[source_tree.directory.Entry]) -> Option[source_tree.directory.Entry] {
+    match entry {
+        Some(Leaf(..)) => entry,
+        _ => None,
+    }
+}
+
+fn placed(next: source_tree.tree.Next) -> Option[source_tree.directory.Entry] {
+    match next {
+        Remove => None,
+        File(id: id, size: size, executable: executable) => Some(Leaf(
+            kind: if executable {
+                Executable
+            } else {
+                Regular
+            },
+            id,
+            size,
+        )),
+        Link(target: target) => {
+            Some(Leaf(kind: Link, id: std.sha256.hash(target), size: list.len(target)))
+        },
+    }
+}
+
+// The edits that turn a conflict's draft into what the choices say.
+fn settled(
+    tx: store.Tx,
+    schema: Schema,
+    conflict: ConflictRow,
+    choices: List[Choice],
+    limits: Limits,
+) -> Result[List[source_tree.tree.Change], Error] {
+    let mut clashes: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(conflict.clashes) {
+        map.insert(mut clashes, clone(conflict.clashes[i].path), i)
+    }
+    let mut chosen: Map[String, bool] = map.new()
+    for choice in choices {
+        if !map.contains(clashes, choice.path) {
+            return Error(NoClash(path: clone(choice.path)))
+        }
+        if map.contains(chosen, choice.path) {
+            return Error(Unresolved(path: clone(choice.path)))
+        }
+        map.insert(mut chosen, clone(choice.path), true)
+    }
+    for clash in conflict.clashes {
+        if !map.contains(chosen, clash.path) {
+            return Error(Unresolved(path: clone(clash.path)))
+        }
+    }
+    let mut edits: List[source_tree.tree.Change] = []
+    for choice in choices {
+        let found = read_path(tx, schema, conflict.draft_root, choice.path, limits)?
+        match choice.settle {
+            Ours => {},
+            Theirs => {
+                let clash = view conflict.clashes[
+                    option.unwrap(option.copied(map.get(clashes, choice.path)))
+                ]
+                let theirs = entry_from(clash.theirs)
+                if theirs != found {
+                    clear_place(tx, schema, choice.path, found, chosen, limits, mut edits)?
+                    fill_place(tx, schema, choice.path, found, theirs, chosen, limits, mut edits)?
+                }
+            },
+            Put(next) => {
+                clear_place(tx, schema, choice.path, found, chosen, limits, mut edits)?
+                list.push(
+                    mut edits,
+                    Write(
+                        path: clone(string.as_bytes(choice.path)),
+                        old: leaf_of(found),
+                        next: clone(next),
+                    ),
+                )
+            },
+        }
+    }
+    Ok(take edits)
+}
+
+// Removes the files of a folder that makes way. Those with a choice of their own follow that.
+fn clear_place(
+    tx: store.Tx,
+    schema: Schema,
+    path: String,
+    found: Option[source_tree.directory.Entry],
+    chosen: Map[String, bool],
+    limits: Limits,
+    mut edits: List[source_tree.tree.Change],
+) -> Result[(), Error] {
+    let Some(Folder(id: id, ..)) = found else {
+        return Ok(())
+    }
+    for (below, entry) in files_below(tx, schema, id, limits)? {
+        let whole = "\(path)/\(below)"
+        if !map.contains(chosen, whole) {
+            list.push(
+                mut edits,
+                Write(path: string.into_bytes(take whole), old: Some(entry), next: Remove),
+            )
+        }
+    }
+    Ok(())
+}
+
+// Writes the entry, a folder file by file.
+fn fill_place(
+    tx: store.Tx,
+    schema: Schema,
+    path: String,
+    found: Option[source_tree.directory.Entry],
+    entry: Option[source_tree.directory.Entry],
+    chosen: Map[String, bool],
+    limits: Limits,
+    mut edits: List[source_tree.tree.Change],
+) -> Result[(), Error] {
+    let place = clone(string.as_bytes(path))
+    let old = leaf_of(found)
+    if let Some(Folder(id: id, ..)) = entry {
+        if option.is_some(old) {
+            list.push(mut edits, Write(path: take place, old, next: Remove))
+        }
+        for (below, leaf) in files_below(tx, schema, id, limits)? {
+            let whole = "\(path)/\(below)"
+            if !map.contains(chosen, whole) {
+                let next = next_of(tx, schema, leaf, limits)?
+                list.push(
+                    mut edits,
+                    Write(path: string.into_bytes(take whole), old: None, next: take next),
+                )
+            }
+        }
+        return Ok(())
+    }
+    if let Some(leaf) = entry {
+        let next = next_of(tx, schema, leaf, limits)?
+        list.push(mut edits, Write(path: take place, old, next: take next))
+    } else if option.is_some(old) {
+        list.push(mut edits, Write(path: take place, old, next: Remove))
+    }
+    Ok(())
+}
+
+fn files_below(
+    tx: store.Tx,
+    schema: Schema,
+    folder: Digest,
+    limits: Limits,
+) -> Result[List[(String, source_tree.directory.Entry)], Error] {
+    let TreePage(
+        entries: take entries,
+        next_cursor: take rest,
+    ) = list_tree_page(tx, schema, folder, None, limits.tree.edits, limits)?
+    if option.is_some(rest) {
+        return Error(Tree(TooLarge(Edits)))
+    }
+    Ok(take entries)
+}
+
+fn next_of(
+    tx: store.Tx,
+    schema: Schema,
+    entry: source_tree.directory.Entry,
+    limits: Limits,
+) -> Result[source_tree.tree.Next, Error] {
+    match entry {
+        Leaf(kind: Link, id: id, ..) => Ok(Link(target: read_blob_bytes(tx, schema, id, limits)?)),
+        Leaf(kind: kind, id: id, size: size) => {
+            Ok(File(id, size, executable: kind == Executable))
+        },
+        Folder(id: id, ..) => Error(NoContent(id)),
+    }
+}
+
+// Every file that an edit writes must be in the Store with the size it names. Links bring theirs.
+fn check_contents(
+    tx: store.Tx,
+    schema: Schema,
+    edits: List[source_tree.tree.Change],
+) -> Result[(), Error] {
+    for edit in edits {
+        if let Write(next: File(id: id, size: size, ..), ..) = edit {
+            if !has_content(tx, schema, Content(id, size))? {
+                return Error(NoContent(id))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn keep_links(
+    mut tx: store.Tx,
+    schema: Schema,
+    edits: List[source_tree.tree.Change],
+) -> Result[(), Error] {
+    for edit in edits {
+        if let Write(next: Link(target: target), ..) = edit {
+            let _ = put_content(mut tx, schema, target)?
+        }
+    }
+    Ok(())
+}
+
+fn keep_directory(
+    mut tx: store.Tx,
+    schema: Schema,
+    node: source_tree.directory.Directory,
+) -> Result[(), Error] {
+    let id = source_tree.directory.id(node)
+    if !(store.contains(tx, schema.directories, id) ?=> Store) {
+        store.put(mut tx, schema.directories, id, source_tree.directory.encoding(node)) ?=> Store
+    }
+    Ok(())
+}
+
+// A delta has each directory after those in it, so none is stored before what it names.
+fn keep_directories(
+    mut tx: store.Tx,
+    schema: Schema,
+    delta: List[source_tree.directory.Directory],
+) -> Result[(), Error] {
+    for node in delta {
+        keep_directory(mut tx, schema, node)?
+    }
+    Ok(())
+}
+
+const BATCH_BYTES: u64 = 1048576
+
+// Each batch passes `BATCH_BYTES` by at most one directory or link target.
+fn keep_in_batches(
+    mut db: store.Db,
+    schema: Schema,
+    edits: List[source_tree.tree.Change],
+    delta: List[source_tree.directory.Directory],
+) -> Result[(), Error] waits {
+    let mut from = 0u64
+    while from < list.len(edits) {
+        let mut to = from
+        let mut size = 0u64
+        while to < list.len(edits) && size < BATCH_BYTES {
+            if let Write(next: Link(target: target), ..) = edits[to] {
+                size += list.len(target) + 256
+            }
+            to += 1
+        }
+        if size > 0 {
+            let _ = transact(
+                mut db,
+                scoped fn(mut tx: store.Tx) -> Result[(), Error] {
+                    keep_links(mut tx, schema, list.slice(edits, from, to))
+                },
+            )?
+        }
+        from = to
+    }
+    from = 0
+    while from < list.len(delta) {
+        let mut to = from
+        let mut size = 0u64
+        while to < list.len(delta) && size < BATCH_BYTES {
+            size += list.len(source_tree.directory.encoding(delta[to])) + 128
+            to += 1
+        }
+        let _ = transact(
+            mut db,
+            scoped fn(mut tx: store.Tx) -> Result[(), Error] {
+                keep_directories(mut tx, schema, list.slice(delta, from, to))
+            },
+        )?
+        from = to
+    }
+    Ok(())
+}
+
+fn add_edition(
+    mut tx: store.Tx,
+    schema: Schema,
+    project: String,
+    change: Option[String],
+    parents: List[EditionId],
+    base: Option[EditionId],
+    root: Digest,
+    author: String,
+    message: String,
+) -> Result[EditionId, Error] {
+    check_text(author)?
+    check_text(message)?
+    let data = read_directory_bytes(tx, schema, root)?
+    let node = decoded(root, take data, default_limits())?
+    let summary = source_tree.directory.summary(node)
+    let id = next_number(mut tx, schema.last_edition)?
+    let row = EditionRow(
+        project: clone(project),
+        change: clone(change),
+        parents: clone(parents),
+        base,
+        root,
+        leaves: summary.leaves,
+        path_bytes: summary.path_bytes,
+        longest: summary.longest,
+        author: clone(author),
+        message: clone(message),
+        created_ms: store.info(mut tx).at,
+    )
+    store.put(mut tx, schema.editions, id, row) ?=> Store
+    Ok(id)
+}
+
+// Adds an edition to the change and moves its tip there.
+fn save(
+    mut tx: store.Tx,
+    schema: Schema,
+    change: Change,
+    parents: List[EditionId],
+    base: EditionId,
+    root: Digest,
+    author: String,
+    message: String,
+) -> Result[Ref, Error] {
+    let edition = add_edition(
+        mut tx,
+        schema,
+        change.project,
+        Some(clone(change.name)),
+        parents,
+        Some(base),
+        root,
+        author,
+        message,
+    )?
+    let next = Ref(edition, root, generation: change.tip.generation + 1)
+    put_tip(mut tx, schema, change, next, base)?
+    Ok(next)
+}
+
+fn put_tip(
+    mut tx: store.Tx,
+    schema: Schema,
+    change: Change,
+    tip: Ref,
+    base: EditionId,
+) -> Result[(), Error] {
+    let mut next = clone(change)
+    next.tip = tip
+    next.base = base
+    let key = (clone(change.project), clone(change.name))
+    Ok(store.put(mut tx, schema.changes, key, next) ?=> Store)
+}
+
+fn put_target(
+    mut tx: store.Tx,
+    schema: Schema,
+    project: String,
+    target: String,
+    head: Ref,
+    reverted: u64,
+) -> Result[(), Error] {
+    let key = (clone(project), clone(target))
+    Ok(store.put(mut tx, schema.targets, key, TargetRow(head, reverted)) ?=> Store)
+}
+
+fn add_conflict(mut tx: store.Tx, schema: Schema, take row: ConflictRow) -> Result[u64, Error] {
+    check_text(row.author)?
+    check_text(row.message)?
+    let id = next_number(mut tx, schema.last_conflict)?
+    row.created_ms = store.info(mut tx).at
+    store.put(mut tx, schema.conflicts, id, row) ?=> Store
+    Ok(id)
+}
+
+fn add_stale(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: EditChange,
+    tip: Ref,
+    theirs_root: Digest,
+    draft_root: Digest,
+    take clashes: List[ClashRow],
+) -> Result[ConflictId, Error] {
+    add_conflict(
+        mut tx,
+        schema,
+        ConflictRow(
+            project: clone(request.project),
+            change: clone(request.change),
+            kind: StaleWrite,
+            target: None,
+            proposal: None,
+            base_root: request.expected.root,
+            ours: tip,
+            theirs_root,
+            theirs_edition: None,
+            draft_root,
+            clashes: take clashes,
+            author: clone(request.author),
+            message: clone(request.message),
+            created_ms: 0,
+            resolved: None,
+        ),
+    )
+}
+
+fn edition_in(
+    tx: store.Tx,
+    schema: Schema,
+    project: String,
+    id: EditionId,
+) -> Result[Edition, Error] {
+    let edition = read_edition(tx, schema, id)?
+    if edition.project != project {
+        return Error(Foreign(id))
+    }
+    Ok(take edition)
+}
+
+fn proposal_in(
+    tx: store.Tx,
+    schema: Schema,
+    project: String,
+    id: ProposalId,
+) -> Result[Proposal, Error] {
+    let proposal = read_proposal(tx, schema, id)?
+    if proposal.project != project {
+        return Error(NoProposal(id))
+    }
+    Ok(take proposal)
+}
+
+fn open_proposal(
+    tx: store.Tx,
+    schema: Schema,
+    project: String,
+    id: ProposalId,
+) -> Result[Proposal, Error] {
+    let proposal = proposal_in(tx, schema, project, id)?
+    match proposal.state {
+        Open => {},
+        _ => return Error(ProposalClosed(id)),
+    }
+    Ok(take proposal)
+}
+
+fn conflict_row(
+    tx: store.Tx,
+    schema: Schema,
+    project: String,
+    id: ConflictId,
+) -> Result[ConflictRow, Error] {
+    if let Some(take row) = store.fetch(tx, schema.conflicts, id) ?=> Store {
+        if row.project == project {
+            return Ok(take row)
+        }
+    }
+    Error(NoConflict(id))
+}
+
+fn check_ref(expected: Ref, current: Ref) -> Result[(), Error] {
+    if expected != current {
+        return Error(StaleRef(current))
+    }
+    Ok(())
+}
+
+// All editions of a project descend from its first.
+fn shared_base(
+    tx: store.Tx,
+    schema: Schema,
+    left: EditionId,
+    right: EditionId,
+) -> Result[EditionId, Error] {
+    match common_ancestor(tx, schema, left, right)? {
+        Some(id) => Ok(id),
+        None => Error(NotInHistory(right)),
+    }
+}
+
+fn clash_rows(conflicts: List[source_tree.tree.Conflict]) -> List[ClashRow] {
+    let mut rows: List[ClashRow] = list.with_capacity(list.len(conflicts))
+    for conflict in conflicts {
+        list.push(
+            mut rows,
+            clash_row(
+                conflict.path,
+                match conflict.why {
+                    BothChanged => BothChanged,
+                    FileAgainstFolder => FileAgainstFolder,
+                },
+                conflict.base,
+                conflict.ours,
+                conflict.theirs,
+            ),
+        )
+    }
+    take rows
+}
+
+fn clash_row(
+    path: Bytes,
+    why: ClashReason,
+    base: Option[source_tree.directory.Entry],
+    ours: Option[source_tree.directory.Entry],
+    theirs: Option[source_tree.directory.Entry],
+) -> ClashRow {
+    ClashRow(
+        path: text_of(path),
+        why,
+        base: entry_row(base),
+        ours: entry_row(ours),
+        theirs: entry_row(theirs),
+    )
+}
+
+fn entry_row(entry: Option[source_tree.directory.Entry]) -> Option[EntryRow] {
+    match entry {
+        None => None,
+        Some(Leaf(kind: kind, id: id, size: size)) => {
+            let row = match kind {
+                Regular => RegularRow,
+                Executable => ExecutableRow,
+                Link => LinkRow,
+            }
+            Some(LeafRow(kind: row, id, size))
+        },
+        Some(
+            Folder(id: id, summary: summary),
+        ) => Some(FolderRow(
+            id,
+            leaves: summary.leaves,
+            path_bytes: summary.path_bytes,
+            longest: summary.longest,
+        )),
+    }
+}
+
+fn entry_from(row: Option[EntryRow]) -> Option[source_tree.directory.Entry] {
+    match row {
+        None => None,
+        Some(LeafRow(kind: row, id: id, size: size)) => {
+            let kind: source_tree.directory.Kind = match row {
+                RegularRow => Regular,
+                ExecutableRow => Executable,
+                LinkRow => Link,
+            }
+            Some(Leaf(kind, id, size))
+        },
+        Some(FolderRow(id: id, leaves: leaves, path_bytes: path_bytes, longest: longest)) => {
+            Some(Folder(id, summary: source_tree.directory.Summary(leaves, path_bytes, longest)))
+        },
+    }
+}
+
+// A request under way: the key to keep its answer under, or the answer that was kept.
+type Call: send {
+    key: (String, String),
+    keyed: bool,
+    fingerprint: Digest,
+    answer: Option[Answer],
+}
+
+fn begin_call(
+    tx: store.Tx,
+    schema: Schema,
+    project: String,
+    request_key: Option[String],
+    print: Bytes,
+) -> Result[Call, Error] {
+    let fingerprint = std.sha256.hash(print)
+    let Some(name) = request_key else {
+        return Ok(Call(key: (clone(project), ""), keyed: false, fingerprint, answer: None))
+    }
+    check_name(name)?
+    let key = (clone(project), clone(name))
+    let Some(row) = store.fetch(tx, schema.requests, key) ?=> Store else {
+        return Ok(Call(key: take key, keyed: true, fingerprint, answer: None))
+    }
+    if row.fingerprint != fingerprint {
+        return Error(KeyReused(clone(name)))
+    }
+    Ok(Call(key: take key, keyed: true, fingerprint, answer: Some(row.answer)))
+}
+
+fn end_call(mut tx: store.Tx, schema: Schema, call: Call, answer: Answer) -> Result[(), Error] {
+    if !call.keyed {
+        return Ok(())
+    }
+    let row = RequestRow(fingerprint: call.fingerprint, answer)
+    Ok(store.put(mut tx, schema.requests, call.key, row) ?=> Store)
+}
+
+// A fingerprint has the name of its operation, so an answer always is of that operation's kind.
+fn moved(answer: Answer) -> Result[Ref, Error] {
+    match answer {
+        Moved(at) => Ok(at),
+        _ => fail("a kept answer is of another operation"),
+    }
+}
+
+fn numbered(answer: Answer) -> Result[u64, Error] {
+    match answer {
+        Numbered(number) => Ok(number),
+        _ => fail("a kept answer is of another operation"),
+    }
+}
+
+fn printed(operation: String) -> Bytes {
+    let mut print: Bytes = []
+    print_text(mut print, operation)
+    take print
+}
+
+fn print_number(mut print: Bytes, number: u64) {
+    list.put_word_le(mut print, number)
+}
+
+// The length keeps two texts from running into one another.
+fn print_bytes(mut print: Bytes, raw: Bytes) {
+    print_number(mut print, list.len(raw))
+    list.append(mut print, raw)
+}
+
+fn print_text(mut print: Bytes, text: String) {
+    print_bytes(mut print, string.as_bytes(text))
+}
+
+fn print_digest(mut print: Bytes, id: Digest) {
+    list.append(mut print, bytebuf.view_inline(id, 0, 32))
+}
+
+fn print_ref(mut print: Bytes, at: Ref) {
+    print_number(mut print, at.edition)
+    print_digest(mut print, at.root)
+    print_number(mut print, at.generation)
+}
+
+fn print_next(mut print: Bytes, next: source_tree.tree.Next) {
+    match next {
+        Remove => print_number(mut print, 0),
+        File(id: id, size: size, executable: executable) => {
+            print_number(
+                mut print,
+                if executable {
+                    2
+                } else {
+                    1
+                },
+            )
+            print_digest(mut print, id)
+            print_number(mut print, size)
+        },
+        Link(target: target) => {
+            print_number(mut print, 3)
+            print_bytes(mut print, target)
+        },
+    }
+}
+
+fn print_entry(mut print: Bytes, entry: Option[source_tree.directory.Entry]) {
+    match entry {
+        None => print_number(mut print, 0),
+        Some(Leaf(kind: kind, id: id, size: size)) => {
+            print_number(
+                mut print,
+                match kind {
+                    Regular => 1,
+                    Executable => 2,
+                    Link => 3,
+                },
+            )
+            print_digest(mut print, id)
+            print_number(mut print, size)
+        },
+        Some(Folder(id: id, summary: summary)) => {
+            print_number(mut print, 4)
+            print_digest(mut print, id)
+            print_number(mut print, summary.leaves)
+            print_number(mut print, summary.path_bytes)
+            print_number(mut print, summary.longest)
+        },
+    }
+}
+
+fn print_edits(mut print: Bytes, edits: List[source_tree.tree.Change]) {
+    print_number(mut print, list.len(edits))
+    for edit in edits {
+        match edit {
+            Write(path: path, old: old, next: next) => {
+                print_number(mut print, 0)
+                print_bytes(mut print, path)
+                print_entry(mut print, old)
+                print_next(mut print, next)
+            },
+            Move(from: from, entry: entry, to: to, old: old) => {
+                print_number(mut print, 1)
+                print_bytes(mut print, from)
+                print_entry(mut print, Some(entry))
+                print_bytes(mut print, to)
+                print_entry(mut print, old)
+            },
+        }
+    }
+}

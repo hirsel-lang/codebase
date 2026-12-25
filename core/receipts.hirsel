@@ -1,0 +1,214 @@
+/// What was asked of a build. Receipts of the same job on different editions can be compared.
+pub type BuildJob: codec + key + shareable + send {
+    /// Such as `check`, `build` or `test`.
+    command: String,
+    /// The package's folder below the root, or `.`.
+    member: String,
+    platform: String,
+    profile: String,
+    flags: List[String],
+}
+
+/// The outcome of a job on one edition, with all it depended on.
+pub type Receipt: codec + shareable + send {
+    id: ReceiptId,
+    edition: EditionId,
+    root: Digest,
+    job: BuildJob,
+    /// The SHA-256 of the lock file that was used.
+    lock: Option[Digest],
+    toolchain: String,
+    passed: bool,
+    /// The SHA-256 of what was built. The Store need not have its bytes.
+    output: Option[Digest],
+    diagnostics: String,
+    created_ms: u64,
+}
+
+pub type RecordReceipt: send {
+    edition: EditionId,
+    /// The root that the compiler was given.
+    root: Digest,
+    job: BuildJob,
+    lock: Option[Digest],
+    toolchain: String,
+    passed: bool,
+    output: Option[Digest],
+    diagnostics: String,
+    request_key: Option[String],
+}
+
+/// What a receipt must be for to count.
+pub type ReceiptInputs: send {
+    edition: EditionId,
+    root: Digest,
+    job: BuildJob,
+    lock: Option[Digest],
+    toolchain: String,
+}
+
+const DIAGNOSTIC_LIMIT: u64 = 4194304
+
+/// Adds a receipt to those of its edition. None is ever replaced. Refuses one whose root is not
+/// that of the edition.
+pub fn record_receipt(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: RecordReceipt,
+) -> Result[ReceiptId, Error] {
+    let edition = read_edition(tx, schema, request.edition)?
+    if edition.root != request.root {
+        return Error(WrongRoot(edition: request.edition, root: request.root))
+    }
+    let mut print = printed("record_receipt")
+    print_number(mut print, request.edition)
+    print_digest(mut print, request.root)
+    print_text(mut print, request.job.command)
+    print_text(mut print, request.job.member)
+    print_text(mut print, request.job.platform)
+    print_text(mut print, request.job.profile)
+    print_text(mut print, request.toolchain)
+    print_text(mut print, request.diagnostics)
+    print_number(mut print, list.len(request.job.flags))
+    for flag in request.job.flags {
+        print_text(mut print, flag)
+    }
+    for id in [request.lock, request.output] {
+        if let Some(id) = id {
+            print_number(mut print, 1)
+            print_digest(mut print, id)
+        } else {
+            print_number(mut print, 0)
+        }
+    }
+    print_number(
+        mut print,
+        if request.passed {
+            1
+        } else {
+            0
+        },
+    )
+    let call = begin_call(tx, schema, edition.project, request.request_key, print)?
+    if let Some(answer) = call.answer {
+        return numbered(answer)
+    }
+    check_job(request.job)?
+    check_text(request.toolchain)?
+    check_size(DiagnosticBytes, string.byte_len(request.diagnostics), DIAGNOSTIC_LIMIT)?
+    let id = next_number(mut tx, schema.last_receipt)?
+    let receipt = Receipt(
+        id,
+        edition: request.edition,
+        root: request.root,
+        job: clone(request.job),
+        lock: request.lock,
+        toolchain: clone(request.toolchain),
+        passed: request.passed,
+        output: request.output,
+        diagnostics: clone(request.diagnostics),
+        created_ms: store.info(mut tx).at,
+    )
+    store.put(mut tx, schema.receipts, (request.edition, id), receipt) ?=> Store
+    end_call(mut tx, schema, call, Numbered(id))?
+    Ok(id)
+}
+
+/// Up to `limit` receipts of one edition, the newest first.
+pub fn list_receipts_for_edition(
+    tx: store.Tx,
+    schema: Schema,
+    edition: EditionId,
+    limit: u64,
+) -> Result[List[Receipt], Error] {
+    let _ = read_edition(tx, schema, edition)?
+    let mut found: List[Receipt] = []
+    let mut rows = receipts_of(tx, schema, edition) ?=> Store
+    while list.len(found) < limit {
+        let Some((_, take receipt)) = store.next_in(tx, mut rows) ?=> Store else {
+            break
+        }
+        list.push(mut found, take receipt)
+    }
+    Ok(take found)
+}
+
+/// The newest passing receipt of a job for an edition or, if it has none, for the nearest of up to
+/// `limit` editions that led to it. It speaks for its own edition only: compare `edition` before
+/// taking it for `start_edition`'s.
+pub fn latest_good_receipt(
+    tx: store.Tx,
+    schema: Schema,
+    start_edition: EditionId,
+    job: BuildJob,
+    limit: u64,
+) -> Result[Option[Receipt], Error] {
+    let mut front: List[Reached] = [Reached(id: start_edition, sides: 1)]
+    for _ in 0u64 .. limit {
+        let Some(next) = pop_reached(mut front) else {
+            break
+        }
+        let edition = read_edition(tx, schema, next.id)?
+        let mut rows = receipts_of(tx, schema, next.id) ?=> Store
+        while let Some((_, take receipt)) = store.next_in(tx, mut rows) ?=> Store {
+            if receipt.passed && receipt.job == job {
+                return Ok(Some(take receipt))
+            }
+        }
+        for parent in edition.parents {
+            reach(mut front, Reached(id: parent, sides: 1))
+        }
+    }
+    Ok(None)
+}
+
+/// Returns the receipt if it is for exactly these inputs, passed or not. Any difference is an error,
+/// also if the receipt's edition has the same root.
+pub fn verify_receipt_matches(
+    tx: store.Tx,
+    schema: Schema,
+    receipt: ReceiptId,
+    inputs: ReceiptInputs,
+) -> Result[Receipt, Error] {
+    let edition = read_edition(tx, schema, inputs.edition)?
+    if edition.root != inputs.root {
+        return Error(WrongRoot(edition: inputs.edition, root: inputs.root))
+    }
+    let Some(
+        take found,
+    ) = store.fetch(tx, schema.receipts, (inputs.edition, receipt)) ?=> Store else {
+        return Error(ReceiptMismatch(receipt))
+    }
+    if found.root != inputs.root
+        || found.job != inputs.job
+        || found.lock != inputs.lock
+        || found.toolchain != inputs.toolchain {
+        return Error(ReceiptMismatch(receipt))
+    }
+    Ok(take found)
+}
+
+fn receipts_of(
+    tx: store.Tx,
+    schema: Schema,
+    edition: EditionId,
+) -> Result[store.TxRows[(EditionId, ReceiptId), Receipt], store.Error] in tx {
+    store.range_reverse(
+        tx,
+        schema.receipts,
+        Included((edition, 0)),
+        Included((edition, 18446744073709551615)),
+    )
+}
+
+fn check_job(job: BuildJob) -> Result[(), Error] {
+    check_text(job.command)?
+    check_text(job.member)?
+    check_text(job.platform)?
+    check_text(job.profile)?
+    let mut size = 0u64
+    for flag in job.flags {
+        size += string.byte_len(flag) + 1
+    }
+    check_size(TextBytes, size, TEXT_LIMIT)
+}
