@@ -1,0 +1,437 @@
+pub opaque type Candidate: send {
+    limits: codebase.Limits,
+    request: codebase.RebaseChange,
+    draft: codebase.RebaseDraft,
+}
+
+type Replacement: send {
+    path: String,
+    executable: bool,
+    data: Bytes,
+}
+
+type MergeInput: send {
+    changes: List[Replacement],
+    clashes: List[String],
+    snapshots: String,
+}
+
+pub fn plan_merge(
+    mut tx: store.Tx,
+    s: codebase.Schema,
+    take request: codebase.RebaseChange,
+    limits: codebase.Limits,
+) -> Result[Candidate, codebase.Error] {
+    let draft = codebase.stage_rebase(mut tx, s, request, limits)?
+    Ok(Candidate(request: take request, draft: take draft, limits))
+}
+
+fn sites(
+    path: String,
+    side: String,
+    base: Bytes,
+    changed: Bytes,
+    mut rows: List[String],
+) -> Result[(), codebase.Error] {
+    let diff = git.repository.compare_lines(base, changed) ?=> |why| Failed(clone(why))
+    for edit in diff.changes {
+        list.push(
+            mut rows, "{\"side\":\"\(side)\",\"path\":\(std.json.quote(path)),\"line\":\(edit.after + 1),\"added\":\(edit.added),\"removed\":\(edit.removed),\"base_line\":\(edit.before + 1)}",
+        )
+    }
+    Ok(())
+}
+
+pub fn path_conflict(clash: codebase.Clash) -> String {
+    let why = if clash.why == FileAgainstFolder {
+        "file_against_folder"
+    } else if clash.base == None {
+        "both_added"
+    } else if clash.ours == None || clash.theirs == None {
+        "delete_edit"
+    } else {
+        "both_changed"
+    }
+    "{\"kind\":\"\(why)\",\"sites\":[{\"path\":\(std.json.quote(clash.path))}]}"
+}
+
+fn combine_file(
+    tx: store.Tx,
+    s: codebase.Schema,
+    clash: codebase.Clash,
+    limits: codebase.Limits,
+    mut input: MergeInput,
+) -> Result[(), codebase.Error] {
+    let (
+        Some(Leaf(kind: k, id: b, ..)),
+        Some(Leaf(kind: l, id: a, ..)),
+        Some(Leaf(kind: r, id: c, ..)),
+    ) = (clash.base, clash.ours, clash.theirs) else {
+        list.push(mut input.clashes, path_conflict(clash))
+        return Ok(())
+    }
+    if k != Regular && k != Executable
+        || l != k
+        || r != k
+        || !string.ends_with(clash.path, ".hirsel") {
+        list.push(mut input.clashes, path_conflict(clash))
+        return Ok(())
+    }
+    let base = codebase.read_blob_bytes(tx, s, b, limits)?
+    let left = codebase.read_blob_bytes(tx, s, a, limits)?
+    let right = codebase.read_blob_bytes(tx, s, c, limits)?
+    let (
+        take data,
+        count,
+    ) = git.repository.merge_text(
+        base,
+        left,
+        right,
+        git.repository.SideNames(base: "base", ours: "left", theirs: "right"),
+        git.repository.text_rules(),
+    )
+        ?=> |why| Failed(clone(why))
+    if count > 0 {
+        let mut rows: List[String] = []
+        sites(clash.path, "left", base, left, mut rows)?
+        sites(clash.path, "right", base, right, mut rows)?
+        let mut positions = string.new()
+        string.join(mut positions, rows, ",")
+        list.push(mut input.clashes, "{\"kind\":\"overlapping_edits\",\"sites\":[\(positions)]}")
+    } else {
+        list.push(
+            mut input.changes,
+            Replacement(path: clone(clash.path), executable: k == Executable, data: take data),
+        )
+    }
+    Ok(())
+}
+
+fn source_path(path: String) -> bool {
+    let name = std.path.name(path)
+    name == "hirsel.hdata"
+        || name == "hirsel.lock"
+        || name == "hirsel.test.lock"
+        || string.ends_with(path, ".hirsel")
+}
+
+fn file_json(mut out: String, path: String, data: Option[Bytes]) -> Result[(), codebase.Error] {
+    if !string.ends_with(out, "{") {
+        string.push(mut out, ",")
+    }
+    std.json.push_quoted(mut out, path)
+    string.push(mut out, ":")
+    if let Some(content) = data {
+        let Some(text) = string.view_utf8(content) else {
+            return Error(Failed("expected UTF-8 source at \(path)"))
+        }
+        std.json.push_quoted(mut out, text)
+    } else {
+        string.push(mut out, "null")
+    }
+    if string.byte_len(out) > 67108864 {
+        return Error(Failed("merge exceeds the 64 MiB LSP limit"))
+    }
+    Ok(())
+}
+
+fn source_bytes(
+    tx: store.Tx,
+    s: codebase.Schema,
+    path: String,
+    entry: source_tree.directory.Entry,
+    limits: codebase.Limits,
+) -> Result[Bytes, codebase.Error] {
+    let Leaf(kind: kind, id: id, ..) = entry else {
+        return Error(InvalidPath(clone(path)))
+    }
+    if kind == Link {
+        return Error(Failed("cannot analyze a linked source: \(path)"))
+    }
+    codebase.read_blob_bytes(tx, s, id, limits)
+}
+
+fn snapshots(
+    tx: store.Tx,
+    s: codebase.Schema,
+    candidate: Candidate,
+) -> Result[MergeInput, codebase.Error] {
+    let draft = view candidate.draft
+    let limits = candidate.limits
+    let mut input = MergeInput(changes: [], clashes: [], snapshots: "")
+    if let Some(id) = draft.conflict {
+        let conflict = codebase.read_conflict(tx, s, id)?
+        for clash in conflict.clashes {
+            combine_file(tx, s, clash, limits, mut input)?
+        }
+        if !list.is_empty(input.clashes) {
+            return Ok(take input)
+        }
+    }
+    let base = codebase.read_edition(tx, s, draft.base)?.root
+    let mut out = "{\"base\":{"
+    let mut cursor: Option[String] = None
+    loop {
+        let page = codebase.list_tree_page(tx, s, base, cursor, 512, limits)?
+        for (path, entry) in page.entries {
+            if source_path(path) {
+                file_json(mut out, path, Some(source_bytes(tx, s, path, entry, limits)?))?
+            }
+        }
+        cursor = clone(page.next_cursor)
+        if cursor == None {
+            break
+        }
+    }
+    for (
+        name,
+        root,
+    ) in [
+        ("left", draft.head.root),
+        ("right", candidate.request.expected.root),
+        ("merged", draft.root),
+    ] {
+        string.push(mut out, "},\"\(name)\":{")
+        let mut replaced: Map[String, ()] = map.new()
+        if name == "merged" {
+            for change in input.changes {
+                file_json(mut out, change.path, Some(clone(change.data)))?
+                map.insert(mut replaced, clone(change.path), ())
+            }
+        }
+        for diff in codebase.diff_roots(tx, s, base, root, limits)? {
+            let path = result.unwrap(string.from_utf8(clone(diff.path)))
+            if !source_path(path) || map.contains(replaced, path) {
+                continue
+            }
+            let content = match diff.right {
+                Some(entry) => Some(source_bytes(tx, s, path, entry, limits)?),
+                None => None,
+            }
+            file_json(mut out, path, content)?
+        }
+    }
+    string.push(mut out, "}}")
+    input.snapshots = take out
+    Ok(take input)
+}
+
+fn send_lsp(mut input: WriteHalf, text: String) -> Result[(), codebase.Error] waits {
+    let size = string.byte_len(text)
+    if size > 67108864 {
+        return Error(Failed("merge exceeds the 64 MiB LSP limit"))
+    }
+    send_bytes(mut input, raw("Content-Length: \(size)\r\n\r\n"))?
+    send_bytes(mut input, string.as_bytes(text))
+}
+
+fn read_lsp(mut output: ReadHalf, wanted: u64) -> Result[String, codebase.Error] waits {
+    loop {
+        let mut header: Bytes = []
+        while !std.list.ends_with(header, b"\r\n\r\n") {
+            let n = list.len(header)
+            if n >= 8192 {
+                return Error(Failed("oversized LSP header"))
+            }
+            receive(mut output, mut header, n + 1)?
+        }
+        let text = string.lossy_utf8(header)
+        let Some((_, size)) = string.split_once(text, "Content-Length: ") else {
+            return Error(Failed("missing LSP content length"))
+        }
+        let n: u64 = int.parse_uint(string.trim_ascii(size), 10)
+            ?=> |_| Failed("invalid LSP content length")
+        if n > 67108864 {
+            return Error(Failed("oversized LSP reply"))
+        }
+        let mut data: Bytes = []
+        receive(mut output, mut data, n)?
+        let body = string.from_utf8(take data) ?=> |_| Failed("invalid LSP text")
+        region r {
+            let doc = std.json.parse(r, body) ?=> |_| Failed("malformed LSP reply")
+            if std.json.u64_field(doc, "id") == Ok(wanted) {
+                return Ok(take body)
+            }
+        }
+    }
+}
+
+fn exchange_merge(
+    mut input: WriteHalf,
+    mut output: ReadHalf,
+    files: String,
+) -> Result[String, codebase.Error] waits {
+    send_lsp(
+        mut input,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}",
+    )?
+    let _ = read_lsp(mut output, 1)?
+    send_lsp(mut input, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")?
+    send_lsp(
+        mut input, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"hirsel/merge\",\"params\":{\"snapshots\":\(files)}}",
+    )?
+    let reply = read_lsp(mut output, 2)?
+    send_lsp(mut input, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}")?
+    let _ = read_lsp(mut output, 3)?
+    send_lsp(mut input, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")?
+    Ok(take reply)
+}
+
+pub opaque type Preview: send {
+    candidate: Candidate,
+    input: MergeInput,
+    status: String,
+    analysis: String,
+}
+
+pub type MergeReport: send {
+    base: codebase.EditionId,
+    target: codebase.Ref,
+    original: codebase.Ref,
+    conflict: Option[codebase.ConflictId],
+    status: String,
+    clashes: List[String],
+    analysis: String,
+}
+
+pub fn preview(
+    pin: codebase.Pin,
+    steps: u64,
+    take candidate: Candidate,
+) -> Result[Preview, codebase.Error] waits {
+    let input = codebase.inspect(
+        pin,
+        steps,
+        scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[MergeInput, codebase.Error] {
+            snapshots(tx, schema, candidate)
+        },
+    )?
+    let status = if list.is_empty(input.clashes) {
+        "pending"
+    } else {
+        "conflicts"
+    }
+    Ok(Preview(candidate: take candidate, input: take input, status, analysis: "null"))
+}
+
+pub fn needs_analysis(p: Preview) -> bool {
+    p.status == "pending"
+}
+
+pub fn report(p: Preview) -> MergeReport {
+    let draft = view p.candidate.draft
+    MergeReport(
+        base: draft.base,
+        target: draft.head,
+        original: p.candidate.request.expected,
+        conflict: if p.status == "clean" {
+            None
+        } else {
+            draft.conflict
+        },
+        status: clone(p.status),
+        clashes: clone(p.input.clashes),
+        analysis: clone(p.analysis),
+    )
+}
+
+pub fn analyze(mut p: Preview, take server: Spawned) -> Result[(), codebase.Error] waits {
+    let Spawned(take child, Some(take writer), Some(take reader), _) = take server else {
+        return Error(Failed("merge requires compiler pipes"))
+    }
+    let mut process = take child
+    let mut input = take writer
+    let mut output = take reader
+    let answer = if needs_analysis(p) {
+        exchange_merge(mut input, mut output, p.input.snapshots)
+    } else {
+        Error(Failed("no pending merge"))
+    }
+    drop(take input)
+    drop(take output)
+    let status = exec.wait(mut process, Never)
+    let reply = answer?
+    let Ok(Exited(0)) = status else {
+        return Error(Failed("language server exited abnormally"))
+    }
+    let mut verdict = "unchecked"
+    region r {
+        let doc = std.json.parse(r, reply) ?=> |_| Failed("invalid merge reply")
+        if let Some(report) = std.json.pointer(doc, "/result/report") {
+            verdict = std.json.text_field(report, "status") ?=> |_| Failed("missing merge verdict")
+        }
+    }
+    p.status = take verdict
+    p.analysis = take reply
+    Ok(())
+}
+
+pub opaque type StagedMerge: send {
+    candidate: Candidate,
+    choices: List[codebase.Choice],
+}
+
+pub fn stage_merge(
+    mut db: store.Db,
+    schema: codebase.Schema,
+    take p: Preview,
+) -> Result[StagedMerge, codebase.Error] waits {
+    if p.status != "clean" {
+        return Error(Failed("a clean semantic analysis is required"))
+    }
+    let limits = p.candidate.limits
+    let mut choices: List[codebase.Choice] = []
+    for change in p.input.changes {
+        let blob = codebase.stage_blob(mut db, schema, change.data, limits)?
+        list.push(
+            mut choices,
+            codebase.Choice(
+                path: clone(change.path),
+                settle: Put(File(id: blob.id, size: blob.size, executable: change.executable)),
+            ),
+        )
+    }
+    let Preview(candidate: take candidate, ..) = take p
+    Ok(StagedMerge(candidate: take candidate, choices: take choices))
+}
+
+pub fn finish_merge(
+    mut tx: store.Tx,
+    schema: codebase.Schema,
+    staged: StagedMerge,
+) -> Result[codebase.Ref, codebase.Error] {
+    let candidate = view staged.candidate
+    let req = view candidate.request
+    let limits = candidate.limits
+    let target = codebase.resolve_target(tx, schema, req.project, req.target)?
+    if target != candidate.draft.head {
+        return Error(StaleRef(current: target))
+    }
+    let tip = codebase.read_change(tx, schema, req.project, req.change)?.tip
+    if tip != req.expected {
+        return Error(StaleRef(current: tip))
+    }
+    if let Some(id) = candidate.draft.conflict {
+        return codebase.resolve_conflict(
+            mut tx,
+            schema,
+            codebase.ResolveConflict(
+                project: clone(req.project),
+                conflict: id,
+                choices: clone(staged.choices),
+                edits: [],
+                author: clone(req.author),
+                message: clone(req.message),
+                request_key: clone(req.request_key),
+            ),
+            limits,
+        )
+    }
+    let Rebased(next) = codebase.rebase_change(mut tx, schema, req, limits)? else {
+        return Error(Failed("conflict after clean preview"))
+    }
+    if next.root != candidate.draft.root {
+        return Error(Failed("rebase differs from preview"))
+    }
+    Ok(next)
+}

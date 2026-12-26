@@ -11,18 +11,8 @@ pkg_v1.Package(
     ],
     dependencies: [
         (
-            "git",
-            Published(
-                package: "hirsel.ai/git",
-                major: 1,
-                root: "sha256:ea4c14d4a7dec05ebd3027bd1566b4854eabd883cc2caa888a054ba02a4374d8",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/git",
-                    rev: "5e1ec911f12d8e68d605944ad01dc99f88707293",
-                    dir: Some("git"),
-                ),
-                authority: [Dir, Tasks],
-            ),
+            "client",
+            Path(package: "hirsel.ai/codebase_client", major: 0, path: "../client", authority: [Dir, Clock, Tasks, Exec, Net]),
         ),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
@@ -61,7 +51,7 @@ pkg_v1.Package(
     tests: Some(Tests(
         sources: [("laws.hirsel", "main")],
         grants: [
-            Exec(policy: "compiler.hdata", profiles: ["hirsel", "codebase"]),
+            Exec(policy: "compiler.hdata", profiles: ["hirsel", "codebase", "lsp"]),
             Clock,
             Random,
             Tasks,

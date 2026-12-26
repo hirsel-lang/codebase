@@ -274,6 +274,15 @@ pub opaque type Pin {
     schema: Schema,
 }
 
+/// Borrow the caller's existing Store through its reader and snapshot.
+pub fn pin_snapshot(
+    take reader: store.Reader,
+    take snapshot: store.Snapshot,
+) -> Result[Pin, Error] {
+    let schema = store.bind_snapshot(snapshot, declare_schema) ?=> Store
+    Ok(Pin(reader: take reader, snapshot: take snapshot, schema))
+}
+
 /// Open one read-only view of a Codebase directory. The reader can pin up to
 /// `pin_bytes` bytes of cold pages. Open again to see subsequent writes.
 pub fn pinned(d: Dir, c: Clock, pin_bytes: u64) -> Result[Pin, Error] waits {

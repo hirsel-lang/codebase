@@ -2,37 +2,12 @@ const PIN_BYTES: u64 = 67108864
 
 const READ_STEPS: u64 = 1099511627776
 
-type Build {
-    head: codebase.Ref,
-    base: Option[codebase.Digest],
-    job: codebase.BuildJob,
-    argv: List[Bytes],
-}
-
-fn prepare(pin: codebase.Pin, o: Options) -> Result[Build, codebase.Error] waits {
-    let (
-        head,
-        base,
-    ) = codebase.inspect(
-        pin,
-        READ_STEPS,
-        scoped fn(
-            tx: store.Tx,
-            schema: codebase.Schema,
-        ) -> Result[(codebase.Ref, Option[codebase.Digest]), codebase.Error] {
-            let head = selected(tx, schema, o)?
-            let mut base: Option[codebase.Digest] = None
-            if has(o, "--base-edition") {
-                base = Some(edition(tx, schema, o.project, required(o, "--base-edition")?)?.root)
-            }
-            Ok((head, base))
-        },
-    )?
-    let member = value(o, "--member", ".")
-    if member != "." && (!std.path.is_valid(member) || string.starts_with(member, "-")) {
-        return Error(InvalidPath(member))
-    }
-    let profile = value(
+fn prepare(pin: codebase.Pin, o: Options) -> Result[client.Build, codebase.Error] waits {
+    let mut args = client.compiler(o.command)
+    args.member = value(o, "--member", ".")
+    args.binary = value(o, "--hirsel-bin", "hirsel")
+    args.code_store = value(o, "--code-store", ".codebase-cache")
+    args.profile = value(
         o,
         "--profile",
         if has(o, "--release") {
@@ -41,284 +16,29 @@ fn prepare(pin: codebase.Pin, o: Options) -> Result[Build, codebase.Error] waits
             "dev"
         },
     )
-    if (profile != "dev" && profile != "release")
-        || (profile == "dev" && has(o, "--release"))
-        || (profile == "release" && o.command == "check") {
-        return Error(Failed("expected dev or release profile (check only supports dev)"))
+    if has(o, "--release") && args.profile != "release" {
+        return Error(Failed("--release conflicts with --profile"))
     }
-    if has(o, "--toolchain") && !has(o, "--json") {
-        return Error(Failed("--toolchain requires --json"))
+    if has(o, "--base-edition") {
+        args.base = Some(required(o, "--base-edition")?)
     }
-    let mut argv: List[
-        Bytes,
-    ] = [
-        raw(o.command),
-        raw(member),
-        raw("--source-tree"),
-        raw(std.digest.to_hex(head.root)),
-        raw("--source-tree-stdio"),
-        raw("--code-store"),
-        raw(value(o, "--code-store", ".codebase-cache")),
-    ]
-    if let Some(id) = base {
-        list.push(mut argv, raw("--source-base"))
-        list.push(mut argv, raw(std.digest.to_hex(id)))
-    }
-    let mut flags: List[String] = []
-    if profile == "release" {
-        list.push(mut flags, "--release")
-    }
-    if o.command == "test" {
-        list.push(mut flags, "--all")
-    }
-    for flag in ["--frozen", "--json", "--report-phases"] {
-        if has(o, flag) {
-            list.push(mut flags, clone(flag))
-        }
-    }
-    for flag in ["--package-store", "--target-triple", "-o", "--emit", "--exact"] {
-        if let Some(arg) = optional(o, flag) {
-            list.push(
-                mut flags,
-                if flag == "--target-triple" {
-                    "--target"
-                } else {
-                    clone(flag)
-                },
-            )
-            list.push(mut flags, clone(arg))
-        }
-    }
-    for grant in o.grants {
-        list.push(mut flags, "--grant")
-        list.push(mut flags, clone(grant))
-    }
-    for flag in flags {
-        list.push(mut argv, raw(flag))
-    }
-    let job = codebase.BuildJob(
-        command: clone(o.command),
-        member,
-        platform: value(o, "--target-triple", "native"),
-        profile,
-        flags: take flags,
-    )
-    Ok(Build(head, base, job, argv: take argv))
-}
-
-type Demand {
-    dirs: u64,
-    files: u64,
-    bytes: u64,
-}
-
-type Completed {
-    status: u8,
-    output: Bytes,
-    demand: Demand,
-}
-
-fn receive(mut pipe: ReadHalf, mut data: Bytes, end: u64) -> Result[(), codebase.Error] waits {
-    list.reserve(mut data, end - list.len(data))
-    while list.len(data) < end {
-        let remaining = end - list.len(data)
-        let n = host.recv_bounded(mut pipe, mut data, remaining, Never)
-            ?=> |_| Failed("cannot read compiler output")
-        if n == 0 {
-            return Error(Protocol(Truncated))
-        }
-    }
-    Ok(())
-}
-
-fn send_bytes(mut input: WriteHalf, response: Bytes) -> Result[(), codebase.Error] waits {
-    let mut sent = 0u64
-    while sent < list.len(response) {
-        let n = host.send_pair(
-            mut input,
-            list.slice(response, sent, list.len(response)),
-            b"",
-            Never,
-        )
-            ?=> |_| Failed("cannot send compiler reply")
-        if n == 0 {
-            return Error(Failed("compiler closed its input"))
-        }
-        sent += n
-    }
-    Ok(())
-}
-
-fn serve(
-    pin: codebase.Pin,
-    mut input: WriteHalf,
-    mut output: ReadHalf,
-) -> Result[Completed, codebase.Error] waits {
-    let mut demand = Demand(dirs: 0, files: 0, bytes: 0)
-    loop {
-        let mut frame: Bytes = []
-        receive(mut output, mut frame, codebase.FRAME_HEADER)?
-        let header = codebase.decode_header(frame)?
-        receive(mut output, mut frame, codebase.FRAME_HEADER + header.payload)?
-        let request = codebase.decode_request(frame)?
-        match request {
-            Finished(exit_code: status, output: take data) => {
-                let mut tail: Bytes = list.with_capacity(1)
-                let n = host.recv_bounded(mut output, mut tail, 1, Never)
-                    ?=> |_| Failed("cannot finish compiler output")
-                if n != 0 {
-                    return Error(Protocol(TrailingBytes))
-                }
-                return Ok(Completed(status, output: take data, demand))
-            },
-            NeedDirs(ids) => {
-                demand.dirs += list.len(ids)
-            },
-            NeedFiles(ids) => {
-                demand.files += list.len(ids)
-            },
-        }
-        let Some(
-            reply,
-        ) = codebase.inspect(
-            pin,
-            READ_STEPS,
-            scoped fn(
-                tx: store.Tx,
-                schema: codebase.Schema,
-            ) -> Result[Option[codebase.Reply], codebase.Error] {
-                codebase.serve_request(tx, schema, request, codebase.default_limits())
-            },
-        )? else {
-            return Error(Failed("compiler did not request content"))
-        }
-        let items = match reply {
-            Dirs(rows) => view rows,
-            Files(rows) => view rows
-        }
-        for item in items {
-            if let Found(data) = item {
-                demand.bytes += list.len(data)
-            }
-        }
-        let response = codebase.encode_reply(reply)?
-        send_bytes(mut input, response)?
-    }
-}
-
-fn communicate(pin: codebase.Pin, take child: Spawned) -> Result[Completed, codebase.Error] waits {
-    let Spawned(take proc, Some(take stdin), Some(take stdout), _) = take child else {
-        return Error(Failed("compiler requires stdin and stdout pipes"))
-    }
-    let mut process = take proc
-    let mut input = take stdin
-    let mut output = take stdout
-    let result = serve(pin, mut input, mut output)
-    drop(take input)
-    drop(take output)
-    let terminated = exec.wait(mut process, Never)
-    let done = result?
-    let Ok(Exited(status)) = terminated else {
-        return Error(Failed("compiler terminated unexpectedly"))
-    }
-    if status != done.status {
-        return Error(Failed("compiler exit status differs from terminal frame"))
-    }
-    Ok(take done)
-}
-
-fn field(doc: std.json.Json, name: String) -> Result[String, codebase.Error] {
-    if let Some(item) = std.json.pointer(doc, "/source_tree/\(name)") {
-        if let Some(text) = std.json.as_text(item) {
-            return Ok(string.from(text))
-        }
-    }
-    Error(Failed("invalid source_tree.\(name)"))
-}
-
-fn digest_field(
-    doc: std.json.Json,
-    name: String,
-) -> Result[Option[codebase.Digest], codebase.Error] {
-    if let Some(Null) = std.json.pointer(doc, "/source_tree/\(name)") {
-        return Ok(None)
-    }
-    Ok(Some(std.digest.from_hex(field(doc, name)?) ?=> |_| Failed("invalid source_tree.\(name)")))
-}
-
-fn counter(doc: std.json.Json, name: String, expected: u64) -> Result[(), codebase.Error] {
-    if let Some(item) = std.json.pointer(doc, "/source_tree/\(name)") {
-        if std.json.as_u64(item) == Some(expected) {
-            return Ok(())
-        }
-    }
-    Error(Failed("compiler reported inconsistent \(name), served \(expected)"))
-}
-
-fn receipt(
-    o: Options,
-    build: Build,
-    done: Completed,
-) -> Result[codebase.RecordReceipt, codebase.Error] {
-    let text = string.view_utf8(done.output)
-    let mut record = codebase.RecordReceipt(
-        edition: build.head.edition,
-        root: build.head.root,
-        job: clone(build.job),
-        lock: None,
-        toolchain: value(o, "--hirsel-bin", "hirsel"),
-        passed: done.status == 0,
-        output: None,
-        diagnostics: match text {
-            Some(data) => clone(data),
-            None => "binary output"
+    args.platform = optional(o, "--target-triple")
+    args.package_store = optional(o, "--package-store")
+    args.json = has(o, "--json")
+    args.frozen = has(o, "--frozen")
+    args.report_phases = has(o, "--report-phases")
+    args.toolchain = optional(o, "--toolchain")
+    args.output = optional(o, "-o")
+    args.emit = optional(o, "--emit")
+    args.exact = optional(o, "--exact")
+    args.grants = clone(o.grants)
+    codebase.inspect(
+        pin,
+        READ_STEPS,
+        scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[client.Build, codebase.Error] {
+            client.prepare(tx, s, o.project, selected(tx, s, o)?, args)
         },
-        request_key: None,
     )
-    if has(o, "--json") {
-        region r {
-            let doc = std.json.parse(r, record.diagnostics)
-                ?=> |_| Failed("compiler did not return JSON")
-            let Some(cmd) = std.json.pointer(doc, "/command") else {
-                return Error(Failed("missing compiler command"))
-            }
-            let Some(command) = std.json.as_text(cmd) else {
-                return Error(Failed("invalid compiler command"))
-            }
-            let Some(status) = std.json.pointer(doc, "/exit") else {
-                return Error(Failed("missing compiler exit code"))
-            }
-            if command != build.job.command
-                || std.json.as_u64(status) != Some(int.widen(done.status)) {
-                return Error(Failed("compiler command or exit code does not match the result"))
-            }
-            if field(doc, "root")? != std.digest.to_hex(build.head.root)
-                || field(doc, "profile")? != build.job.profile {
-                return Error(Failed("compiler result does not match pinned root and profile"))
-            }
-            if let Some(base) = digest_field(doc, "base")? {
-                if build.base != None && build.base != Some(base) {
-                    return Error(Failed("compiler used a different base"))
-                }
-            }
-            counter(doc, "dirs_demanded", done.demand.dirs)?
-            counter(doc, "files_demanded", done.demand.files)?
-            counter(doc, "bytes_demanded", done.demand.bytes)?
-            record.lock = digest_field(doc, "lock_sha256")?
-            record.output = digest_field(doc, "output_sha256")?
-            record.toolchain = field(doc, "toolchain")?
-            if string.is_empty(record.toolchain)
-                || (has(o, "--toolchain") && value(o, "--toolchain", "") != record.toolchain) {
-                return Error(Failed("compiler toolchain does not match --toolchain"))
-            }
-        }
-    }
-    if string.byte_len(record.diagnostics) > 4194304 {
-        let hash = std.digest.sha256_hex(done.output)
-        std.string.truncate_fit(mut record.diagnostics, 4194176)
-        string.push(mut record.diagnostics, "\n[truncated, full stdout sha256=\(hash)]")
-    }
-    Ok(take record)
 }
 
 fn save_receipt(
@@ -342,7 +62,7 @@ fn save_receipt(
 
 fn start_compiler(
     h: HostExec,
-    o: Options,
+    bin: String,
     take argv: List[Bytes],
 ) -> Result[Spawned, codebase.Error] waits {
     let command = HostCommand(
@@ -356,7 +76,6 @@ fn start_compiler(
         stderr: Inherited,
         foreground: false,
     )
-    let bin = value(o, "--hirsel-bin", "hirsel")
     let started = if string.contains(bin, "/") {
         exec.host_path(h, bin, command)
     } else {
@@ -376,17 +95,19 @@ fn compile(
 ) -> Result[u8, codebase.Error] waits {
     let pin = codebase.pinned(dir, c, PIN_BYTES)?
     let build = prepare(pin, o)?
-    let done = communicate(pin, start_compiler(h, o, clone(build.argv))?)?
+    let child = start_compiler(h, build.binary, clone(build.argv))?
+    let done = client.communicate(pin, READ_STEPS, codebase.default_limits(), build, take child)?
     stdout.write_bytes(out, done.output) ?=> |_| Failed("cannot write compiler output")
-    let record = match receipt(o, build, done) {
+    let client.Completed(status: status, receipt: take checked, ..) = take done
+    let record = match take checked {
         Ok(take valid) => take valid,
         Error(take why) => {
-            if done.status != 0 {
-                return Ok(done.status)
+            if status != 0 {
+                return Ok(status)
             }
             return Error(take why)
         },
     }
     let _ = save_receipt(dir, c, r, tasks, record)?
-    Ok(done.status)
+    Ok(status)
 }

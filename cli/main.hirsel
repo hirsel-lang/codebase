@@ -471,7 +471,7 @@ fn update(
                 let conflict = codebase.read_conflict(tx, s, id)?
                 let mut rows: List[String] = []
                 for clash in conflict.clashes {
-                    list.push(mut rows, path_conflict(clash))
+                    list.push(mut rows, client.path_conflict(clash))
                 }
                 let mut clashes = string.new()
                 string.join(mut clashes, rows, ",")

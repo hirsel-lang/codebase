@@ -141,7 +141,7 @@ const SOURCE: String =
     #|fn example() { assert(true) }
     #|
 
-fn launch_tree(x: Exec, build: Build) -> Result[Spawned, codebase.Error] waits {
+fn launch_tree(x: Exec, build: client.Build) -> Result[Spawned, codebase.Error] waits {
     let launch = Launch(
         program: "hirsel",
         args: clone(build.argv),
@@ -156,9 +156,9 @@ fn launch_tree(x: Exec, build: Build) -> Result[Spawned, codebase.Error] waits {
 fn compile_tree(
     x: Exec,
     pin: codebase.Pin,
-    build: Build,
-) -> Result[Completed, codebase.Error] waits {
-    communicate(pin, launch_tree(x, build)?)
+    build: client.Build,
+) -> Result[client.Completed, codebase.Error] waits {
+    client.communicate(pin, READ_STEPS, codebase.default_limits(), build, launch_tree(x, build)?)
 }
 
 fn pinned_head(tx: store.Tx, s: codebase.Schema) -> Result[codebase.Ref, codebase.Error] {
@@ -389,6 +389,156 @@ fn pinned_reads_keep_one_view_across_writes(
     Ok(())
 }
 
+fn import_program(
+    mut db: store.Db,
+    s: codebase.Schema,
+    first: codebase.Ref,
+    source: String,
+) -> Result[codebase.Ref, codebase.Error] waits {
+    let mut files: List[codebase.ImportFile] = []
+    for (
+        path,
+        data,
+    ) in [("hirsel.hdata", MANIFEST), ("hirsel.lock", LOCK), ("src/main.hirsel", clone(source))] {
+        let blob = codebase.stage_blob(mut db, s, string.as_bytes(data), codebase.default_limits())?
+        list.push(
+            mut files,
+            codebase.ImportFile(
+                path: clone(path),
+                next: File(id: blob.id, size: blob.size, executable: false),
+            ),
+        )
+    }
+    import_files(mut db, s, first, take files)
+}
+
+@test
+fn host_finishes_a_checked_merge_only_on_the_original_refs(
+    d: Dir,
+    tasks: Tasks,
+    x: Exec,
+    c: Clock,
+    r: Random,
+) -> Result[(), codebase.Error] waits {
+    let mut db = writer(temp(d), c, r, tasks)?
+    let (s, first) = start(mut db)?
+    let base = import_program(
+        mut db,
+        s,
+        first, "fn a() -> u64 { 1 }\n\nfn b() -> u64 { 2 }\n\(SOURCE)",
+    )?
+    let draft = save_draft(
+        mut db,
+        s,
+        base,
+        "src/main.hirsel",
+        string.as_bytes("fn a() -> u64 { 1 }\n\nfn b() -> u64 { 4 }\n\(SOURCE)"),
+    )?
+    let target = import_program(
+        mut db,
+        s,
+        base, "fn a() -> u64 { 3 }\n\nfn b() -> u64 { 2 }\n\(SOURCE)",
+    )?
+    let plan = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[client.Candidate, codebase.Error] {
+            client.plan_merge(
+                mut tx,
+                s,
+                codebase.RebaseChange(
+                    project: "p",
+                    change: "draft",
+                    target: "main",
+                    expected: draft,
+                    author: "Ada",
+                    message: "merge",
+                    request_key: None,
+                ),
+                codebase.default_limits(),
+            )
+        },
+    )?
+    let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db))?
+    let mut preview = client.preview(pin, READ_STEPS, take plan)?
+    assert(client.needs_analysis(preview))
+    let server = exec.spawn(
+        x,
+        Launch(
+            program: "lsp",
+            args: [b"/std@1", b"serve", b"0.0.0-dev"],
+            env: [],
+            dir: "work",
+            path: "",
+            io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+        ),
+    )
+        ?=> |_| Failed("cannot launch language server")
+    client.analyze(mut preview, take server)?
+    let report = client.report(preview)
+    if report.status != "clean" {
+        fail(report.analysis)
+    }
+    assert(report.target == target && report.original == draft && report.base == base.edition)
+    assert(string.contains(report.analysis, "\"checker_reuse\""))
+    let staged = client.stage_merge(mut db, s, take preview)?
+    let Error(
+        StaleRef(current: changed),
+    ) = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            let _ = codebase.revert_target(
+                mut tx,
+                s,
+                codebase.RevertTarget(
+                    project: "p",
+                    target: "main",
+                    expected: target,
+                    to: base.edition,
+                    author: "Ben",
+                    message: "concurrent revert",
+                    request_key: None,
+                ),
+            )?
+            client.finish_merge(mut tx, s, staged)
+        },
+    ) else {
+        fail("accepted a different target")
+    }
+    assert(changed.edition != target.edition)
+    let merged = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            let tip = client.finish_merge(mut tx, s, staged)?
+            assert(codebase.read_change(tx, s, "p", "draft")?.tip == tip)
+            assert(codebase.resolve_target(tx, s, "p", "main")? == target)
+            let limits = codebase.default_limits()
+            let Some(
+                Leaf(id: id, ..),
+            ) = codebase.read_path(tx, s, tip.root, "src/main.hirsel", limits)? else {
+                fail("lost file")
+            }
+            assert(
+                codebase.read_blob_bytes(tx, s, id, limits)?
+                    == string.as_bytes("fn a() -> u64 { 3 }\n\nfn b() -> u64 { 4 }\n\(SOURCE)"),
+            )
+            Ok(tip)
+        },
+    )?
+    let Error(
+        StaleRef(current: now),
+    ) = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            client.finish_merge(mut tx, s, staged)
+        },
+    ) else {
+        fail("a second completion overwrote the new draft")
+    }
+    assert(now == merged)
+    store.close(take db) ?=> Store
+    Ok(())
+}
+
 @test
 fn compiler_demands_pinned_content_and_keeps_good_receipts(
     d: Dir,
@@ -400,22 +550,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     let dir = temp(d)
     let mut db = writer(dir, c, r, tasks)?
     let (s, first) = start(mut db)?
-    let mut files: List[codebase.ImportFile] = []
-    for (
-        path,
-        data,
-    ) in [("hirsel.hdata", MANIFEST), ("hirsel.lock", LOCK), ("src/main.hirsel", SOURCE)] {
-        let blob = codebase.stage_blob(mut db, s, string.as_bytes(data), codebase.default_limits())?
-        list.push(
-            mut files,
-            codebase.ImportFile(
-                path: clone(path),
-                next: File(id: blob.id, size: blob.size, executable: false),
-            ),
-        )
-    }
-    let good = import_files(mut db, s, first, take files)?
-    store.close(take db) ?=> Store
+    let good = import_program(mut db, s, first, SOURCE)?
     let cache = "compiler-\(host.mono_ns(c))"
     let args: List[
         String,
@@ -441,14 +576,13 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     assert(result.is_err(parse(["build", "db", "p", "-o", "a", "-o", "b"])))
     assert(result.is_err(parse(["check", "db", "p", "--grant", "Stdout"])))
     let o = parse(args)?
-    let pin = codebase.pinned(dir, c, PIN_BYTES)?
+    let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db))?
     let build = prepare(pin, o)?
     let child = launch_tree(x, build)?
-    let mut again = writer(dir, c, r, tasks)?
-    let schema = codebase.open_schema(mut again)?
-    let draft = save_draft(mut again, schema, good, "src/main.hirsel", b"broken syntax")?
+    let schema = view s
+    let draft = save_draft(mut db, schema, good, "src/main.hirsel", b"broken syntax")?
     let moved = codebase.commit(
-        mut again,
+        mut db,
         scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
             codebase.revert_target(
                 mut tx,
@@ -466,8 +600,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
         },
     )?
     assert(moved.root != good.root)
-    store.close(take again) ?=> Store
-    let done = communicate(pin, take child)?
+    let done = client.communicate(pin, READ_STEPS, codebase.default_limits(), build, take child)?
     if done.status != 0 {
         fail(result.unwrap(string.from_utf8(clone(done.output))))
     }
@@ -494,7 +627,8 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
                 + string.byte_len(LOCK)
                 + string.byte_len(SOURCE),
     )
-    let record = receipt(o, build, done)?
+    let client.Completed(receipt: take checked, ..) = take done
+    let record = checked?
     assert(
         record.job.flags
             == [
@@ -515,7 +649,19 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
             && record.output != None
             && record.lock == Some(std.sha256.hash(string.as_bytes(LOCK))),
     )
-    let id = save_receipt(dir, c, r, tasks, record)?
+    let id = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[u64, codebase.Error] {
+            assert(codebase.resolve_target(tx, s, "p", "main")? == moved)
+            let id = codebase.record_receipt(mut tx, s, record)?
+            assert(list.is_empty(
+                codebase.list_receipts_page(tx, s, moved.edition, None, 1)?.receipts,
+            ))
+            assert(codebase.list_receipts_page(tx, s, good.edition, None, 1)?.receipts[0].id == id)
+            Ok(id)
+        },
+    )?
+    store.close(take db) ?=> Store
     let warm = compile_tree(x, pin, build)?
     assert(
         warm.status == 0
@@ -532,10 +678,18 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     assert(prepare(newer, o)?.head == moved && prepare(pin, o)?.head == good)
     let bad = prepare(newer, bad_options)?
     assert(bad.head == draft && bad.base == Some(good.root))
-    assert(result.is_err(receipt(bad_options, bad, done)))
+    let wrong = client.communicate(
+        newer,
+        READ_STEPS,
+        codebase.default_limits(),
+        bad,
+        launch_tree(x, build)?,
+    )?
+    assert(result.is_err(wrong.receipt))
     let failed = compile_tree(x, newer, bad)?
     assert(failed.status != 0 && failed.demand.dirs == 2 && failed.demand.files == 1)
-    let mut refused = receipt(bad_options, bad, failed)?
+    let client.Completed(receipt: take rejected, ..) = take failed
+    let mut refused = rejected?
     assert(!refused.passed)
     let _ = save_receipt(dir, c, r, tasks, refused)?
     refused.root = good.root
@@ -579,7 +733,10 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
         let options = parse(words)?
         let plan = prepare(final_pin, options)?
         let answer = compile_tree(x, final_pin, plan)?
-        assert(receipt(options, plan, answer)?.passed)
+        let Ok(run) = answer.receipt else {
+            fail("missing checked receipt")
+        }
+        assert(run.passed)
         if command == "test" {
             let text = option.unwrap(string.view_utf8(answer.output))
             assert(string.contains(text, "\"definition\":\"local/tool@1/main/example\""))

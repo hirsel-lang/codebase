@@ -1,0 +1,46 @@
+pkg_v1.Package(
+    name: "hirsel.ai/codebase_client",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [
+        ("compiler.hirsel", "codebase_client"),
+        ("integration.hirsel", "codebase_client"),
+    ],
+    dependencies: [
+        (
+            "git",
+            Published(
+                package: "hirsel.ai/git",
+                major: 1,
+                root: "sha256:ea4c14d4a7dec05ebd3027bd1566b4854eabd883cc2caa888a054ba02a4374d8",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/git",
+                    rev: "5e1ec911f12d8e68d605944ad01dc99f88707293",
+                    dir: Some("git"),
+                ),
+                authority: [Dir, Tasks],
+            ),
+        ),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        (
+            "codebase",
+            Path(package: "hirsel.ai/codebase", major: 0, path: "../core", authority: [Dir, Clock, Tasks]),
+        ),
+        (
+            "source_tree",
+            Published(
+                package: "hirsel.ai/source_tree",
+                major: 1,
+                root: "sha256:9057d907e3288c55a5cd0bfae798dd7408fe47650a1c7c0a6d4db400b86c6891",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/git",
+                    rev: "554fbcfde9564cc2a99d84cd70a3d837253dee4a",
+                    dir: Some("source_tree"),
+                ),
+                authority: [],
+            ),
+        ),
+    ],
+)

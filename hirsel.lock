@@ -33,6 +33,13 @@ pkg_v1.Lock(
                 version: "0.1.0",
                 dir: "cli",
             ),
+            edges: ["hirsel.ai/codebase@0", "hirsel.ai/codebase_client@0", "hirsel.ai/source_tree@1", "std@1", "store@1"],
+        )),
+        ("hirsel.ai/codebase_client@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "client",
+            ),
             edges: ["hirsel.ai/codebase@0", "hirsel.ai/git@1", "hirsel.ai/source_tree@1", "std@1", "store@1"],
         )),
         ("hirsel.ai/codebase_export@0", LockRow(

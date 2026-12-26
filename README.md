@@ -5,6 +5,7 @@ Codebase keeps a team's source, drafts, reviews and compiler results in Hirsel S
 | Workspace member | Package | Purpose |
 | --- | --- | --- |
 | [core](core/) | `hirsel.ai/codebase` | Store schema, content, guarded updates, history, receipts and the compiler protocol |
+| [client](client/README.md) | `hirsel.ai/codebase_client` | Optional compiler client and semantic integration for hosts with their own Store |
 | [cli](cli/) | `hirsel.ai/codebase_cli` | Local team workflow and checkout-free `integrate`, `check`, `build` and `test` |
 | [export](export/README.md) | `hirsel.ai/codebase_export` | Optional one-way export of accepted history to a local Git repository |
 
@@ -131,13 +132,14 @@ hirsel test core --all --local --grant Clock --grant Random --grant Tasks --gran
 hirsel fmt --check cli
 ```
 
-The CLI laws launch both binaries through named test profiles. Run this from the workspace root after building `codebase`. Use a read-only installed compiler image. The temporary directory holds the execution policy, import fixture and test outputs.
+The CLI laws launch Codebase, Hirsel and its language server through named test profiles. Run this from the workspace root after building `codebase`. Use a read-only installed compiler with snapshot merge support. The temporary directory holds the execution policy, import fixture and test outputs.
 
 ```sh
 (
   set -eu
   root=$PWD
   h=$(realpath "$(command -v hirsel)")
+  lsp=$(dirname "$h")/toolchain/lsp/hirsel-lsp
   cache=${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
@@ -158,9 +160,11 @@ exec_v1.Policy(profiles: [
     dirs: [("work", "$work")])),
   ("codebase", Profile(image: "$work/codebase", argv0: "codebase", args: [[Rest]],
     env: [], dirs: [("work", "$work")])),
+  ("lsp", Profile(image: "$lsp", argv0: "hirsel-lsp", args: [[Rest]],
+    env: [], dirs: [("work", "$work")])),
 ])
 EOF
-  "$h" test "$root/cli" --all --local --grant 'Exec=compiler.hdata hirsel,codebase' \
+  "$h" test "$root/cli" --all --local --grant 'Exec=compiler.hdata hirsel,codebase,lsp' \
     --grant Clock --grant Random --grant Tasks --grant Fs
 )
 ```
