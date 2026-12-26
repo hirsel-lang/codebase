@@ -264,11 +264,15 @@ pub fn create_project(
     schema: Schema,
     request: CreateProject,
 ) -> Result[Ref, Error] {
-    let mut print = printed("create_project")
-    print_text(mut print, request.target)
-    print_text(mut print, request.author)
-    print_text(mut print, request.message)
-    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    let call = if option.is_some(request.request_key) {
+        let mut print = printed("create_project")
+        print_text(mut print, request.target)
+        print_text(mut print, request.author)
+        print_text(mut print, request.message)
+        begin_call(tx, schema, request.project, request.request_key, print)?
+    } else {
+        unkeyed_call()
+    }
     if let Some(answer) = call.answer {
         return moved(answer)
     }
@@ -279,8 +283,9 @@ pub fn create_project(
     }
     let empty = source_tree.directory.empty()
     let root = source_tree.directory.id(empty)
+    let summary = source_tree.directory.summary(empty)
     keep_directory(mut tx, schema, empty)?
-    let edition = add_edition(
+    let edition = add_known(
         mut tx,
         schema,
         request.project,
@@ -288,6 +293,7 @@ pub fn create_project(
         [],
         None,
         root,
+        summary,
         request.author,
         request.message,
     )?
@@ -320,24 +326,34 @@ pub fn import_tree(
     request: ImportTree,
     limits: Limits,
 ) -> Result[Ref, Error] waits {
-    let mut print = printed("import_tree")
-    print_text(mut print, request.target)
-    print_ref(mut print, request.expected)
-    print_number(mut print, list.len(request.files))
+    let keyed = option.is_some(request.request_key)
+    let mut print: Bytes = if keyed {
+        let mut p = printed("import_tree")
+        print_text(mut p, request.target)
+        print_ref(mut p, request.expected)
+        print_number(mut p, list.len(request.files))
+        take p
+    } else {
+        []
+    }
     let mut edits: List[source_tree.tree.Change] = list.with_capacity(list.len(request.files))
     for file in request.files {
         if let Remove = file.next {
             return Error(InvalidPath(clone(file.path)))
         }
-        print_text(mut print, file.path)
-        print_next(mut print, file.next)
+        if keyed {
+            print_text(mut print, file.path)
+            print_next(mut print, file.next)
+        }
         list.push(
             mut edits,
             Write(path: clone(string.as_bytes(file.path)), old: None, next: clone(file.next)),
         )
     }
-    print_text(mut print, request.author)
-    print_text(mut print, request.message)
+    if keyed {
+        print_text(mut print, request.author)
+        print_text(mut print, request.message)
+    }
     let nothing = source_tree.directory.empty()
     let work = source_tree.tree.edit(source_tree.directory.id(nothing), clone(edits), limits.tree)
         ?=> Tree
@@ -350,7 +366,11 @@ pub fn import_tree(
     commit(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
-            let call = begin_call(tx, schema, request.project, request.request_key, print)?
+            let call = if keyed {
+                begin_call(tx, schema, request.project, request.request_key, print)?
+            } else {
+                unkeyed_call()
+            }
             if let Some(answer) = call.answer {
                 return moved(answer)
             }
@@ -359,7 +379,12 @@ pub fn import_tree(
             check_contents(tx, schema.access, edits)?
             // An empty import has no delta, and its root may be new to the Store.
             keep_directory(mut tx, schema, have[0])?
-            let edition = add_edition(
+            let summary = if list.is_empty(delta) {
+                source_tree.directory.summary(have[0])
+            } else {
+                root_summary(tx, schema.access, root, delta)?
+            }
+            let edition = add_known(
                 mut tx,
                 schema,
                 request.project,
@@ -367,6 +392,7 @@ pub fn import_tree(
                 [target.head.edition],
                 None,
                 root,
+                summary,
                 request.author,
                 request.message,
             )?
@@ -381,20 +407,24 @@ pub fn import_tree(
 /// Starts a change from a target's head or from any edition of the project. Its generation starts
 /// at 1.
 pub fn open_change(mut tx: store.Tx, schema: Schema, request: OpenChange) -> Result[Ref, Error] {
-    let mut print = printed("open_change")
-    print_text(mut print, request.change)
-    match request.from {
-        Target(target) => {
-            print_number(mut print, 0)
-            print_text(mut print, target)
-        },
-        At(edition) => {
-            print_number(mut print, 1)
-            print_number(mut print, edition)
-        },
+    let call = if option.is_some(request.request_key) {
+        let mut print = printed("open_change")
+        print_text(mut print, request.change)
+        match request.from {
+            Target(target) => {
+                print_number(mut print, 0)
+                print_text(mut print, target)
+            },
+            At(edition) => {
+                print_number(mut print, 1)
+                print_number(mut print, edition)
+            },
+        }
+        print_text(mut print, request.author)
+        begin_call(tx, schema, request.project, request.request_key, print)?
+    } else {
+        unkeyed_call()
     }
-    print_text(mut print, request.author)
-    let call = begin_call(tx, schema, request.project, request.request_key, print)?
     if let Some(answer) = call.answer {
         return moved(answer)
     }
@@ -473,18 +503,22 @@ fn save_edit(
     versioned: bool,
     limits: Limits,
 ) -> Result[Saved, Error] {
-    let fingerprint = if versioned {
-        let mut print = printed("save_draft")
-        print_digest(mut print, edit_fingerprint(request))
-        if let Some((name, head)) = onto {
-            print_text(mut print, name)
-            print_ref(mut print, head)
+    let call = if option.is_some(request.request_key) {
+        let fingerprint = if versioned {
+            let mut print = printed("save_draft")
+            print_digest(mut print, edit_fingerprint(request))
+            if let Some((name, head)) = onto {
+                print_text(mut print, name)
+                print_ref(mut print, head)
+            }
+            std.sha256.hash(print)
+        } else {
+            edit_fingerprint(request)
         }
-        std.sha256.hash(print)
+        lookup_call(tx, schema, request.project, request.request_key, fingerprint)?
     } else {
-        edit_fingerprint(request)
+        unkeyed_call()
     }
-    let call = lookup_call(tx, schema, request.project, request.request_key, fingerprint)?
     if let Some(answer) = call.answer {
         return match answer {
             Moved(tip) => Ok(Saved(tip)),
@@ -525,13 +559,15 @@ fn save_edit(
                 } else {
                     [tip.edition]
                 }
-                let next = save(
+                let summary = root_summary(tx, schema.access, made.root, made.delta)?
+                let next = save_known(
                     mut tx,
                     schema,
                     change,
                     parents,
                     base,
                     made.root,
+                    summary,
                     request.author,
                     request.message,
                 )?
@@ -584,13 +620,17 @@ pub fn propose_change(
     schema: Schema,
     request: ProposeChange,
 ) -> Result[ProposalId, Error] {
-    let mut print = printed("propose_change")
-    print_text(mut print, request.change)
-    print_ref(mut print, request.expected)
-    print_text(mut print, request.target)
-    print_text(mut print, request.author)
-    print_text(mut print, request.message)
-    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    let call = if option.is_some(request.request_key) {
+        let mut print = printed("propose_change")
+        print_text(mut print, request.change)
+        print_ref(mut print, request.expected)
+        print_text(mut print, request.target)
+        print_text(mut print, request.author)
+        print_text(mut print, request.message)
+        begin_call(tx, schema, request.project, request.request_key, print)?
+    } else {
+        unkeyed_call()
+    }
     if let Some(answer) = call.answer {
         return numbered(answer)
     }
@@ -632,20 +672,24 @@ pub fn review_proposal(
     schema: Schema,
     request: ReviewProposal,
 ) -> Result[u64, Error] {
-    let mut print = printed("review_proposal")
-    print_number(mut print, request.proposal)
-    print_number(mut print, request.edition)
-    print_text(mut print, request.reviewer)
-    print_number(
-        mut print,
-        match request.verdict {
-            Approve => 0,
-            Reject => 1,
-            Comment => 2,
-        },
-    )
-    print_text(mut print, request.note)
-    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    let call = if option.is_some(request.request_key) {
+        let mut print = printed("review_proposal")
+        print_number(mut print, request.proposal)
+        print_number(mut print, request.edition)
+        print_text(mut print, request.reviewer)
+        print_number(
+            mut print,
+            match request.verdict {
+                Approve => 0,
+                Reject => 1,
+                Comment => 2,
+            },
+        )
+        print_text(mut print, request.note)
+        begin_call(tx, schema, request.project, request.request_key, print)?
+    } else {
+        unkeyed_call()
+    }
     if let Some(answer) = call.answer {
         return numbered(answer)
     }
@@ -689,6 +733,9 @@ pub fn land_proposal(
 }
 
 fn land_call(tx: store.Tx, schema: Schema, request: LandProposal) -> Result[Call, Error] {
+    if option.is_none(request.request_key) {
+        return Ok(unkeyed_call())
+    }
     let mut print = printed("land_proposal")
     print_number(mut print, request.proposal)
     match request.expected {
@@ -873,6 +920,9 @@ fn rebase_call(
     request: RebaseChange,
     blobs: List[PreparedBlob],
 ) -> Result[Call, Error] {
+    if option.is_none(request.request_key) {
+        return Ok(unkeyed_call())
+    }
     let mut print = printed("rebase_change")
     print_text(mut print, request.change)
     print_ref(mut print, request.expected)
@@ -1151,24 +1201,28 @@ pub fn resolve_conflict(
     request: ResolveConflict,
     limits: Limits,
 ) -> Result[Ref, Error] {
-    let mut print = printed("resolve_conflict")
-    print_number(mut print, request.conflict)
-    print_number(mut print, list.len(request.choices))
-    for choice in request.choices {
-        print_text(mut print, choice.path)
-        match choice.settle {
-            Ours => print_number(mut print, 0),
-            Theirs => print_number(mut print, 1),
-            Put(next) => {
-                print_number(mut print, 2)
-                print_next(mut print, next)
-            },
+    let call = if option.is_some(request.request_key) {
+        let mut print = printed("resolve_conflict")
+        print_number(mut print, request.conflict)
+        print_number(mut print, list.len(request.choices))
+        for choice in request.choices {
+            print_text(mut print, choice.path)
+            match choice.settle {
+                Ours => print_number(mut print, 0),
+                Theirs => print_number(mut print, 1),
+                Put(next) => {
+                    print_number(mut print, 2)
+                    print_next(mut print, next)
+                },
+            }
         }
+        print_edits(mut print, request.edits)
+        print_text(mut print, request.author)
+        print_text(mut print, request.message)
+        begin_call(tx, schema, request.project, request.request_key, print)?
+    } else {
+        unkeyed_call()
     }
-    print_edits(mut print, request.edits)
-    print_text(mut print, request.author)
-    print_text(mut print, request.message)
-    let call = begin_call(tx, schema, request.project, request.request_key, print)?
     if let Some(answer) = call.answer {
         return moved(answer)
     }
@@ -1187,8 +1241,20 @@ pub fn resolve_conflict(
     }
     check_contents(tx, schema.access, edits)?
     let mut held = 0u64
-    let made = applied(tx, schema.access, conflict.draft_root, clone(edits), limits, mut held)?
-    keep_links(mut tx, schema, edits)?
+    let mut has_links = false
+    for edit in edits {
+        if let Write(next: Link(..), ..) = edit {
+            has_links = true
+            break
+        }
+    }
+    let made = if has_links {
+        let made = applied(tx, schema.access, conflict.draft_root, clone(edits), limits, mut held)?
+        keep_links(mut tx, schema, edits)?
+        take made
+    } else {
+        applied(tx, schema.access, conflict.draft_root, take edits, limits, mut held)?
+    }
     keep_directories(mut tx, schema, made.delta)?
     let mut parents: List[EditionId] = [conflict.ours.edition]
     let mut base = change.base
@@ -1196,13 +1262,15 @@ pub fn resolve_conflict(
         list.push(mut parents, theirs)
         base = conflict.ours.edition
     }
-    let next = save(
+    let summary = root_summary(tx, schema.access, made.root, made.delta)?
+    let next = save_known(
         mut tx,
         schema,
         change,
         parents,
         base,
         made.root,
+        summary,
         request.author,
         request.message,
     )?
@@ -1230,36 +1298,60 @@ pub fn read_conflict(tx: store.Tx, schema: Reads, conflict: ConflictId) -> Resul
     let Some(take row) = store.fetch(tx, schema.conflicts, conflict) ?=> Store else {
         return Error(NoConflict(conflict))
     }
-    let mut clashes: List[Clash] = list.with_capacity(list.len(row.clashes))
-    for clash in row.clashes {
+    let ConflictRow(
+        project: take project,
+        change: take change,
+        kind: kind,
+        target: take target,
+        proposal: proposal,
+        base_root: base_root,
+        ours: ours,
+        theirs_root: theirs_root,
+        theirs_edition: theirs_edition,
+        draft_root: draft_root,
+        clashes: take row_clashes,
+        author: take author,
+        message: take message,
+        created_ms: created_ms,
+        resolved: resolved,
+    ) = take row
+    let mut clashes: List[Clash] = list.with_capacity(list.len(row_clashes))
+    for take clash in take row_clashes {
+        let ClashRow(
+            path: take path,
+            why: why,
+            base: base,
+            ours: clash_ours,
+            theirs: theirs,
+        ) = take clash
         list.push(
             mut clashes,
             Clash(
-                path: clone(clash.path),
-                why: clash.why,
-                base: entry_from(clash.base),
-                ours: entry_from(clash.ours),
-                theirs: entry_from(clash.theirs),
+                path: take path,
+                why,
+                base: entry_from(base),
+                ours: entry_from(clash_ours),
+                theirs: entry_from(theirs),
             ),
         )
     }
     Ok(Conflict(
         id: conflict,
-        project: clone(row.project),
-        change: clone(row.change),
-        kind: row.kind,
-        target: clone(row.target),
-        proposal: row.proposal,
-        base_root: row.base_root,
-        ours: row.ours,
-        theirs_root: row.theirs_root,
-        theirs_edition: row.theirs_edition,
-        draft_root: row.draft_root,
+        project: take project,
+        change: take change,
+        kind,
+        target: take target,
+        proposal,
+        base_root,
+        ours,
+        theirs_root,
+        theirs_edition,
+        draft_root,
         clashes: take clashes,
-        author: clone(row.author),
-        message: clone(row.message),
-        created_ms: row.created_ms,
-        resolved: row.resolved,
+        author: take author,
+        message: take message,
+        created_ms,
+        resolved,
     ))
 }
 
@@ -1271,13 +1363,17 @@ pub fn revert_target(
     schema: Schema,
     request: RevertTarget,
 ) -> Result[Ref, Error] {
-    let mut print = printed("revert_target")
-    print_text(mut print, request.target)
-    print_ref(mut print, request.expected)
-    print_number(mut print, request.to)
-    print_text(mut print, request.author)
-    print_text(mut print, request.message)
-    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    let call = if option.is_some(request.request_key) {
+        let mut print = printed("revert_target")
+        print_text(mut print, request.target)
+        print_ref(mut print, request.expected)
+        print_number(mut print, request.to)
+        print_text(mut print, request.author)
+        print_text(mut print, request.message)
+        begin_call(tx, schema, request.project, request.request_key, print)?
+    } else {
+        unkeyed_call()
+    }
     if let Some(answer) = call.answer {
         return moved(answer)
     }
@@ -1323,7 +1419,18 @@ fn applied(
     limits: Limits,
     mut held: u64,
 ) -> Result[Made, Error] {
-    applied_with(tx, schema, root, take edits, limits, mut held, [])
+    let mut work = source_tree.tree.edit(root, take edits, limits.tree) ?=> Tree
+    loop {
+        let have = load(tx, schema, source_tree.tree.needed(work), limits, mut held)?
+        match source_tree.tree.apply(take work, have) ?=> Tree {
+            Applied(root: made, delta: take delta) => {
+                return Ok(Made(root: made, delta: take delta))
+            },
+            More(take left) => {
+                work = take left
+            },
+        }
+    }
 }
 
 fn applied_with(
@@ -1335,6 +1442,9 @@ fn applied_with(
     mut held: u64,
     delta: List[source_tree.directory.Directory],
 ) -> Result[Made, Error] {
+    if list.is_empty(delta) {
+        return applied(tx, schema, root, take edits, limits, mut held)
+    }
     let mut work = source_tree.tree.edit(root, take edits, limits.tree) ?=> Tree
     let index = directory_index(delta)
     loop {
@@ -1384,41 +1494,545 @@ fn merged(
     }
 }
 
-fn read_path_cached(
+const GUARD_SMALL_LIMIT: u64 = 12
+
+type GuardCache: send {
+    root_id: Digest,
+    root: Option[source_tree.directory.Directory],
+    small: List[source_tree.directory.Directory],
+    large: Option[Map[Digest, source_tree.directory.Directory]],
+}
+
+fn guard_cache(root: Digest) -> GuardCache {
+    GuardCache(root_id: root, root: None, small: [], large: None)
+}
+
+fn valid_path_bytes(raw: Bytes, limits: Limits) -> bool noalloc {
+    let end = list.len(raw)
+    if end == 0 || end > limits.tree.path {
+        return false
+    }
+    let mut from = 0u64
+    for at in 0u64 .. end {
+        let b = raw[at]
+        if b == 0 {
+            return false
+        }
+        if b == b'/' {
+            let len = at - from
+            if len == 0
+                || (len == 1 && raw[from] == b'.')
+                || (len == 2 && raw[from] == b'.' && raw[from + 1] == b'.') {
+                return false
+            }
+            from = at + 1
+        }
+    }
+    let len = end - from
+    !(
+        len == 0
+            || (len == 1 && raw[from] == b'.')
+            || (len == 2 && raw[from] == b'.' && raw[from + 1] == b'.')
+    )
+}
+
+fn common_dir_prefix(a: Bytes, b: Bytes) -> u64 noalloc {
+    let end = order.min(list.len(a), list.len(b))
+    let mut slash = 0u64
+    let mut i = 0u64
+    while i < end && a[i] == b[i] {
+        if a[i] == b'/' {
+            slash = i + 1
+        }
+        i += 1
+    }
+    slash
+}
+
+fn last_slash_end(raw: Bytes) -> u64 noalloc {
+    let mut i = list.len(raw)
+    while i > 0 {
+        i -= 1
+        if raw[i] == b'/' {
+            return i + 1
+        }
+    }
+    0
+}
+
+fn edit_primary_path(edit: source_tree.tree.Change) -> View[Bytes] in edit noalloc {
+    match edit {
+        Write(path: path, ..) => path,
+        Move(from: from, ..) => from,
+    }
+}
+
+fn cache_store_non_root(
+    mut cache: GuardCache,
+    folder: Digest,
+    take node: source_tree.directory.Directory,
+) {
+    if option.is_some(cache.large) {
+        if let Some(mut large) = replace(mut cache.large, None) {
+            map.insert(mut large, folder, take node)
+            cache.large = Some(take large)
+        }
+        return
+    }
+    if list.len(cache.small) < GUARD_SMALL_LIMIT {
+        list.push(mut cache.small, take node)
+        return
+    }
+    let mut large: Map[Digest, source_tree.directory.Directory] = map.new()
+    map.reserve(mut large, GUARD_SMALL_LIMIT * 2)
+    for take existing in replace(mut cache.small, []) {
+        let id = source_tree.directory.id(existing)
+        map.insert(mut large, id, take existing)
+    }
+    map.insert(mut large, folder, take node)
+    cache.large = Some(take large)
+}
+
+fn cache_find_entry(
+    tx: store.Tx,
+    schema: Reads,
+    folder: Digest,
+    name: Bytes,
+    limits: Limits,
+    mut cache: GuardCache,
+) -> Result[Option[source_tree.directory.Entry], Error] {
+    if folder == cache.root_id {
+        if let Some(cached) = cache.root {
+            return Ok(source_tree.directory.find(cached, name))
+        }
+        let node = read_directory(tx, schema, folder, limits)?
+        let entry = source_tree.directory.find(node, name)
+        cache.root = Some(take node)
+        return Ok(entry)
+    }
+    if option.is_some(cache.large) {
+        if let Some(large) = cache.large {
+            if let Some(cached) = map.get(large, folder) {
+                return Ok(source_tree.directory.find(cached, name))
+            }
+        }
+        let node = read_directory(tx, schema, folder, limits)?
+        let entry = source_tree.directory.find(node, name)
+        cache_store_non_root(mut cache, folder, take node)
+        return Ok(entry)
+    }
+    for i in 0u64 .. list.len(cache.small) {
+        if source_tree.directory.id(cache.small[i]) == folder {
+            return Ok(source_tree.directory.find(cache.small[i], name))
+        }
+    }
+    let node = read_directory(tx, schema, folder, limits)?
+    let entry = source_tree.directory.find(node, name)
+    cache_store_non_root(mut cache, folder, take node)
+    Ok(entry)
+}
+
+fn cache_find_pair(
+    tx: store.Tx,
+    schema: Reads,
+    folder: Digest,
+    first: Bytes,
+    second: Bytes,
+    limits: Limits,
+    mut cache: GuardCache,
+) -> Result[(Option[source_tree.directory.Entry], Option[source_tree.directory.Entry]), Error] {
+    if folder == cache.root_id {
+        if let Some(cached) = cache.root {
+            return Ok((
+                source_tree.directory.find(cached, first),
+                source_tree.directory.find(cached, second),
+            ))
+        }
+        let node = read_directory(tx, schema, folder, limits)?
+        let a = source_tree.directory.find(node, first)
+        let b = source_tree.directory.find(node, second)
+        cache.root = Some(take node)
+        return Ok((a, b))
+    }
+    if option.is_some(cache.large) {
+        if let Some(large) = cache.large {
+            if let Some(cached) = map.get(large, folder) {
+                return Ok((
+                    source_tree.directory.find(cached, first),
+                    source_tree.directory.find(cached, second),
+                ))
+            }
+        }
+        let node = read_directory(tx, schema, folder, limits)?
+        let a = source_tree.directory.find(node, first)
+        let b = source_tree.directory.find(node, second)
+        cache_store_non_root(mut cache, folder, take node)
+        return Ok((a, b))
+    }
+    for i in 0u64 .. list.len(cache.small) {
+        if source_tree.directory.id(cache.small[i]) == folder {
+            let cached = view cache.small[i]
+            return Ok((
+                source_tree.directory.find(cached, first),
+                source_tree.directory.find(cached, second),
+            ))
+        }
+    }
+    let node = read_directory(tx, schema, folder, limits)?
+    let a = source_tree.directory.find(node, first)
+    let b = source_tree.directory.find(node, second)
+    cache_store_non_root(mut cache, folder, take node)
+    Ok((a, b))
+}
+
+fn walk_folder_prefix(
     tx: store.Tx,
     schema: Reads,
     root: Digest,
-    path: String,
+    raw: Bytes,
+    prefix_end: u64,
     limits: Limits,
-    mut directories: Map[Digest, source_tree.directory.Directory],
-) -> Result[Option[source_tree.directory.Entry], Error] {
-    check_path(path, limits)?
-    let raw = string.as_bytes(path)
-    let end = list.len(raw)
+    mut cache: GuardCache,
+) -> Result[Option[Digest], Error] {
     let mut folder = root
     let mut from = 0u64
-    loop {
-        let mut to = from
-        while to < end && raw[to] != b'/' {
-            to += 1
-        }
-        let node = match map.get(directories, folder) {
-            Some(cached) => clone(cached),
-            None => {
-                let node = read_directory(tx, schema, folder, limits)?
-                map.insert(mut directories, folder, clone(node))
-                node
-            },
-        }
+    while from < prefix_end {
+        let to = option.unwrap_or(std.list.find_byte(raw, from, prefix_end, b'/'), prefix_end)
         let name = list.slice(raw, from, to)
-        if to == end {
-            return Ok(source_tree.directory.find(node, name))
-        }
-        let Some(Folder(id: id, ..)) = source_tree.directory.find(node, name) else {
+        let Some(
+            Folder(id: id, ..),
+        ) = cache_find_entry(tx, schema, folder, name, limits, mut cache)? else {
             return Ok(None)
         }
         folder = id
         from = to + 1
+    }
+    Ok(Some(folder))
+}
+
+fn walk_path_cached(
+    tx: store.Tx,
+    schema: Reads,
+    start_folder: Digest,
+    raw: Bytes,
+    start: u64,
+    limits: Limits,
+    mut cache: GuardCache,
+) -> Result[Option[source_tree.directory.Entry], Error] {
+    let end = list.len(raw)
+    let mut folder = start_folder
+    let mut from = start
+    loop {
+        let to = option.unwrap_or(std.list.find_byte(raw, from, end, b'/'), end)
+        let name = list.slice(raw, from, to)
+        let found = cache_find_entry(tx, schema, folder, name, limits, mut cache)?
+        if to == end {
+            return Ok(found)
+        }
+        let Some(Folder(id: id, ..)) = found else {
+            return Ok(None)
+        }
+        folder = id
+        from = to + 1
+    }
+}
+
+fn read_path_bytes_cached(
+    tx: store.Tx,
+    schema: Reads,
+    root: Digest,
+    raw: Bytes,
+    limits: Limits,
+    mut cache: GuardCache,
+) -> Result[Option[source_tree.directory.Entry], Error] {
+    if !valid_path_bytes(raw, limits) {
+        return Error(InvalidPath(text_of(raw)))
+    }
+    walk_path_cached(tx, schema, root, raw, 0, limits, mut cache)
+}
+
+fn read_write_path_cached(
+    tx: store.Tx,
+    schema: Reads,
+    root: Digest,
+    raw: Bytes,
+    limits: Limits,
+    mut cache: GuardCache,
+    has_prev: bool,
+    prev_path: Bytes,
+    mut prev_len: u64,
+    mut prev_folder: Digest,
+    save_prev: bool,
+) -> Result[(Option[source_tree.directory.Entry], bool), Error] {
+    if !valid_path_bytes(raw, limits) {
+        return Error(InvalidPath(text_of(raw)))
+    }
+    let end = list.len(raw)
+    let parent_end = last_slash_end(raw)
+    if parent_end == 0 {
+        let entry = cache_find_entry(tx, schema, root, raw, limits, mut cache)?
+        return Ok((entry, false))
+    }
+    if has_prev
+        && prev_len == parent_end
+        && list.slice(raw, 0, parent_end) == list.slice(prev_path, 0, parent_end) {
+        let entry = cache_find_entry(
+            tx,
+            schema,
+            prev_folder,
+            list.slice(raw, parent_end, end),
+            limits,
+            mut cache,
+        )?
+        return Ok((entry, false))
+    }
+    let Some(
+        folder,
+    ) = walk_folder_prefix(tx, schema, root, raw, parent_end, limits, mut cache)? else {
+        return Ok((None, false))
+    }
+    let updated = if save_prev {
+        prev_len = parent_end
+        prev_folder = folder
+        true
+    } else {
+        false
+    }
+    let entry = cache_find_entry(
+        tx,
+        schema,
+        folder,
+        list.slice(raw, parent_end, end),
+        limits,
+        mut cache,
+    )?
+    Ok((entry, updated))
+}
+
+fn read_move_paths_cached(
+    tx: store.Tx,
+    schema: Reads,
+    root: Digest,
+    from: Bytes,
+    to: Bytes,
+    limits: Limits,
+    mut cache: GuardCache,
+    has_prev: bool,
+    prev_path: Bytes,
+    mut prev_len: u64,
+    mut prev_folder: Digest,
+    save_prev: bool,
+) -> Result[
+    (Option[source_tree.directory.Entry], Option[source_tree.directory.Entry], bool),
+    Error,
+] {
+    if !valid_path_bytes(from, limits) {
+        return Error(InvalidPath(text_of(from)))
+    }
+    let to_valid = valid_path_bytes(to, limits)
+    let shared_end = common_dir_prefix(from, to)
+    let mut updated = false
+    let shared_folder = if shared_end == 0 {
+        root
+    } else if has_prev
+        && prev_len == shared_end
+        && list.slice(from, 0, shared_end) == list.slice(prev_path, 0, shared_end) {
+        prev_folder
+    } else {
+        let Some(
+            folder,
+        ) = walk_folder_prefix(tx, schema, root, from, shared_end, limits, mut cache)? else {
+            if !to_valid {
+                return Error(InvalidPath(text_of(to)))
+            }
+            return Ok((None, None, false))
+        }
+        if save_prev {
+            prev_len = shared_end
+            prev_folder = folder
+            updated = true
+        }
+        folder
+    }
+    if to_valid {
+        let from_end = list.len(from)
+        let to_end = list.len(to)
+        if option.is_none(std.list.find_byte(from, shared_end, from_end, b'/'))
+            && option.is_none(std.list.find_byte(to, shared_end, to_end, b'/')) {
+            let (
+                source,
+                found,
+            ) = cache_find_pair(
+                tx,
+                schema,
+                shared_folder,
+                list.slice(from, shared_end, from_end),
+                list.slice(to, shared_end, to_end),
+                limits,
+                mut cache,
+            )?
+            return Ok((source, found, updated))
+        }
+        let source = walk_path_cached(
+            tx,
+            schema,
+            shared_folder,
+            from,
+            shared_end,
+            limits,
+            mut cache,
+        )?
+        let found = walk_path_cached(tx, schema, shared_folder, to, shared_end, limits, mut cache)?
+        return Ok((source, found, updated))
+    }
+    let _ = walk_path_cached(tx, schema, shared_folder, from, shared_end, limits, mut cache)?
+    Error(InvalidPath(text_of(to)))
+}
+
+fn cache_take_or_clone(
+    mut cache: GuardCache,
+    id: Digest,
+    consume: bool,
+) -> Option[source_tree.directory.Directory] {
+    if id == cache.root_id {
+        if consume {
+            return replace(mut cache.root, None)
+        }
+        return match cache.root {
+            Some(node) => Some(clone(node)),
+            None => None,
+        }
+    }
+    if option.is_some(cache.large) {
+        if consume {
+            let Some(mut large) = replace(mut cache.large, None) else {
+                return None
+            }
+            let found = map.remove(mut large, id)
+            cache.large = Some(take large)
+            return take found
+        }
+        return match cache.large {
+            Some(large) => match map.get(large, id) {
+                Some(node) => Some(clone(node)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+    for i in 0u64 .. list.len(cache.small) {
+        if source_tree.directory.id(cache.small[i]) == id {
+            if consume {
+                let last = list.len(cache.small) - 1
+                if i != last {
+                    list.swap(mut cache.small, i, last)
+                }
+                return list.pop(mut cache.small)
+            }
+            return Some(clone(cache.small[i]))
+        }
+    }
+    None
+}
+
+fn load_cached(
+    tx: store.Tx,
+    schema: Reads,
+    ids: List[Digest],
+    limits: Limits,
+    mut held: u64,
+    mut cache: GuardCache,
+    consume: bool,
+) -> Result[List[source_tree.directory.Directory], Error] {
+    let mut found: List[source_tree.directory.Directory] = list.with_capacity(list.len(ids))
+    let mut missing: List[Digest] = []
+    for id in ids {
+        if let Some(take node) = cache_take_or_clone(mut cache, id, consume) {
+            held += list.len(source_tree.directory.encoding(node))
+            check_size(HeldBytes, held, limits.tree.held)?
+            list.push(mut found, take node)
+        } else {
+            list.push(mut missing, id)
+        }
+    }
+    if !list.is_empty(missing) {
+        let loaded = load(tx, schema, missing, limits, mut held)?
+        for take node in take loaded {
+            list.push(mut found, take node)
+        }
+    }
+    Ok(take found)
+}
+
+fn applied_cached(
+    tx: store.Tx,
+    schema: Reads,
+    root: Digest,
+    take edits: List[source_tree.tree.Change],
+    limits: Limits,
+    mut held: u64,
+    mut cache: GuardCache,
+    consume: bool,
+) -> Result[Made, Error] {
+    let mut work = source_tree.tree.edit(root, take edits, limits.tree) ?=> Tree
+    loop {
+        let have = load_cached(
+            tx,
+            schema,
+            source_tree.tree.needed(work),
+            limits,
+            mut held,
+            mut cache,
+            consume,
+        )?
+        match source_tree.tree.apply(take work, have) ?=> Tree {
+            Applied(root: made, delta: take delta) => {
+                return Ok(Made(root: made, delta: take delta))
+            },
+            More(take left) => {
+                work = take left
+            },
+        }
+    }
+}
+
+fn tree_of_cached(
+    mut tx: store.Tx,
+    schema: Schema,
+    root: Digest,
+    take edits: List[source_tree.tree.Change],
+    limits: Limits,
+    mut cache: GuardCache,
+    consume: bool,
+) -> Result[Digest, Error] {
+    if list.is_empty(edits) {
+        if let Some(node) = cache.root {
+            check_size(HeldBytes, list.len(source_tree.directory.encoding(node)), limits.tree.held)?
+            return Ok(root)
+        }
+        let node = read_directory(tx, schema.access, root, limits)?
+        check_size(HeldBytes, list.len(source_tree.directory.encoding(node)), limits.tree.held)?
+        cache.root = Some(take node)
+        return Ok(root)
+    }
+    let mut held = 0u64
+    match applied_cached(
+        tx,
+        schema.access,
+        root,
+        take edits,
+        limits,
+        mut held,
+        mut cache,
+        consume,
+    ) {
+        Ok(take made) => {
+            keep_directories(mut tx, schema, made.delta)?
+            Ok(made.root)
+        },
+        Error(Tree(TooLarge(limit))) => Error(Tree(TooLarge(limit))),
+        Error(Tree(_)) => Ok(root),
+        Error(take why) => Error(take why),
     }
 }
 
@@ -1433,22 +2047,55 @@ fn wrong_guards(
     edits: List[source_tree.tree.Change],
     limits: Limits,
 ) -> Result[(Digest, Digest, List[ClashRow]), Error] {
+    let n = list.len(edits)
+    if n == 0 {
+        let node = read_directory(tx, schema.access, root, limits)?
+        check_size(HeldBytes, list.len(source_tree.directory.encoding(node)), limits.tree.held)?
+        return Ok((root, root, []))
+    }
     let mut clashes: List[ClashRow] = []
     let mut sound: List[source_tree.tree.Change] = []
-    let mut all: List[source_tree.tree.Change] = []
-    let mut directories: Map[Digest, source_tree.directory.Directory] = map.new()
-    for edit in edits {
+    let mut all: List[source_tree.tree.Change] = if n > 1 {
+        list.with_capacity(n)
+    } else {
+        []
+    }
+    let mut cache = guard_cache(root)
+    let mut folder_guard = false
+    let mut has_prev = false
+    let mut prev_idx = 0u64
+    let mut prev_len = 0u64
+    let mut prev_folder = root
+    for i in 0u64 .. n {
+        let edit = view edits[i]
+        let prev_path = edit_primary_path(edits[prev_idx])
+        let save_prev = i + 1 < n
         match edit {
             Write(path: path, old: old, next: next) => {
-                let found = read_path_cached(
+                let (
+                    found,
+                    updated,
+                ) = read_write_path_cached(
                     tx,
                     schema.access,
                     root,
-                    text_of(path),
+                    path,
                     limits,
-                    mut directories,
+                    mut cache,
+                    has_prev,
+                    prev_path,
+                    mut prev_len,
+                    mut prev_folder,
+                    save_prev,
                 )?
+                if updated {
+                    has_prev = true
+                    prev_idx = i
+                }
                 if holds(old, found) {
+                    if let Some(Folder(..)) = old {
+                        folder_guard = true
+                    }
                     list.push(mut sound, clone(edit))
                 } else {
                     list.push(mut clashes, clash_row(path, WrongGuard, old, found, placed(next)))
@@ -1456,32 +2103,39 @@ fn wrong_guards(
                 list.push(mut all, Write(path: clone(path), old: leaf_of(found), next: clone(next)))
             },
             Move(from: from, entry: entry, to: to, old: old) => {
-                let source = read_path_cached(
+                let (
+                    source,
+                    found,
+                    updated,
+                ) = read_move_paths_cached(
                     tx,
                     schema.access,
                     root,
-                    text_of(from),
+                    from,
+                    to,
                     limits,
-                    mut directories,
+                    mut cache,
+                    has_prev,
+                    prev_path,
+                    mut prev_len,
+                    mut prev_folder,
+                    save_prev,
                 )?
-                let found = read_path_cached(
-                    tx,
-                    schema.access,
-                    root,
-                    text_of(to),
-                    limits,
-                    mut directories,
-                )?
-                if source == Some(entry) && holds(old, found) {
+                if updated {
+                    has_prev = true
+                    prev_idx = i
+                }
+                let source_ok = source == Some(entry)
+                if source_ok && holds(old, found) {
                     list.push(mut sound, clone(edit))
                     list.push(mut all, clone(edit))
                     continue
                 }
-                if source != Some(entry) {
+                if !source_ok {
                     list.push(mut clashes, clash_row(from, WrongGuard, Some(entry), source, None))
                 }
                 list.push(mut clashes, clash_row(to, WrongGuard, old, found, Some(entry)))
-                if source == Some(entry) {
+                if source_ok {
                     list.push(
                         mut all,
                         Move(from: clone(from), entry, to: clone(to), old: leaf_of(found)),
@@ -1490,28 +2144,14 @@ fn wrong_guards(
             },
         }
     }
-    let draft = tree_of(mut tx, schema, root, take sound, limits)?
-    let theirs = tree_of(mut tx, schema, root, take all, limits)?
-    Ok((theirs, draft, take clashes))
-}
-
-fn tree_of(
-    mut tx: store.Tx,
-    schema: Schema,
-    root: Digest,
-    take edits: List[source_tree.tree.Change],
-    limits: Limits,
-) -> Result[Digest, Error] {
-    let mut held = 0u64
-    match applied(tx, schema.access, root, take edits, limits, mut held) {
-        Ok(take made) => {
-            keep_directories(mut tx, schema, made.delta)?
-            Ok(made.root)
-        },
-        Error(Tree(TooLarge(limit))) => Error(Tree(TooLarge(limit))),
-        Error(Tree(_)) => Ok(root),
-        Error(take why) => Error(take why),
+    if list.is_empty(clashes) && !folder_guard {
+        let built = tree_of_cached(mut tx, schema, root, take sound, limits, mut cache, true)?
+        return Ok((built, built, take clashes))
     }
+    let consume_sound = list.is_empty(all)
+    let draft = tree_of_cached(mut tx, schema, root, take sound, limits, mut cache, consume_sound)?
+    let theirs = tree_of_cached(mut tx, schema, root, take all, limits, mut cache, true)?
+    Ok((theirs, draft, take clashes))
 }
 
 // As the tree has it: no guard is one against a file or link only.
@@ -1558,6 +2198,9 @@ fn settled(
     choices: List[Choice],
     limits: Limits,
 ) -> Result[List[source_tree.tree.Change], Error] {
+    if list.is_empty(conflict.clashes) && list.is_empty(choices) {
+        return Ok([])
+    }
     let mut clashes: Map[String, u64] = map.new()
     for i in 0u64 .. list.len(conflict.clashes) {
         map.insert(mut clashes, clone(conflict.clashes[i].path), i)
@@ -1578,8 +2221,16 @@ fn settled(
         }
     }
     let mut edits: List[source_tree.tree.Change] = []
+    let mut cache = guard_cache(conflict.draft_root)
     for choice in choices {
-        let found = read_path(tx, schema, conflict.draft_root, choice.path, limits)?
+        let found = read_path_bytes_cached(
+            tx,
+            schema,
+            conflict.draft_root,
+            string.as_bytes(choice.path),
+            limits,
+            mut cache,
+        )?
         match choice.settle {
             Ours => {},
             Theirs => {
@@ -1853,23 +2504,6 @@ fn add_known(
     Ok(id)
 }
 
-// Adds an edition to the change and moves its tip there.
-fn save(
-    mut tx: store.Tx,
-    schema: Schema,
-    change: Change,
-    parents: List[EditionId],
-    base: EditionId,
-    root: Digest,
-    author: String,
-    message: String,
-) -> Result[Ref, Error] {
-    let summary = source_tree.directory.summary(
-        read_directory(tx, schema.access, root, default_limits())?,
-    )
-    save_known(mut tx, schema, change, parents, base, root, summary, author, message)
-}
-
 fn save_known(
     mut tx: store.Tx,
     schema: Schema,
@@ -2125,8 +2759,12 @@ fn entry_from(row: Option[EntryRow]) -> Option[source_tree.directory.Entry] {
 type Call: send {
     key: (String, String),
     keyed: bool,
-    fingerprint: Digest,
+    fingerprint: Option[Digest],
     answer: Option[Answer],
+}
+
+fn unkeyed_call() -> Call noalloc {
+    Call(key: ("", ""), keyed: false, fingerprint: None, answer: None)
 }
 
 fn begin_call(
@@ -2136,6 +2774,9 @@ fn begin_call(
     request_key: Option[String],
     print: Bytes,
 ) -> Result[Call, Error] {
+    if option.is_none(request_key) {
+        return Ok(unkeyed_call())
+    }
     lookup_call(tx, schema, project, request_key, std.sha256.hash(print))
 }
 
@@ -2147,24 +2788,27 @@ fn lookup_call(
     fingerprint: Digest,
 ) -> Result[Call, Error] {
     let Some(name) = request_key else {
-        return Ok(Call(key: (clone(project), ""), keyed: false, fingerprint, answer: None))
+        return Ok(unkeyed_call())
     }
     check_name(name)?
     let key = (clone(project), clone(name))
     let Some(row) = store.fetch(tx, schema.requests, key) ?=> Store else {
-        return Ok(Call(key: take key, keyed: true, fingerprint, answer: None))
+        return Ok(Call(key: take key, keyed: true, fingerprint: Some(fingerprint), answer: None))
     }
     if row.fingerprint != fingerprint {
         return Error(KeyReused(clone(name)))
     }
-    Ok(Call(key: take key, keyed: true, fingerprint, answer: Some(row.answer)))
+    Ok(Call(key: take key, keyed: true, fingerprint: Some(fingerprint), answer: Some(row.answer)))
 }
 
 fn end_call(mut tx: store.Tx, schema: Schema, call: Call, answer: Answer) -> Result[(), Error] {
     if !call.keyed {
         return Ok(())
     }
-    let row = RequestRow(fingerprint: call.fingerprint, answer)
+    let Some(fingerprint) = call.fingerprint else {
+        return Ok(())
+    }
+    let row = RequestRow(fingerprint, answer)
     Ok(store.put(mut tx, schema.requests, call.key, row) ?=> Store)
 }
 
@@ -2294,7 +2938,7 @@ fn edit_fingerprint(request: EditChange) -> Digest {
 pub opaque type PreparedEdit: send {
     origin: (u64, u64),
     request: EditChange,
-    fingerprint: Digest,
+    fingerprint: Option[Digest],
     made: Made,
     summary: source_tree.directory.Summary,
     links: List[PreparedBlob],
@@ -2318,10 +2962,15 @@ pub fn prepare_edit(
             list.push(mut links, PreparedBlob(content, data: clone(target)))
         }
     }
+    let fingerprint = if option.is_some(request.request_key) {
+        Some(edit_fingerprint(request))
+    } else {
+        None
+    }
     Ok(PreparedEdit(
         origin: identity(schema),
         request: clone(request),
-        fingerprint: edit_fingerprint(request),
+        fingerprint,
         made: take made,
         summary,
         links: take links,
@@ -2337,7 +2986,10 @@ pub fn apply_prepared_edit(
         return Error(Store(Foreign))
     }
     let req = view plan.request
-    let call = lookup_call(tx, schema, req.project, req.request_key, plan.fingerprint)?
+    let call = match plan.fingerprint {
+        Some(fingerprint) => lookup_call(tx, schema, req.project, req.request_key, fingerprint)?,
+        None => unkeyed_call(),
+    }
     if let Some(answer) = call.answer {
         return moved(answer)
     }
@@ -2373,7 +3025,10 @@ fn root_summary(
     root: Digest,
     delta: List[source_tree.directory.Directory],
 ) -> Result[source_tree.directory.Summary, Error] {
-    for node in delta {
+    let mut i = list.len(delta)
+    while i > 0 {
+        i -= 1
+        let node = view delta[i]
         if source_tree.directory.id(node) == root {
             return Ok(source_tree.directory.summary(node))
         }
