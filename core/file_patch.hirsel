@@ -1,0 +1,187 @@
+/// A single regular-file change carried across an untrusted codec boundary.
+/// Each level proves the old and new siblings without fetching a tree on Head.
+pub type FilePatch: codec + cross {
+    proof: Bytes,
+}
+
+type PathProof: codec {
+    before: List[Option[(Digest, Bytes)]],
+    after: List[(Digest, Bytes)],
+}
+
+fn names(path: String, limits: Limits) -> Result[List[Bytes], Error] {
+    check_path(path, limits)?
+    let mut parts: List[Bytes] = []
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(path, at, "/") {
+        list.push(mut parts, clone(string.as_bytes(part)))
+        at = next
+    }
+    Ok(take parts)
+}
+
+pub fn prepare_file(
+    tx: store.Tx,
+    schema: Reads,
+    root: Digest,
+    path: String,
+    file: PreparedBlob,
+) -> Result[FilePatch, Error] {
+    let limits = default_limits()
+    let parts = names(path, limits)?
+    let mut before: List[Option[(Digest, Bytes)]] = []
+    let mut old: Option[source_tree.directory.Entry] = None
+    let mut folder = Some(root)
+    let mut held = 0u64
+    for part in parts {
+        if let Some(id) = folder {
+            let node = read_directory(tx, schema, id, limits)?
+            let data = source_tree.directory.encoding(node)
+            held += list.len(data)
+            check_size(HeldBytes, held, limits.tree.held)?
+            list.push(mut before, Some((id, clone(data))))
+            old = source_tree.directory.find(node, part)
+            folder = match old {
+                Some(Folder(id: child, ..)) => Some(child),
+                _ => None,
+            }
+        } else {
+            list.push(mut before, None)
+            old = None
+        }
+    }
+    let next = file.content
+    let edits: List[
+        source_tree.tree.Change,
+    ] = [
+        Write(
+            path: clone(string.as_bytes(path)),
+            old,
+            next: File(id: next.id, size: next.size, executable: false),
+        ),
+    ]
+    let made = applied(tx, schema, root, take edits, limits, mut held)?
+    if made.root == root {
+        return Error(Failed("no file change"))
+    }
+    let mut after: List[(Digest, Bytes)] = []
+    for node in made.delta {
+        list.push(
+            mut after,
+            (source_tree.directory.id(node), clone(source_tree.directory.encoding(node))),
+        )
+    }
+    let mut proof: Bytes = []
+    std.codec.encode(std.codec.of(), mut proof, PathProof(before: take before, after: take after))
+        ?=> |_| Failed("file proof too large")
+    Ok(FilePatch(proof: take proof))
+}
+
+fn siblings(
+    node: source_tree.directory.Directory,
+    name: Bytes,
+) -> List[(Bytes, source_tree.directory.Entry)] {
+    let mut rows = source_tree.directory.entries(node)
+    for i in 0u64 .. list.len(rows) {
+        let (key, _) = view rows[i]
+        if key == name {
+            let _ = list.remove(mut rows, i)
+            break
+        }
+    }
+    take rows
+}
+
+fn verify_file(
+    root: Digest,
+    path: String,
+    file: Content,
+    patch: FilePatch,
+) -> Result[(Made, source_tree.directory.Summary), Error] {
+    let limits = default_limits()
+    let parts = names(path, limits)?
+    let codec: std.codec.Codec[PathProof] = std.codec.of()
+    let proof = std.codec.decode(codec, patch.proof) ?=> |_| Failed("invalid file proof")
+    let depth = list.len(parts)
+    if list.len(proof.before) != depth
+        || list.len(proof.after) != depth
+        || depth > limits.tree.folders {
+        return Error(Failed("invalid file proof length"))
+    }
+    let mut want: source_tree.directory.Entry = Leaf(kind: Regular, id: file.id, size: file.size)
+    let mut prior: Option[source_tree.directory.Entry] = None
+    let mut delta: List[source_tree.directory.Directory] = []
+    let mut held = 0u64
+    for i in 0u64 .. depth {
+        let at = depth - i - 1
+        let name = view parts[at]
+        let (id, encoded) = view proof.after[i]
+        held += list.len(encoded)
+        let node = decoded(id, clone(encoded), limits)?
+        if source_tree.directory.find(node, name) != Some(want) {
+            return Error(Failed("file proof names another entry"))
+        }
+        let other = siblings(node, name)
+        if let Some((old_id, data)) = proof.before[at] {
+            held += list.len(data)
+            let old = decoded(old_id, clone(data), limits)?
+            let was = source_tree.directory.find(old, name)
+            if i == 0 {
+                if let Some(Folder(..)) = was {
+                    return Error(InvalidPath(clone(path)))
+                }
+            } else if was != prior {
+                return Error(Failed("disconnected file proof"))
+            }
+            if other != siblings(old, name) {
+                return Error(Failed("file proof changed siblings"))
+            }
+            prior = Some(Folder(id: old_id, summary: source_tree.directory.summary(old)))
+        } else {
+            if prior != None || !list.is_empty(other) {
+                return Error(Failed("invalid new folder"))
+            }
+        }
+        check_size(HeldBytes, held, limits.tree.held)?
+        want = Folder(id, summary: source_tree.directory.summary(node))
+        list.push(mut delta, take node)
+    }
+    let (Some(Folder(id: was, ..)), Folder(id: next, summary: summary)) = (prior, want) else {
+        return Error(Failed("missing file proof root"))
+    }
+    if was != root || next == root {
+        return Error(Failed("wrong file proof root"))
+    }
+    Ok((Made(root: next, delta: take delta), summary))
+}
+
+pub fn apply_file(
+    mut tx: store.Tx,
+    schema: Schema,
+    project: String,
+    change: String,
+    expected: Ref,
+    path: String,
+    data: Bytes,
+    patch: FilePatch,
+    author: String,
+    message: String,
+) -> Result[Ref, Error] {
+    let current = read_change(tx, schema.access, project, change)?
+    check_ref(expected, current.tip)?
+    let file = prepare_blob(clone(data), default_limits())?
+    let (take made, summary) = verify_file(expected.root, path, file.content, patch)?
+    let _ = put_prepared_blob(mut tx, schema, file)?
+    keep_directories(mut tx, schema, made.delta)?
+    save_known(
+        mut tx,
+        schema,
+        current,
+        [expected.edition],
+        current.base,
+        made.root,
+        summary,
+        author,
+        message,
+    )
+}

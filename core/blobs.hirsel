@@ -30,6 +30,30 @@ pub fn stage_link(
     stage(mut db, schema, target)
 }
 
+pub opaque type PreparedBlob: send {
+    content: Content,
+    data: Bytes,
+}
+
+pub fn prepare_blob(take data: Bytes, limits: Limits) -> Result[PreparedBlob, Error] {
+    check_size(FileBytes, list.len(data), order.min(limits.tree.file, CONTENT_LIMIT))?
+    let content = Content(id: std.sha256.hash(data), size: list.len(data))
+    Ok(PreparedBlob(content, data: take data))
+}
+
+pub fn prepared_content(blob: PreparedBlob) -> Content {
+    blob.content
+}
+
+pub fn put_prepared_blob(
+    mut tx: store.Tx,
+    schema: Schema,
+    blob: PreparedBlob,
+) -> Result[Content, Error] {
+    attach(mut tx, schema, blob.content, blob.data)?
+    Ok(blob.content)
+}
+
 /// As `stage_blob`, in the caller's transaction. The Store refuses a transaction of more than about
 /// 16 MiB.
 pub fn put_blob(

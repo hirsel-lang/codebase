@@ -8,6 +8,7 @@ pkg_v1.Package(
         ("blobs.hirsel", "codebase"),
         ("read.hirsel", "codebase"),
         ("workflow.hirsel", "codebase"),
+        ("file_patch.hirsel", "codebase"),
         ("receipts.hirsel", "codebase"),
         ("protocol.hirsel", "codebase"),
     ],
@@ -31,7 +32,7 @@ pkg_v1.Package(
     ],
     tests: Some(Tests(
         sources: [("laws.hirsel", "codebase")],
-        grants: [Clock, Random, Tasks, Dir(".")],
+        grants: [Clock, Random, Tasks, Dir("."), Stdout],
         runs: [],
         root_limit: Some(2147483648),
     )),

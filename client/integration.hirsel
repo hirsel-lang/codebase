@@ -1,4 +1,5 @@
-pub opaque type Candidate: send {
+type Candidate: send {
+    plan: codebase.PreparedRebase,
     limits: codebase.Limits,
     request: codebase.RebaseChange,
     draft: codebase.RebaseDraft,
@@ -6,7 +7,6 @@ pub opaque type Candidate: send {
 
 type Replacement: send {
     path: String,
-    executable: bool,
     data: Bytes,
 }
 
@@ -14,16 +14,6 @@ type MergeInput: send {
     changes: List[Replacement],
     clashes: List[String],
     snapshots: String,
-}
-
-pub fn plan_merge(
-    mut tx: store.Tx,
-    s: codebase.Schema,
-    take request: codebase.RebaseChange,
-    limits: codebase.Limits,
-) -> Result[Candidate, codebase.Error] {
-    let draft = codebase.stage_rebase(mut tx, s, request, limits)?
-    Ok(Candidate(request: take request, draft: take draft, limits))
 }
 
 fn sites(
@@ -99,10 +89,7 @@ fn combine_file(
         string.join(mut positions, rows, ",")
         list.push(mut input.clashes, "{\"kind\":\"overlapping_edits\",\"sites\":[\(positions)]}")
     } else {
-        list.push(
-            mut input.changes,
-            Replacement(path: clone(clash.path), executable: k == Executable, data: take data),
-        )
+        list.push(mut input.changes, Replacement(path: clone(clash.path), data: take data))
     }
     Ok(())
 }
@@ -159,9 +146,8 @@ fn snapshots(
     let draft = view candidate.draft
     let limits = candidate.limits
     let mut input = MergeInput(changes: [], clashes: [], snapshots: "")
-    if let Some(id) = draft.conflict {
-        let conflict = codebase.read_conflict(tx, s, id)?
-        for clash in conflict.clashes {
+    if !list.is_empty(draft.clashes) {
+        for clash in draft.clashes {
             combine_file(tx, s, clash, limits, mut input)?
         }
         if !list.is_empty(input.clashes) {
@@ -199,7 +185,12 @@ fn snapshots(
                 map.insert(mut replaced, clone(change.path), ())
             }
         }
-        for diff in codebase.diff_roots(tx, s, base, root, limits)? {
+        let differences = if name == "merged" {
+            codebase.diff_rebase(tx, s, candidate.plan, limits)?
+        } else {
+            codebase.diff_roots(tx, s, base, root, limits)?
+        }
+        for diff in differences {
             let path = result.unwrap(string.from_utf8(clone(diff.path)))
             if !source_path(path) || map.contains(replaced, path) {
                 continue
@@ -250,7 +241,15 @@ fn read_lsp(
                 return Error(Failed("oversized LSP header"))
             }
             let room = 8192 - list.len(buffered)
-            receive_lsp_chunk(mut output, mut buffered, if room < 4096 { room } else { 4096 })?
+            receive_lsp_chunk(
+                mut output,
+                mut buffered,
+                if room < 4096 {
+                    room
+                } else {
+                    4096
+                },
+            )?
             continue
         }
         let header_end = marker + 4
@@ -336,24 +335,30 @@ pub type MergeReport: send {
     base: codebase.EditionId,
     target: codebase.Ref,
     original: codebase.Ref,
-    conflict: Option[codebase.ConflictId],
     status: String,
     clashes: List[String],
     analysis: String,
 }
 
 pub fn preview(
-    pin: codebase.Pin,
-    steps: u64,
-    take candidate: Candidate,
-) -> Result[Preview, codebase.Error] waits {
-    let input = codebase.inspect(
-        pin,
-        steps,
-        scoped fn(tx: store.Tx, schema: codebase.Reads) -> Result[MergeInput, codebase.Error] {
-            snapshots(tx, schema, candidate)
-        },
-    )?
+    tx: store.Tx,
+    s: codebase.Reads,
+    take request: codebase.RebaseChange,
+    limits: codebase.Limits,
+) -> Result[Preview, codebase.Error] {
+    let plan = codebase.prepare_rebase(tx, s, request, limits)?
+    let draft = codebase.rebase_draft(plan)
+    let mut candidate = Candidate(plan: take plan, draft: take draft, request: take request, limits)
+    let mut input = snapshots(tx, s, candidate)?
+    if list.is_empty(input.clashes) && !list.is_empty(input.changes) {
+        let mut files: List[Bytes] = []
+        let changes = replace(mut input.changes, [])
+        for take change in take changes {
+            let Replacement(data: take data, ..) = take change
+            list.push(mut files, take data)
+        }
+        codebase.resolve_files(tx, s, mut candidate.plan, take files, limits)?
+    }
     let status = if list.is_empty(input.clashes) {
         "pending"
     } else {
@@ -372,11 +377,6 @@ pub fn report(p: Preview) -> MergeReport {
         base: draft.base,
         target: draft.head,
         original: p.candidate.request.expected,
-        conflict: if p.status == "clean" {
-            None
-        } else {
-            draft.conflict
-        },
         status: clone(p.status),
         clashes: clone(p.input.clashes),
         analysis: clone(p.analysis),
@@ -414,73 +414,30 @@ pub fn analyze(mut p: Preview, take server: Spawned) -> Result[(), codebase.Erro
     Ok(())
 }
 
-pub opaque type StagedMerge: send {
-    candidate: Candidate,
-    choices: List[codebase.Choice],
-}
-
-pub fn stage_merge(
-    mut db: store.Db,
-    schema: codebase.Schema,
-    take p: Preview,
-) -> Result[StagedMerge, codebase.Error] waits {
-    if p.status != "clean" {
-        return Error(Failed("a clean semantic analysis is required"))
-    }
-    let limits = p.candidate.limits
-    let mut choices: List[codebase.Choice] = []
-    for change in p.input.changes {
-        let blob = codebase.stage_blob(mut db, schema, change.data, limits)?
-        list.push(
-            mut choices,
-            codebase.Choice(
-                path: clone(change.path),
-                settle: Put(File(id: blob.id, size: blob.size, executable: change.executable)),
-            ),
-        )
-    }
-    let Preview(candidate: take candidate, ..) = take p
-    Ok(StagedMerge(candidate: take candidate, choices: take choices))
-}
-
 pub fn finish_merge(
     mut tx: store.Tx,
     schema: codebase.Schema,
-    staged: StagedMerge,
+    p: Preview,
 ) -> Result[codebase.Ref, codebase.Error] {
-    let candidate = view staged.candidate
-    let req = view candidate.request
-    let limits = candidate.limits
-    let access = codebase.reads(schema)
-    let target = codebase.resolve_target(tx, access, req.project, req.target)?
-    if target != candidate.draft.head {
-        return Error(StaleRef(current: target))
+    if p.status != "clean" {
+        return Error(Failed("a clean semantic analysis is required"))
     }
-    let tip = codebase.read_change(tx, access, req.project, req.change)?.tip
-    if tip != req.expected {
-        return Error(StaleRef(current: tip))
-    }
-    if let Some(id) = candidate.draft.conflict {
-        return codebase.resolve_conflict(
-            mut tx,
-            schema,
-            codebase.ResolveConflict(
-                project: clone(req.project),
-                conflict: id,
-                choices: clone(staged.choices),
-                edits: [],
-                author: clone(req.author),
-                message: clone(req.message),
-                request_key: clone(req.request_key),
-            ),
-            limits,
-        )
-    }
-    let Rebased(next) = codebase.rebase_change(mut tx, schema, req, limits)? else {
-        return Error(Failed("conflict after clean preview"))
-    }
-    if next.root != candidate.draft.root {
-        return Error(Failed("rebase differs from preview"))
+    let Rebased(next) = codebase.apply_prepared_rebase(mut tx, schema, p.candidate.plan)? else {
+        return Error(Failed("unresolved merge after analysis"))
     }
     Ok(next)
+}
+
+pub fn record_clashes(
+    mut tx: store.Tx,
+    schema: codebase.Schema,
+    p: Preview,
+) -> Result[codebase.ConflictId, codebase.Error] {
+    if list.is_empty(p.input.clashes) {
+        return Error(Failed("no unresolved structural clashes"))
+    }
+    let Conflicted(id) = codebase.apply_prepared_rebase(mut tx, schema, p.candidate.plan)? else {
+        return Error(Failed("expected a structural conflict"))
+    }
+    Ok(id)
 }

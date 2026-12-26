@@ -2,38 +2,24 @@ fn ref_json(head: codebase.Ref) -> String {
     "{\"edition\":\(head.edition),\"generation\":\(head.generation),\"root\":\"\(std.digest.to_hex(head.root))\"}"
 }
 
-fn plan(mut db: store.Db, o: Options) -> Result[client.Candidate, codebase.Error] waits {
-    let schema = codebase.open_schema(mut db)?
-    codebase.commit(
-        mut db,
-        scoped fn(mut tx: store.Tx) -> Result[client.Candidate, codebase.Error] {
-            let request = codebase.RebaseChange(
-                project: clone(o.project),
-                change: clone(o.arg),
-                target: value(o, "--target", "main"),
-                expected: expected(tx, codebase.reads(schema), o)?,
-                author: value(o, "--author", "local"),
-                message: value(o, "--message", "integrate"),
-                request_key: None,
-            )
-            client.plan_merge(mut tx, schema, take request, codebase.default_limits())
-        },
-    )
+type MergeJob: cross {
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    host: HostExec,
+    out: Stdout,
+    project: String,
+    change: String,
+    target: String,
+    author: String,
+    message: String,
+    compiler: String,
+    edition: u64,
+    generation: u64,
 }
 
-fn apply_preview(
-    mut db: store.Db,
-    take p: client.Preview,
-) -> Result[codebase.Ref, codebase.Error] waits {
-    let schema = codebase.open_schema(mut db)?
-    let staged = client.stage_merge(mut db, schema, take p)?
-    codebase.commit(
-        mut db,
-        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
-            client.finish_merge(mut tx, schema, staged)
-        },
-    )
-}
+type MergeFailure: cross = Changed(codebase.Ref) | Refused(String)
 
 fn integrate(
     dir: Dir,
@@ -44,31 +30,102 @@ fn integrate(
     out: Stdout,
     o: Options,
 ) -> Result[u8, codebase.Error] waits {
-    let mut db = writer(dir, c, r, tasks)?
-    let planned = plan(mut db, o)
-    store.close(take db) ?=> Store
-    let candidate = planned?
-    let pin = codebase.pinned(dir, c, PIN_BYTES)?
-    let mut p = client.preview(pin, READ_STEPS, take candidate)?
+    let job = MergeJob(
+        dir,
+        clock: c,
+        random: r,
+        tasks,
+        host: h,
+        out,
+        project: clone(o.project),
+        change: clone(o.arg),
+        target: value(o, "--target", "main"),
+        author: value(o, "--author", "local"),
+        message: value(o, "--message", "integrate"),
+        compiler: value(o, "--hirsel-bin", "hirsel"),
+        edition: required(o, "--expected-edition")?,
+        generation: required(o, "--expected-gen")?,
+    )
+    let work = task.spawn_unit(tasks, bytes 1610612736, take job, merge_unit)
+    match task.join(take work) {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Error(Changed(now))) => Error(StaleRef(current: now)),
+        Ok(Error(Refused(text))) => Error(Failed(clone(text))),
+        Error(_) => Error(Failed("merge preparation stopped")),
+    }
+}
+
+fn merge_unit(take job: MergeJob) -> Result[u8, MergeFailure] waits {
+    match merge_once(job) {
+        Ok(status) => Ok(status),
+        Error(StaleRef(current: now)) => Error(Changed(now)),
+        Error(why) => Error(Refused(error_text(why))),
+    }
+}
+
+fn merge_once(job: MergeJob) -> Result[u8, codebase.Error] waits {
+    let pin = codebase.pinned(job.dir, job.clock, PIN_BYTES)?
+    let mut p = codebase.inspect(
+        pin,
+        READ_STEPS,
+        scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[client.Preview, codebase.Error] {
+            let bounded = bound bytes 536870912 {
+                bound steps 549755813888 {
+                    let ed = edition(tx, s, job.project, job.edition)?
+                    let request = codebase.RebaseChange(
+                        project: clone(job.project),
+                        change: clone(job.change),
+                        target: clone(job.target),
+                        expected: codebase.Ref(
+                            edition: ed.id,
+                            root: ed.root,
+                            generation: job.generation,
+                        ),
+                        author: clone(job.author),
+                        message: clone(job.message),
+                        request_key: None,
+                    )
+                    client.preview(tx, s, take request, codebase.default_limits())
+                }
+            }
+            let timed = bounded ?=> |_| Failed("merge exceeds byte budget")
+            (take timed) ?=> |_| OutOfTime
+        },
+    )?
     if client.needs_analysis(p) {
-        let server = start_compiler(h, value(o, "--hirsel-bin", "hirsel"), [b"lsp"])?
+        let server = start_compiler(job.host, job.compiler, [b"lsp"])?
         client.analyze(mut p, take server)?
     }
     let report = client.report(p)
     let mut tip = report.original
     let mut conflict = "null"
-    if report.status == "clean" {
-        let mut db = writer(dir, c, r, tasks)?
-        let finished = apply_preview(mut db, take p)
+    if report.status == "clean" || !list.is_empty(report.clashes) {
+        let mut db = writer(job.dir, job.clock, job.random, job.tasks)?
+        let schema = codebase.open_schema(mut db)?
+        let finished = codebase.commit(
+            mut db,
+            scoped fn(mut tx: store.Tx) -> Result[codebase.Rebase, codebase.Error] {
+                if report.status == "clean" {
+                    return Ok(Rebased(client.finish_merge(mut tx, schema, p)?))
+                }
+                Ok(Conflicted(client.record_clashes(mut tx, schema, p)?))
+            },
+        )
         store.close(take db) ?=> Store
-        tip = finished?
-    } else if let Some(id) = report.conflict {
-        conflict = "\(id)"
+        match take finished {
+            Ok(Rebased(next)) => {
+                tip = next
+            },
+            Ok(Conflicted(id)) => {
+                conflict = "\(id)"
+            },
+            Error(take why) => return Error(take why),
+        }
     }
     let mut rows = string.new()
     string.join(mut rows, report.clashes, ",")
     let result = "{\"status\":\(std.json.quote(report.status)),\"base\":\(report.base),\"target\":\(ref_json(report.target)),\"original\":\(ref_json(report.original)),\"tip\":\(ref_json(tip)),\"conflict\":\(conflict),\"clashes\":[\(rows)],\"analysis\":\(report.analysis)}"
-    stdout.write_line(out, result) ?=> |_| Failed("cannot write merge result")
+    stdout.write_line(job.out, result) ?=> |_| Failed("cannot write merge result")
     Ok(
         if report.status == "clean" {
             0

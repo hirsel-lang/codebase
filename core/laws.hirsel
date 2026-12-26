@@ -1392,3 +1392,386 @@ fn test_a_compiler_gets_what_it_asks_for(c: Clock, r: Random) -> Result[(), Erro
         },
     )
 }
+
+type Gate = core.Client[core.Client[()]]
+
+fn parallel_patch(
+    take cap: store.SharedCapture,
+    take ready: Gate,
+    take text: String,
+) -> FilePatch waits {
+    let ro = result.unwrap(store.shared_read_only(cap))
+    let snap = store.read_only_snapshot(ro)
+    assert(store.version(snap) == store.shared_version(cap))
+    let schema = result.unwrap(store.bind_read_only(ro, declare_schema))
+    let pin = pin_snapshot(
+        result.unwrap(store.read_only_reader(ro, 67108864)),
+        take snap,
+        schema.access,
+    )
+    let change = result
+        .unwrap(inspect(
+        pin,
+        STEPS,
+        scoped fn(tx: store.Tx, s: Reads) -> Result[Change, Error] {
+            read_change(tx, s, "p", "draft")
+        },
+    ))
+    let (release, wait): (core.Client[()], Inbox[()]) = result.unwrap(conn.new(1, bytes 0))
+    result.unwrap(conn.send(ready, take release))
+    result.unwrap(conn.receive(wait))
+    result
+        .unwrap(inspect(
+        pin,
+        STEPS,
+        scoped fn(tx: store.Tx, s: Reads) -> Result[FilePatch, Error] {
+            let work = bound bytes 33554432 {
+                bound steps 1000000000 {
+                    let blob = result.unwrap(prepare_blob(raw(text), default_limits()))
+                    prepare_file(tx, s, change.tip.root, "src/pkg3/module7.hirsel", blob)
+                }
+            }
+            result.unwrap(result.unwrap(take work))
+        },
+    ))
+}
+
+fn measured(
+    mut db: store.Db,
+    body: scoped[view] fn(mut store.Tx) -> Result[Ref, Error],
+) -> Result[(Ref, u64), Error] waits {
+    let Committed(done) = store.run_scoped(mut db, Some(STEPS), body) ?=> Store else {
+        fail("writer failed")
+    }
+    store.durable(mut db, done.ticket) ?=> Store
+    Ok((done.value, list.len(done.reads)))
+}
+
+fn prepare_revision(db: store.Db, s: Schema, tip: Ref) -> Result[PreparedEdit, Error] waits {
+    let request = EditChange(
+        project: "p",
+        change: "draft",
+        expected: tip,
+        edits: [change_to("src/pkg3/module7.hirsel", file("base"), file("edited"))],
+        author: "ann",
+        message: "edit",
+        request_key: Some("prepared"),
+    )
+    look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[PreparedEdit, Error] {
+            prepare_edit(tx, s.access, request, default_limits())
+        },
+    )
+}
+
+fn prepared_sequence(
+    mut db: store.Db,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(Ref, PreparedEdit), Error] waits {
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["base", "edited", "other"])?
+    let seed = branch_with(mut db, s, "seed", package_files())?
+    let base = land(mut db, s, "seed", seed)?
+    let draft = open_at(mut db, s, "draft", At(base.edition))?
+    let stale = prepare_revision(db, s, draft)?
+    let line = store.main_branch(db)
+    let cap = store.db_share(mut db, line) ?=> Store
+    let (ready, gates): (Gate, Inbox[core.Client[()]]) = result.unwrap(conn.new(2, bytes 0))
+    let first = task.spawn_unit(
+        tasks,
+        bytes 201326592,
+        store.share_capture(cap),
+        conn.client(ready),
+        "left",
+        parallel_patch,
+    )
+    let second = task.spawn_unit(
+        tasks,
+        bytes 201326592,
+        take cap,
+        take ready,
+        "right",
+        parallel_patch,
+    )
+    let Ok(take a) = conn.receive(gates) else {
+        let _ = result.unwrap(task.join(take first))
+        fail("first unit did not arrive")
+    }
+    let b = result.unwrap(conn.receive(gates))
+    result.unwrap(conn.send(a, ()))
+    result.unwrap(conn.send(b, ()))
+    let left = result.unwrap(task.join(take first))
+    let right = result.unwrap(task.join(take second))
+    assert(left.proof != right.proof)
+    let peer = open_at(mut db, s, "peer", At(base.edition))?
+    let saved = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            apply_file(
+                mut tx,
+                s,
+                "p",
+                "peer",
+                peer,
+                "src/pkg3/module7.hirsel",
+                b"left",
+                left,
+                "ann",
+                "left",
+            )
+        },
+    )?
+    let next = save_edits(mut db, s, "draft", draft, [add("src/pkg3/new.hirsel", file("other"))])?
+    assert(next.edition == saved.edition + 1)
+    let before = store.snapshot(db)
+    let Error(
+        StaleRef(current: now),
+    ) = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            apply_prepared_edit(mut tx, s, stale)
+        },
+    ) else {
+        fail("accepted stale edit")
+    }
+    assert(now == next)
+    let after = store.snapshot(db)
+    assert(store.version(before) == store.version(after))
+    let delta = store.changes(store.reader(db) ?=> Store, before, after) ?=> Store
+    assert(list.is_empty(delta.rows))
+    let retry = prepare_revision(db, s, now)?
+    let twin = open_at(mut db, s, "twin", At(now.edition))?
+    let direct = EditChange(
+        project: "p",
+        change: "twin",
+        expected: twin,
+        edits: clone(retry.request.edits),
+        author: "ann",
+        message: "edit",
+        request_key: Some("direct"),
+    )
+    let (baseline, old) = measured(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            let Saved(tip) = edit_change(mut tx, s, direct, default_limits())? else {
+                fail("stale baseline")
+            }
+            Ok(tip)
+        },
+    )?
+    let (tip, short) = measured(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            apply_prepared_edit(mut tx, s, retry)
+        },
+    )?
+    result.unwrap(stdout.write_line(out, "edit writer reads \(old) -> \(short)"))
+    assert(short < old && tip.root == baseline.root && tip.edition == baseline.edition + 1)
+    let proposal = propose(mut db, s, "draft", tip)?
+    let land_request = LandProposal(
+        project: "p",
+        proposal,
+        expected: None,
+        author: "ann",
+        message: "land",
+        request_key: Some("land"),
+    )
+    let planned = look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[PreparedLand, Error] {
+            prepare_land(tx, s.access, land_request, default_limits())
+        },
+    )?
+    let other = branch_with(mut db, s, "other", [add("README", file("other"))])?
+    let advanced = land(mut db, s, "other", other)?
+    let Error(
+        StaleRef(current: changed),
+    ) = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Landing, Error] {
+            apply_prepared_land(mut tx, s, planned)
+        },
+    ) else {
+        fail("accepted stale target")
+    }
+    assert(changed == advanced)
+    let fresh = look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[PreparedLand, Error] {
+            prepare_land(tx, s.access, land_request, default_limits())
+        },
+    )?
+    let Landed(landed) = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Landing, Error] {
+            apply_prepared_land(mut tx, s, fresh)
+        },
+    )? else {
+        fail("clean merge conflicted")
+    }
+    assert(landed.generation == advanced.generation + 1)
+    let rebasing = RebaseChange(
+        project: "p",
+        change: "draft",
+        expected: tip,
+        target: "main",
+        author: "ann",
+        message: "rebase",
+        request_key: Some("rebase"),
+    )
+    let fast = look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[PreparedRebase, Error] {
+            prepare_rebase(tx, s.access, rebasing, default_limits())
+        },
+    )?
+    let Rebased(final) = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Rebase, Error] {
+            apply_prepared_rebase(mut tx, s, fast)
+        },
+    )? else {
+        fail("fast forward conflicted")
+    }
+    assert(final.root == landed.root && final.edition == landed.edition)
+    Ok((final, take retry))
+}
+
+@test
+fn prepared_writers(tasks: Tasks, c: Clock, r: Random, out: Stdout) -> Result[(), Error] waits {
+    let (d, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 67108864)
+    let opening = store.writer_opening(Directory, 536870912, store.default_settings())
+    let mut db = store.open(tasks, d, c, r, opening) ?=> Store
+    let (tip, take plan) = prepared_sequence(mut db, tasks, out)?
+    drop(take db)
+    drop(take d)
+    let image = result.unwrap(std.sim.fs.power_cut(take disk, std.sim.world.plan(17)))
+    let (dir, reopened) = std.sim.fs.mount(tasks, c, take image, 262144, bytes 67108864)
+    let mut recovered = store.open(tasks, dir, c, r, opening) ?=> Store
+    let s = open_schema(mut recovered)?
+    let replay = commit(
+        mut recovered,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            apply_prepared_edit(mut tx, s, plan)
+        },
+    )?
+    assert(replay.edition == plan.request.expected.edition + 2 && replay.root == plan.made.root)
+    look(
+        recovered,
+        scoped fn(tx: store.Tx) -> Result[(), Error] {
+            assert(read_change(tx, s.access, "p", "draft")?.tip == tip)
+            assert(
+                read_path(tx, s.access, tip.root, "src/pkg3/module7.hirsel", default_limits())?
+                    == Some(entry(file("edited"))),
+            )
+            assert(
+                read_path(tx, s.access, tip.root, "README", default_limits())?
+                    == Some(entry(file("other"))),
+            )
+            Ok(())
+        },
+    )?
+    store.close(take recovered) ?=> Store
+    drop(take dir)
+    let _ = result.unwrap(task.join(take reopened))
+    let (original, rb, lb) = merge_reads(c, r, false)?
+    let (merged, ra, la) = merge_reads(c, r, true)?
+    result.unwrap(stdout.write_line(out, "rebase writer reads \(rb) -> \(ra), land \(lb) -> \(la)"))
+    assert(original == merged && ra < rb && la < lb)
+    Ok(())
+}
+
+fn package_files() -> List[source_tree.tree.Change] {
+    let mut files: List[source_tree.tree.Change] = []
+    for i in 0u64 .. 12 {
+        for j in 0u64 .. 12 {
+            list.push(mut files, add("src/pkg\(i)/module\(j).hirsel", file("base")))
+        }
+    }
+    take files
+}
+
+fn merge_reads(c: Clock, r: Random, prepared: bool) -> Result[(Ref, u64, u64), Error] waits {
+    let mut db = memory(c, r)?
+    let (s, _) = begin(mut db)?
+    stage_texts(mut db, s, ["base", "left", "right"])?
+    let seed = branch_with(mut db, s, "seed", package_files())?
+    let _ = land(mut db, s, "seed", seed)?
+    let draft = branch_with(
+        mut db,
+        s,
+        "draft",
+        [change_to("src/pkg3/module7.hirsel", file("base"), file("left"))],
+    )?
+    let peer = branch_with(
+        mut db,
+        s,
+        "peer",
+        [change_to("src/pkg4/module7.hirsel", file("base"), file("right"))],
+    )?
+    let _ = land(mut db, s, "peer", peer)?
+    let proposal = propose(mut db, s, "draft", draft)?
+    let rebase = RebaseChange(
+        project: "p",
+        change: "draft",
+        expected: draft,
+        target: "main",
+        author: "ann",
+        message: "rebase",
+        request_key: None,
+    )
+    let land = LandProposal(
+        project: "p",
+        proposal,
+        expected: None,
+        author: "ann",
+        message: "land",
+        request_key: None,
+    )
+    let limits = default_limits()
+    let (
+        rp,
+        lp,
+    ) = look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[(PreparedRebase, PreparedLand), Error] {
+            Ok((
+                prepare_rebase(tx, s.access, rebase, limits)?,
+                prepare_land(tx, s.access, land, limits)?,
+            ))
+        },
+    )?
+    let (tip, rebased) = measured(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            let result = if prepared {
+                apply_prepared_rebase(mut tx, s, rp)?
+            } else {
+                rebase_change(mut tx, s, rebase, limits)?
+            }
+            let Rebased(now) = result else {
+                fail("unexpected rebase conflict")
+            }
+            Ok(now)
+        },
+    )?
+    let (head, landed) = measured(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            let result = if prepared {
+                apply_prepared_land(mut tx, s, lp)?
+            } else {
+                land_proposal(mut tx, s, land, limits)?
+            }
+            let Landed(now) = result else {
+                fail("unexpected land conflict")
+            }
+            Ok(now)
+        },
+    )?
+    assert(head.root == tip.root)
+    store.close(take db) ?=> Store
+    Ok((head, rebased, landed))
+}

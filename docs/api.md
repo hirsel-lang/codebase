@@ -42,7 +42,7 @@ pub type ReceiptId = u64
 
 /// Where a target or a change stands. Each update adds 1 to the generation, also one that goes back
 /// to an earlier root, so a Ref read before an update never equals one read after it.
-pub type Ref: codec + key + shareable + send {
+pub type Ref: codec + key + shareable + cross {
     edition: EditionId,
     root: Digest,
     generation: u64,
@@ -455,7 +455,7 @@ pub type Change: codec + shareable + send {
 }
 
 /// A change's edition put forward for a target.
-pub type Proposal: codec + shareable + send {
+pub type Proposal: codec + key + shareable + send {
     id: ProposalId,
     project: String,
     change: String,
@@ -475,7 +475,7 @@ pub type Proposal: codec + shareable + send {
     conflict: Option[ConflictId],
 }
 
-pub type ProposalState: codec + shareable + send =
+pub type ProposalState: codec + key + shareable + send =
     Open
     /// The target as the landing left it.
     | Landed(Ref)
@@ -484,7 +484,7 @@ pub type ProposalState: codec + shareable + send =
 
 pub type Verdict: codec + key + shareable + send = Approve | Reject | Comment
 
-pub type Review: codec + shareable + send {
+pub type Review: codec + key + shareable + send {
     reviewer: String,
     verdict: Verdict,
     note: String,
@@ -551,7 +551,7 @@ pub type RebaseDraft: send {
     base: EditionId,
     head: Ref,
     root: Digest,
-    conflict: Option[ConflictId],
+    clashes: List[Clash],
 }
 
 pub type CreateProject: send {
@@ -739,14 +739,16 @@ pub fn land_proposal(
     limits: Limits,
 ) -> Result[Landing, Error]
 
-/// Materialize the structural merge and any clashes without advancing either ref. After
-/// analysis, check both refs in the transaction that resolves the clash or rebases the tip.
-pub fn stage_rebase(
-    mut tx: store.Tx,
-    schema: Schema,
-    request: RebaseChange,
-    limits: Limits,
-) -> Result[RebaseDraft, Error]
+/// Prepare against one pinned snapshot. Inspect the result with rebase_draft and diff_rebase.
+/// resolve_files takes merged bytes in clash order before the guarded write.
+pub fn prepare_rebase(tx: store.Tx, schema: Reads, request: RebaseChange, limits: Limits) -> Result[PreparedRebase, Error]
+pub fn apply_prepared_rebase(mut tx: store.Tx, schema: Schema, plan: PreparedRebase) -> Result[Rebase, Error]
+pub fn prepare_land(tx: store.Tx, schema: Reads, request: LandProposal, limits: Limits) -> Result[PreparedLand, Error]
+pub fn apply_prepared_land(mut tx: store.Tx, schema: Schema, plan: PreparedLand) -> Result[Landing, Error]
+pub fn prepare_edit(tx: store.Tx, schema: Reads, request: EditChange, limits: Limits) -> Result[PreparedEdit, Error]
+pub fn apply_prepared_edit(mut tx: store.Tx, schema: Schema, plan: PreparedEdit) -> Result[Ref, Error]
+pub fn prepare_blob(take data: Bytes, limits: Limits) -> Result[PreparedBlob, Error]
+pub fn put_prepared_blob(mut tx: store.Tx, schema: Schema, blob: PreparedBlob) -> Result[Content, Error]
 
 /// Brings a target's head into a change. The tip stays if the head already led to it, or if the two
 /// conflict, which keeps a `MergeConflict`.

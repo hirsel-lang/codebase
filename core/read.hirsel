@@ -214,12 +214,24 @@ pub fn diff_roots(
     right_root: Digest,
     limits: Limits,
 ) -> Result[List[source_tree.tree.Difference], Error] {
+    diff_with(tx, schema, left_root, right_root, limits, [])
+}
+
+fn diff_with(
+    tx: store.Tx,
+    schema: Reads,
+    left_root: Digest,
+    right_root: Digest,
+    limits: Limits,
+    delta: List[source_tree.directory.Directory],
+) -> Result[List[source_tree.tree.Difference], Error] {
     let mut held = 0u64
     let mut found: List[source_tree.tree.Difference] = []
+    let index = directory_index(delta)
     let mut work = source_tree.tree.compare(left_root, right_root, limits.tree)
     loop {
         let wanted = source_tree.tree.needed_to_diff(work)
-        let have = load(tx, schema, wanted, limits, mut held)?
+        let have = load_with(tx, schema, wanted, limits, mut held, delta, index)?
         let (take rows, take left) = source_tree.tree.diff(take work, have) ?=> Tree
         for take row in take rows {
             list.push(mut found, take row)
@@ -474,4 +486,43 @@ fn common_ancestor(
         }
     }
     Error(TooLarge(what: History, size: HISTORY_LIMIT + 1, limit: HISTORY_LIMIT))
+}
+
+fn directory_index(delta: List[source_tree.directory.Directory]) -> Map[Digest, u64] {
+    let mut index: Map[Digest, u64] = map.new()
+    for i in 0u64 .. list.len(delta) {
+        map.insert(mut index, source_tree.directory.id(delta[i]), i)
+    }
+    take index
+}
+
+fn load_with(
+    tx: store.Tx,
+    schema: Reads,
+    ids: List[Digest],
+    limits: Limits,
+    mut held: u64,
+    delta: List[source_tree.directory.Directory],
+    index: Map[Digest, u64],
+) -> Result[List[source_tree.directory.Directory], Error] {
+    if list.is_empty(delta) {
+        return load(tx, schema, ids, limits, mut held)
+    }
+    let mut found: List[source_tree.directory.Directory] = []
+    let mut missing: List[Digest] = []
+    for id in ids {
+        if let Some(i) = map.get(index, id) {
+            let node = view delta[i]
+            held += list.len(source_tree.directory.encoding(node))
+            check_size(HeldBytes, held, limits.tree.held)?
+            list.push(mut found, clone(node))
+        } else {
+            list.push(mut missing, id)
+        }
+    }
+    let result_of_load = load(tx, schema, missing, limits, mut held)?
+    for take node in take result_of_load {
+        list.push(mut found, take node)
+    }
+    Ok(take found)
 }

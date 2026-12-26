@@ -14,7 +14,7 @@ pub type Change: codec + shareable + send {
 }
 
 /// A change's edition put forward for a target.
-pub type Proposal: codec + shareable + send {
+pub type Proposal: codec + key + shareable + send {
     id: ProposalId,
     project: String,
     change: String,
@@ -34,7 +34,7 @@ pub type Proposal: codec + shareable + send {
     conflict: Option[ConflictId],
 }
 
-pub type ProposalState: codec + shareable + send =
+pub type ProposalState: codec + key + shareable + send =
     Open
     /// The target as the landing left it.
     | Landed(Ref)
@@ -43,7 +43,7 @@ pub type ProposalState: codec + shareable + send =
 
 pub type Verdict: codec + key + shareable + send = Approve | Reject | Comment
 
-pub type Review: codec + shareable + send {
+pub type Review: codec + key + shareable + send {
     reviewer: String,
     verdict: Verdict,
     note: String,
@@ -450,13 +450,13 @@ pub fn edit_change(
     request: EditChange,
     limits: Limits,
 ) -> Result[Saved, Error] {
-    let mut print = printed("edit_change")
-    print_text(mut print, request.change)
-    print_ref(mut print, request.expected)
-    print_edits(mut print, request.edits)
-    print_text(mut print, request.author)
-    print_text(mut print, request.message)
-    let call = begin_call(tx, schema, request.project, request.request_key, print)?
+    let call = lookup_call(
+        tx,
+        schema,
+        request.project,
+        request.request_key,
+        edit_fingerprint(request),
+    )?
     if let Some(answer) = call.answer {
         return match answer {
             Moved(tip) => Ok(Saved(tip)),
@@ -626,6 +626,15 @@ pub fn land_proposal(
     request: LandProposal,
     limits: Limits,
 ) -> Result[Landing, Error] {
+    let call = land_call(tx, schema, request)?
+    if let Some(answer) = call.answer {
+        return landing_answer(answer)
+    }
+    let plan = prepare_land(tx, schema.access, request, limits)?
+    install_land(mut tx, schema, plan, call)
+}
+
+fn land_call(tx: store.Tx, schema: Schema, request: LandProposal) -> Result[Call, Error] {
     let mut print = printed("land_proposal")
     print_number(mut print, request.proposal)
     match request.expected {
@@ -637,16 +646,34 @@ pub fn land_proposal(
     }
     print_text(mut print, request.author)
     print_text(mut print, request.message)
-    let call = begin_call(tx, schema, request.project, request.request_key, print)?
-    if let Some(answer) = call.answer {
-        return match answer {
-            Moved(head) => Ok(Landed(head)),
-            Clashed(conflict) => Ok(Conflicted(conflict)),
-            Numbered(_) => fail("a kept answer is of another operation"),
-        }
+    begin_call(tx, schema, request.project, request.request_key, print)
+}
+
+fn landing_answer(answer: Answer) -> Result[Landing, Error] {
+    match answer {
+        Moved(head) => Ok(Landed(head)),
+        Clashed(conflict) => Ok(Conflicted(conflict)),
+        Numbered(_) => fail("a kept answer is of another operation"),
     }
-    let mut proposal = open_proposal(tx, schema.access, request.project, request.proposal)?
-    let target = target_row(tx, schema.access, request.project, proposal.target)?
+}
+
+pub opaque type PreparedLand: send {
+    origin: (u64, u64),
+    request: LandProposal,
+    proposal: Proposal,
+    target: TargetRow,
+    base_root: Digest,
+    merge: Option[(Joined, source_tree.directory.Summary)],
+}
+
+pub fn prepare_land(
+    tx: store.Tx,
+    schema: Reads,
+    request: LandProposal,
+    limits: Limits,
+) -> Result[PreparedLand, Error] {
+    let proposal = open_proposal(tx, schema, request.project, request.proposal)?
+    let target = target_row(tx, schema, request.project, proposal.target)?
     let head = target.head
     if let Some(expected) = request.expected {
         check_ref(expected, head)?
@@ -654,13 +681,63 @@ pub fn land_proposal(
     if proposal.observed.generation < target.reverted {
         return Error(ObsoleteProposal(proposal.id))
     }
-    let base = shared_base(tx, schema.access, head.edition, proposal.edition)?
+    let base = shared_base(tx, schema, head.edition, proposal.edition)?
     if base == proposal.edition {
         return Error(NothingToLand(proposal.edition))
     }
-    let (edition, root) = if base == head.edition {
-        (proposal.edition, proposal.root)
-    } else {
+    let mut base_root = head.root
+    let mut merge: Option[(Joined, source_tree.directory.Summary)] = None
+    if base != head.edition {
+        let mut held = 0u64
+        base_root = read_edition(tx, schema, base)?.root
+        let joined = merged(tx, schema, base_root, head.root, proposal.root, limits, mut held)?
+        let summary = root_summary(tx, schema, joined.root, joined.delta)?
+        merge = Some((take joined, summary))
+    }
+    Ok(PreparedLand(
+        origin: identity(schema),
+        request: clone(request),
+        proposal: take proposal,
+        target,
+        base_root,
+        merge: take merge,
+    ))
+}
+
+pub fn apply_prepared_land(
+    mut tx: store.Tx,
+    schema: Schema,
+    plan: PreparedLand,
+) -> Result[Landing, Error] {
+    if plan.origin != identity(schema.access) {
+        return Error(Store(Foreign))
+    }
+    let request = view plan.request
+    let call = land_call(tx, schema, request)?
+    if let Some(answer) = call.answer {
+        return landing_answer(answer)
+    }
+    let proposal = open_proposal(tx, schema.access, request.project, request.proposal)?
+    let target = target_row(tx, schema.access, request.project, proposal.target)?
+    check_ref(plan.target.head, target.head)?
+    if proposal != plan.proposal || target.reverted != plan.target.reverted {
+        return Error(StaleRef(current: target.head))
+    }
+    install_land(mut tx, schema, plan, call)
+}
+
+fn install_land(
+    mut tx: store.Tx,
+    schema: Schema,
+    plan: PreparedLand,
+    call: Call,
+) -> Result[Landing, Error] {
+    let request = view plan.request
+    let mut proposal = clone(plan.proposal)
+    let target = plan.target
+    let head = target.head
+    let base_root = plan.base_root
+    let (edition, root) = if let Some((joined, summary)) = plan.merge {
         if let Some(id) = proposal.conflict {
             let known = conflict_row(tx, schema.access, request.project, id)?
             if known.ours == head && option.is_none(known.resolved) {
@@ -668,17 +745,6 @@ pub fn land_proposal(
                 return Ok(Conflicted(id))
             }
         }
-        let mut held = 0u64
-        let base_root = read_edition(tx, schema.access, base)?.root
-        let joined = merged(
-            tx,
-            schema.access,
-            base_root,
-            head.root,
-            proposal.root,
-            limits,
-            mut held,
-        )?
         keep_directories(mut tx, schema, joined.delta)?
         if !list.is_empty(joined.conflicts) {
             let id = add_conflict(
@@ -707,7 +773,7 @@ pub fn land_proposal(
             end_call(mut tx, schema, call, Clashed(id))?
             return Ok(Conflicted(id))
         }
-        let edition = add_edition(
+        let edition = add_known(
             mut tx,
             schema,
             request.project,
@@ -715,10 +781,13 @@ pub fn land_proposal(
             [head.edition, proposal.edition],
             None,
             joined.root,
+            summary,
             request.author,
             request.message,
         )?
         (edition, joined.root)
+    } else {
+        (proposal.edition, proposal.root)
     }
     let next = Ref(edition, root, generation: head.generation + 1)
     put_target(mut tx, schema, request.project, proposal.target, next, target.reverted)?
@@ -736,87 +805,233 @@ pub fn rebase_change(
     request: RebaseChange,
     limits: Limits,
 ) -> Result[Rebase, Error] {
+    let call = rebase_call(tx, schema, request, [])?
+    if let Some(answer) = call.answer {
+        return rebase_answer(answer)
+    }
+    let plan = prepare_rebase(tx, schema.access, request, limits)?
+    install_rebase(mut tx, schema, plan, call)
+}
+
+fn rebase_call(
+    tx: store.Tx,
+    schema: Schema,
+    request: RebaseChange,
+    blobs: List[PreparedBlob],
+) -> Result[Call, Error] {
     let mut print = printed("rebase_change")
     print_text(mut print, request.change)
     print_ref(mut print, request.expected)
     print_text(mut print, request.target)
     print_text(mut print, request.author)
     print_text(mut print, request.message)
-    let call = begin_call(tx, schema, request.project, request.request_key, print)?
-    if let Some(answer) = call.answer {
-        return match answer {
-            Moved(tip) => Ok(Rebased(tip)),
-            Clashed(conflict) => Ok(Conflicted(conflict)),
-            Numbered(_) => fail("a kept answer is of another operation"),
-        }
+    for blob in blobs {
+        print_digest(mut print, blob.content.id)
     }
-    let draft = stage_rebase(mut tx, schema, request, limits)?
-    if let Some(id) = draft.conflict {
-        end_call(mut tx, schema, call, Clashed(id))?
-        return Ok(Conflicted(id))
+    begin_call(tx, schema, request.project, request.request_key, print)
+}
+
+fn rebase_answer(answer: Answer) -> Result[Rebase, Error] {
+    match answer {
+        Moved(tip) => Ok(Rebased(tip)),
+        Clashed(conflict) => Ok(Conflicted(conflict)),
+        Numbered(_) => fail("a kept answer is of another operation"),
     }
-    let head = draft.head
-    let tip = request.expected
-    let next = if draft.base == head.edition {
-        tip
-    } else {
-        let change = read_change(tx, schema.access, request.project, request.change)?
-        if draft.base == tip.edition {
-            let advanced = Ref(
-                edition: head.edition,
-                root: head.root,
-                generation: tip.generation + 1,
-            )
-            put_tip(mut tx, schema, change, advanced, head.edition)?
-            advanced
-        } else {
-            save(
-                mut tx,
-                schema,
-                change,
-                [head.edition, tip.edition],
-                head.edition,
-                draft.root,
-                request.author,
-                request.message,
-            )?
-        }
-    }
-    end_call(mut tx, schema, call, Moved(next))?
-    Ok(Rebased(next))
+}
+
+pub opaque type PreparedRebase: send {
+    origin: (u64, u64),
+    request: RebaseChange,
+    head: Ref,
+    base: EditionId,
+    base_root: Digest,
+    joined: Joined,
+    summary: Option[source_tree.directory.Summary],
+    blobs: List[PreparedBlob],
 }
 
 pub type RebaseDraft: send {
     base: EditionId,
     head: Ref,
     root: Digest,
-    conflict: Option[ConflictId],
+    clashes: List[Clash],
 }
 
-/// Materialize the structural merge and any clashes without advancing either ref. After
-/// analysis, check both refs in the transaction that resolves the clash or rebases the tip.
-pub fn stage_rebase(
-    mut tx: store.Tx,
-    schema: Schema,
+pub fn rebase_draft(plan: PreparedRebase) -> RebaseDraft {
+    let mut clashes: List[Clash] = []
+    for c in plan.joined.conflicts {
+        list.push(
+            mut clashes,
+            Clash(
+                path: text_of(c.path),
+                why: match c.why {
+                    BothChanged => BothChanged,
+                    FileAgainstFolder => FileAgainstFolder,
+                },
+                base: c.base,
+                ours: c.ours,
+                theirs: c.theirs,
+            ),
+        )
+    }
+    RebaseDraft(base: plan.base, head: plan.head, root: plan.joined.root, clashes: take clashes)
+}
+
+pub fn diff_rebase(
+    tx: store.Tx,
+    schema: Reads,
+    plan: PreparedRebase,
+    limits: Limits,
+) -> Result[List[source_tree.tree.Difference], Error] {
+    diff_with(tx, schema, plan.base_root, plan.joined.root, limits, plan.joined.delta)
+}
+
+pub fn prepare_rebase(
+    tx: store.Tx,
+    schema: Reads,
     request: RebaseChange,
     limits: Limits,
-) -> Result[RebaseDraft, Error] {
-    let change = read_change(tx, schema.access, request.project, request.change)?
+) -> Result[PreparedRebase, Error] {
+    let change = read_change(tx, schema, request.project, request.change)?
     let tip = change.tip
     check_ref(request.expected, tip)?
-    let head = resolve_target(tx, schema.access, request.project, request.target)?
-    let base = shared_base(tx, schema.access, head.edition, tip.edition)?
-    if base == head.edition || base == tip.edition {
-        let root = if base == head.edition {
-            tip.root
-        } else {
-            head.root
+    let head = resolve_target(tx, schema, request.project, request.target)?
+    let base = shared_base(tx, schema, head.edition, tip.edition)?
+    let mut held = 0u64
+    let base_root = if base == head.edition {
+        head.root
+    } else if base == tip.edition {
+        tip.root
+    } else {
+        read_edition(tx, schema, base)?.root
+    }
+    let joined = if base == head.edition || base == tip.edition {
+        Joined(
+            root: if base == head.edition {
+                tip.root
+            } else {
+                head.root
+            },
+            delta: [],
+            conflicts: [],
+        )
+    } else {
+        merged(tx, schema, base_root, head.root, tip.root, limits, mut held)?
+    }
+    let summary = if base == head.edition || base == tip.edition {
+        None
+    } else {
+        Some(root_summary(tx, schema, joined.root, joined.delta)?)
+    }
+    Ok(PreparedRebase(
+        origin: identity(schema),
+        request: clone(request),
+        head,
+        base,
+        base_root,
+        joined: take joined,
+        summary,
+        blobs: [],
+    ))
+}
+
+/// Replace each contested regular file in draft order with the caller's line merge.
+pub fn resolve_files(
+    tx: store.Tx,
+    schema: Reads,
+    mut plan: PreparedRebase,
+    take files: List[Bytes],
+    limits: Limits,
+) -> Result[(), Error] {
+    if list.len(plan.joined.conflicts) != list.len(files) || list.is_empty(files) {
+        return Error(Failed("expected one replacement per clash"))
+    }
+    let mut blobs: List[PreparedBlob] = []
+    let mut edits: List[source_tree.tree.Change] = []
+    for take data in take files {
+        let c = view plan.joined.conflicts[list.len(blobs)]
+        let Some(Leaf(kind: kind, ..)) = c.ours else {
+            return Error(Unresolved(path: text_of(c.path)))
         }
-        return Ok(RebaseDraft(base, head, root, conflict: None))
+        if kind == Link {
+            return Error(Unresolved(path: text_of(c.path)))
+        }
+        let blob = prepare_blob(take data, limits)?
+        list.push(
+            mut edits,
+            Write(
+                path: clone(c.path),
+                old: c.ours,
+                next: File(
+                    id: blob.content.id,
+                    size: blob.content.size,
+                    executable: kind == Executable,
+                ),
+            ),
+        )
+        list.push(mut blobs, take blob)
     }
     let mut held = 0u64
-    let base_root = read_edition(tx, schema.access, base)?.root
-    let joined = merged(tx, schema.access, base_root, head.root, tip.root, limits, mut held)?
+    let made = applied_with(
+        tx,
+        schema,
+        plan.joined.root,
+        take edits,
+        limits,
+        mut held,
+        plan.joined.delta,
+    )?
+    let summary = if made.root == plan.joined.root {
+        plan.summary
+    } else {
+        Some(root_summary(tx, schema, made.root, made.delta)?)
+    }
+    let Made(root: root, delta: take delta) = take made
+    for take node in take delta {
+        list.push(mut plan.joined.delta, take node)
+    }
+    plan.joined.root = root
+    plan.joined.conflicts = []
+    plan.summary = summary
+    plan.blobs = take blobs
+    Ok(())
+}
+
+pub fn apply_prepared_rebase(
+    mut tx: store.Tx,
+    schema: Schema,
+    plan: PreparedRebase,
+) -> Result[Rebase, Error] {
+    if plan.origin != identity(schema.access) {
+        return Error(Store(Foreign))
+    }
+    let request = view plan.request
+    let call = rebase_call(tx, schema, request, plan.blobs)?
+    if let Some(answer) = call.answer {
+        return rebase_answer(answer)
+    }
+    check_ref(
+        request.expected,
+        read_change(tx, schema.access, request.project, request.change)?.tip,
+    )?
+    check_ref(plan.head, resolve_target(tx, schema.access, request.project, request.target)?)?
+    install_rebase(mut tx, schema, plan, call)
+}
+
+fn install_rebase(
+    mut tx: store.Tx,
+    schema: Schema,
+    draft: PreparedRebase,
+    call: Call,
+) -> Result[Rebase, Error] {
+    let request = view draft.request
+    let joined = view draft.joined
+    let head = draft.head
+    let tip = request.expected
+    let base_root = draft.base_root
+    for blob in draft.blobs {
+        let _ = put_prepared_blob(mut tx, schema, blob)?
+    }
     keep_directories(mut tx, schema, joined.delta)?
     if !list.is_empty(joined.conflicts) {
         let id = add_conflict(
@@ -840,9 +1055,37 @@ pub fn stage_rebase(
                 resolved: None,
             ),
         )?
-        return Ok(RebaseDraft(base, head, root: joined.root, conflict: Some(id)))
+        end_call(mut tx, schema, call, Clashed(id))?
+        return Ok(Conflicted(id))
     }
-    Ok(RebaseDraft(base, head, root: joined.root, conflict: None))
+    let next = if draft.base == head.edition {
+        tip
+    } else {
+        let change = read_change(tx, schema.access, request.project, request.change)?
+        if draft.base == tip.edition {
+            let advanced = Ref(
+                edition: head.edition,
+                root: head.root,
+                generation: tip.generation + 1,
+            )
+            put_tip(mut tx, schema, change, advanced, head.edition)?
+            advanced
+        } else {
+            save_known(
+                mut tx,
+                schema,
+                change,
+                [head.edition, tip.edition],
+                head.edition,
+                joined.root,
+                option.unwrap(draft.summary),
+                request.author,
+                request.message,
+            )?
+        }
+    }
+    end_call(mut tx, schema, call, Moved(next))?
+    Ok(Rebased(next))
 }
 
 /// Settles every clash of a conflict and saves the result as a new edition of its change, to be
@@ -1026,9 +1269,30 @@ fn applied(
     limits: Limits,
     mut held: u64,
 ) -> Result[Made, Error] {
+    applied_with(tx, schema, root, take edits, limits, mut held, [])
+}
+
+fn applied_with(
+    tx: store.Tx,
+    schema: Reads,
+    root: Digest,
+    take edits: List[source_tree.tree.Change],
+    limits: Limits,
+    mut held: u64,
+    delta: List[source_tree.directory.Directory],
+) -> Result[Made, Error] {
     let mut work = source_tree.tree.edit(root, take edits, limits.tree) ?=> Tree
+    let index = directory_index(delta)
     loop {
-        let have = load(tx, schema, source_tree.tree.needed(work), limits, mut held)?
+        let have = load_with(
+            tx,
+            schema,
+            source_tree.tree.needed(work),
+            limits,
+            mut held,
+            delta,
+            index,
+        )?
         match source_tree.tree.apply(take work, have) ?=> Tree {
             Applied(root: made, delta: take delta) => {
                 return Ok(Made(root: made, delta: take delta))
@@ -1497,11 +1761,26 @@ fn add_edition(
     author: String,
     message: String,
 ) -> Result[EditionId, Error] {
+    let summary = source_tree.directory.summary(
+        read_directory(tx, schema.access, root, default_limits())?,
+    )
+    add_known(mut tx, schema, project, change, parents, base, root, summary, author, message)
+}
+
+fn add_known(
+    mut tx: store.Tx,
+    schema: Schema,
+    project: String,
+    change: Option[String],
+    parents: List[EditionId],
+    base: Option[EditionId],
+    root: Digest,
+    summary: source_tree.directory.Summary,
+    author: String,
+    message: String,
+) -> Result[EditionId, Error] {
     check_text(author)?
     check_text(message)?
-    let data = read_directory_bytes(tx, schema.access, root)?
-    let node = decoded(root, take data, default_limits())?
-    let summary = source_tree.directory.summary(node)
     let id = next_number(mut tx, schema.last_edition)?
     let row = EditionRow(
         project: clone(project),
@@ -1531,7 +1810,24 @@ fn save(
     author: String,
     message: String,
 ) -> Result[Ref, Error] {
-    let edition = add_edition(
+    let summary = source_tree.directory.summary(
+        read_directory(tx, schema.access, root, default_limits())?,
+    )
+    save_known(mut tx, schema, change, parents, base, root, summary, author, message)
+}
+
+fn save_known(
+    mut tx: store.Tx,
+    schema: Schema,
+    change: Change,
+    parents: List[EditionId],
+    base: EditionId,
+    root: Digest,
+    summary: source_tree.directory.Summary,
+    author: String,
+    message: String,
+) -> Result[Ref, Error] {
+    let edition = add_known(
         mut tx,
         schema,
         change.project,
@@ -1539,6 +1835,7 @@ fn save(
         parents,
         Some(base),
         root,
+        summary,
         author,
         message,
     )?
@@ -1778,7 +2075,16 @@ fn begin_call(
     request_key: Option[String],
     print: Bytes,
 ) -> Result[Call, Error] {
-    let fingerprint = std.sha256.hash(print)
+    lookup_call(tx, schema, project, request_key, std.sha256.hash(print))
+}
+
+fn lookup_call(
+    tx: store.Tx,
+    schema: Schema,
+    project: String,
+    request_key: Option[String],
+    fingerprint: Digest,
+) -> Result[Call, Error] {
     let Some(name) = request_key else {
         return Ok(Call(key: (clone(project), ""), keyed: false, fingerprint, answer: None))
     }
@@ -1912,4 +2218,109 @@ fn print_edits(mut print: Bytes, edits: List[source_tree.tree.Change]) {
             },
         }
     }
+}
+
+fn edit_fingerprint(request: EditChange) -> Digest {
+    let mut print = printed("edit_change")
+    print_text(mut print, request.change)
+    print_ref(mut print, request.expected)
+    print_edits(mut print, request.edits)
+    print_text(mut print, request.author)
+    print_text(mut print, request.message)
+    std.sha256.hash(print)
+}
+
+pub opaque type PreparedEdit: send {
+    origin: (u64, u64),
+    request: EditChange,
+    fingerprint: Digest,
+    made: Made,
+    summary: source_tree.directory.Summary,
+    links: List[PreparedBlob],
+}
+
+pub fn prepare_edit(
+    tx: store.Tx,
+    schema: Reads,
+    request: EditChange,
+    limits: Limits,
+) -> Result[PreparedEdit, Error] {
+    let change = read_change(tx, schema, request.project, request.change)?
+    check_ref(request.expected, change.tip)?
+    let mut held = 0u64
+    let made = applied(tx, schema, change.tip.root, clone(request.edits), limits, mut held)?
+    let summary = root_summary(tx, schema, made.root, made.delta)?
+    let mut links: List[PreparedBlob] = []
+    for edit in request.edits {
+        if let Write(next: Link(target: target), ..) = edit {
+            let content = Content(id: std.sha256.hash(target), size: list.len(target))
+            list.push(mut links, PreparedBlob(content, data: clone(target)))
+        }
+    }
+    Ok(PreparedEdit(
+        origin: identity(schema),
+        request: clone(request),
+        fingerprint: edit_fingerprint(request),
+        made: take made,
+        summary,
+        links: take links,
+    ))
+}
+
+pub fn apply_prepared_edit(
+    mut tx: store.Tx,
+    schema: Schema,
+    plan: PreparedEdit,
+) -> Result[Ref, Error] {
+    if plan.origin != identity(schema.access) {
+        return Error(Store(Foreign))
+    }
+    let req = view plan.request
+    let call = lookup_call(tx, schema, req.project, req.request_key, plan.fingerprint)?
+    if let Some(answer) = call.answer {
+        return moved(answer)
+    }
+    let change = read_change(tx, schema.access, req.project, req.change)?
+    check_ref(req.expected, change.tip)?
+    check_contents(tx, schema.access, req.edits)?
+    for link in plan.links {
+        let _ = put_prepared_blob(mut tx, schema, link)?
+    }
+    keep_directories(mut tx, schema, plan.made.delta)?
+    let tip = if plan.made.root == change.tip.root {
+        change.tip
+    } else {
+        save_known(
+            mut tx,
+            schema,
+            change,
+            [change.tip.edition],
+            change.base,
+            plan.made.root,
+            plan.summary,
+            req.author,
+            req.message,
+        )?
+    }
+    end_call(mut tx, schema, call, Moved(tip))?
+    Ok(tip)
+}
+
+fn root_summary(
+    tx: store.Tx,
+    s: Reads,
+    root: Digest,
+    delta: List[source_tree.directory.Directory],
+) -> Result[source_tree.directory.Summary, Error] {
+    for node in delta {
+        if source_tree.directory.id(node) == root {
+            return Ok(source_tree.directory.summary(node))
+        }
+    }
+    Ok(source_tree.directory.summary(read_directory(tx, s, root, default_limits())?))
+}
+
+fn identity(schema: Reads) -> (u64, u64) {
+    let (id, _) = store.table_identity(schema.editions)
+    (id.hi, id.lo)
 }

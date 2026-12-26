@@ -692,35 +692,7 @@ pub fn main(
         Ok(0) => Ok(()),
         Ok(status) => Error(Exit(status)),
         Error(why) => {
-            let detail = match why {
-                Failed(text) => clone(text),
-                StaleRef(current: head) => "stale reference, current \(describe(head))",
-                NoProject(p) => "unknown project \(p)",
-                NoTarget(t) => "unknown target \(t)",
-                NoChange(name) => "unknown change \(name)",
-                NoEdition(id) => "unknown edition \(id)",
-                NoProposal(id) => "unknown proposal \(id)",
-                NoConflict(id) => "unknown conflict \(id)",
-                Foreign(id) => "edition \(id) belongs to another project",
-                Exists(name) => "already exists: \(name)",
-                InvalidPath(path) => "invalid or missing path: \(path)",
-                InvalidName(name) => "invalid name: \(name)",
-                KeyReused(key) => "retry key already used: \(key)",
-                Unresolved(path: path) => "missing or duplicate choice for \(path)",
-                Tree(_) => "tree refused the edits or exceeded a limit",
-                Store(_) => "Store operation failed",
-                Protocol(_) => "invalid compiler frame",
-                ZeroLimit => "--limit must be positive",
-                ObsoleteProposal(id) => "proposal \(id) predates a revert",
-                ProposalClosed(id) => "proposal \(id) is closed",
-                NothingToLand(id) => "edition \(id) is already in the target history",
-                NotInHistory(id) => "edition \(id) is outside the target history",
-                ConflictClosed(id) => "conflict \(id) is already resolved",
-                TooLarge(size: size, limit: limit, ..) => "size \(size) exceeds limit \(limit)",
-                InvalidLink(_) => "invalid link target",
-                OutOfTime => "transaction timed out",
-                _ => "request refused",
-            }
+            let detail = error_text(why)
             if o.command == "integrate" || (o.command == "land" && has(o, "--json")) {
                 let result = match why {
                     StaleRef(
@@ -734,5 +706,37 @@ pub fn main(
             }
             Error(Exit(status: 1))
         },
+    }
+}
+
+fn error_text(why: codebase.Error) -> String {
+    match why {
+        Failed(text) => clone(text),
+        StaleRef(current: head) => "stale reference, current \(describe(head))",
+        NoProject(p) => "unknown project \(p)",
+        NoTarget(t) => "unknown target \(t)",
+        NoChange(name) => "unknown change \(name)",
+        NoEdition(id) => "unknown edition \(id)",
+        NoProposal(id) => "unknown proposal \(id)",
+        NoConflict(id) => "unknown conflict \(id)",
+        Foreign(id) => "edition \(id) belongs to another project",
+        Exists(name) => "already exists: \(name)",
+        InvalidPath(path) => "invalid or missing path: \(path)",
+        InvalidName(name) => "invalid name: \(name)",
+        KeyReused(key) => "retry key already used: \(key)",
+        Unresolved(path: path) => "missing or duplicate choice for \(path)",
+        Tree(_) => "tree refused the edits or exceeded a limit",
+        Store(_) => "Store operation failed",
+        Protocol(_) => "invalid compiler frame",
+        ZeroLimit => "--limit must be positive",
+        ObsoleteProposal(id) => "proposal \(id) predates a revert",
+        ProposalClosed(id) => "proposal \(id) is closed",
+        NothingToLand(id) => "edition \(id) is already in the target history",
+        NotInHistory(id) => "edition \(id) is outside the target history",
+        ConflictClosed(id) => "conflict \(id) is already resolved",
+        TooLarge(size: size, limit: limit, ..) => "size \(size) exceeds limit \(limit)",
+        InvalidLink(_) => "invalid link target",
+        OutOfTime => "transaction timed out",
+        _ => "request refused",
     }
 }

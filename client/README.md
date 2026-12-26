@@ -56,25 +56,22 @@ ref with `build.head` inside the same transaction before that update.
 
 ## Integrate a change
 
-1. In a write transaction call `client.plan_merge(mut tx, schema, request, limits)`
-   with a `codebase.RebaseChange` and the expected draft ref. Commit the
-   candidate's structural rows. Neither ref moves.
-2. Pin the committed snapshot as above. Call
-   `client.preview(pin, steps, take candidate)`. The preview contains
-   the source snapshots and any same-file replacements. When
-   `client.needs_analysis(preview)` is false, read the structural
-   clashes from `client.report(preview)`.
+1. Pin a snapshot in a bounded caller Unit. Inside `codebase.inspect`, call
+   `client.preview(tx, reads, take request, limits)` with a `RebaseChange`
+   naming the expected draft ref. The preview owns the structural merge,
+   line replacements and compiler input. Nothing has been written.
+2. When `client.needs_analysis(preview)` is false, inspect the clashes with
+   `client.report(preview)`. Use `client.record_clashes(mut tx, schema, preview)`
+   to persist that draft and obtain a conflict ID if needed.
 3. Otherwise launch `hirsel lsp` with piped stdin and stdout and inherited
    or discarded stderr. Call `client.analyze(mut preview, take server)`
-   outside the transaction. The host can also supply the toolchain language
-   server directly. `client.report(preview)` gives the status, original and
-   target refs, base edition, conflict ID if any, JSON clash entries and
-   the compiler's JSON-RPC response in `analysis`.
-4. Only a clean preview can be staged. Call
-   `client.stage_merge(mut db, schema, take preview)` to store any merged
-   blobs, then `client.finish_merge(mut tx, schema, staged)` in a host write
-   transaction. It rechecks both refs and advances only the draft. Abort
-   the transaction on error. For a stale ref, start again with a new plan.
+   outside the transaction. The report includes both refs, the base edition,
+   analysis status and the compiler's JSON-RPC response.
+4. For a clean report, call `client.finish_merge(mut tx, schema, preview)`
+   in a write transaction. It rechecks both refs, installs the prepared
+   directories and blobs, and advances only the draft. Abort on error.
+   The [CLI](../cli/integrate.hirsel) returns the current ref on `StaleRef`
+   and leaves the decision to start over to its caller.
 5. Test the returned edition, propose it and guard its landing separately.
 
 The [consumer laws](../cli/laws.hirsel) use a live writer, pin before a

@@ -18,7 +18,7 @@ pub type ReceiptId = u64
 
 /// Where a target or a change stands. Each update adds 1 to the generation, also one that goes back
 /// to an earlier root, so a Ref read before an update never equals one read after it.
-pub type Ref: codec + key + shareable + send {
+pub type Ref: codec + key + shareable + cross {
     edition: EditionId,
     root: Digest,
     generation: u64,

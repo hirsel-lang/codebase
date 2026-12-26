@@ -522,12 +522,14 @@ fn host_finishes_a_checked_merge_only_on_the_original_refs(
         s,
         base, "fn a() -> u64 { 3 }\n\nfn b() -> u64 { 2 }\n\(SOURCE)",
     )?
-    let plan = codebase.commit(
-        mut db,
-        scoped fn(mut tx: store.Tx) -> Result[client.Candidate, codebase.Error] {
-            client.plan_merge(
-                mut tx,
-                s,
+    let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db), access)
+    let mut preview = codebase.inspect(
+        pin,
+        READ_STEPS,
+        scoped fn(tx: store.Tx, schema: codebase.Reads) -> Result[client.Preview, codebase.Error] {
+            client.preview(
+                tx,
+                schema,
                 codebase.RebaseChange(
                     project: "p",
                     change: "draft",
@@ -541,8 +543,6 @@ fn host_finishes_a_checked_merge_only_on_the_original_refs(
             )
         },
     )?
-    let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db), access)
-    let mut preview = client.preview(pin, READ_STEPS, take plan)?
     assert(client.needs_analysis(preview))
     let server = exec.spawn(
         x,
@@ -563,7 +563,7 @@ fn host_finishes_a_checked_merge_only_on_the_original_refs(
     }
     assert(report.target == target && report.original == draft && report.base == base.edition)
     assert(string.contains(report.analysis, "\"checker_reuse\""))
-    let staged = client.stage_merge(mut db, s, take preview)?
+    let staged = take preview
     let Error(
         StaleRef(current: changed),
     ) = codebase.commit(
