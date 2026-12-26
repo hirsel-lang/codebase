@@ -33,10 +33,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/git",
                 major: 1,
-                root: "sha256:39b9bfa92175746286539505f7ab0bdc4e2ad091be6f79aff6b5459c083adb7f",
+                root: "sha256:ea4c14d4a7dec05ebd3027bd1566b4854eabd883cc2caa888a054ba02a4374d8",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/git",
-                    rev: "b6d0313da07455da543d98dbe92af1d97597f13e",
+                    rev: "5e1ec911f12d8e68d605944ad01dc99f88707293",
                     dir: Some("git"),
                 ),
                 authority: [Dir, Tasks],

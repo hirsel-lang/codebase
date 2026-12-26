@@ -5,7 +5,7 @@ Codebase keeps a team's source, drafts, reviews and compiler results in Hirsel S
 | Workspace member | Package | Purpose |
 | --- | --- | --- |
 | [core](core/) | `hirsel.ai/codebase` | Store schema, content, guarded updates, history, receipts and the compiler protocol |
-| [cli](cli/) | `hirsel.ai/codebase_cli` | Local team workflow and checkout-free `check`, `build` and `test` |
+| [cli](cli/) | `hirsel.ai/codebase_cli` | Local team workflow and checkout-free `integrate`, `check`, `build` and `test` |
 | [export](export/README.md) | `hirsel.ai/codebase_export` | Optional one-way export of accepted history to a local Git repository |
 
 The native workflow needs no Git repository. Files and directories use the shared `hirsel.ai/source_tree` format. See the [API](docs/api.md) and [architecture](docs/architecture.md) for the library contracts.
@@ -58,6 +58,51 @@ printf 'Run hirsel test . --all\n' > instructions.txt
 ./codebase revert data demo --target main --expected-edition "$head" --expected-gen "$generation" \
   --to-edition 2 --message 'Restore imported sources'
 ```
+
+## Integrate a change after another agent lands
+
+Give each agent its own named change from the same `--base-edition`. Each
+can read with `cat --change` and submit just its changed files with `edit`.
+Keep the edition and generation returned by each write. If a guarded land
+returns `stale`, keep the draft and integrate it with the current target.
+These example numbers follow a draft at 4/2 and a target at 3/3.
+
+```sh
+./codebase integrate data demo uri --expected-edition 4 --expected-gen 2 --target main
+# Use the returned tip and target pairs. Here the new tip is 5/3.
+./codebase test data demo --edition 5 --base-edition 3 --exact "$selector" --json
+./codebase receipts data demo --edition 5
+./codebase propose data demo uri --expected-edition 5 --expected-gen 3 --summary 'Combine URI and HTML changes'
+./codebase review data demo "$proposal" --reviewer Ben --approve
+./codebase land data demo "$proposal" --expected-edition 3 --expected-gen 3 --json
+```
+
+`integrate` prints JSON. It stages the structural merge, tries a three-way
+line merge on same-mode regular Hirsel sources, then sends the base, target
+(`left`), change (`right`) and candidate to Hirsel's `hirsel/merge` snapshot
+request. Use a compiler supporting that request or set `--hirsel-bin PATH`.
+Sources, manifests and locks must be UTF-8 files. Linked sources and embedded
+binary package archives are unsupported. The complete request must fit in
+64 MiB. No project checkout is written. Both refs are checked again in the
+transaction saving the combined draft.
+
+- Exit 0 and `status: clean` return the change's `tip` and the observed `target`.
+  The target stays put. Inspect `analysis.result.report` for `changes`,
+  `impact`, `interactions`, `tests` and `checker_reuse`. Run the affected
+  tests against that exact tip. A changed callee can break a newly added
+  assertion even when the combination type checks.
+- Exit 3 leaves both refs alone. Inspect `clashes[].kind` and `sites` for
+  path and line clashes, or `analysis.result.report.conflicts` for semantic
+  reasons and sites. An unchecked result includes the compiler's reason
+  or RPC error. Edit the change and integrate again, or use `resolve` with
+  a returned conflict ID and explicit choices for every clashing path.
+- Exit 1 reports a refusal or a stale ref. Read the current refs before retrying.
+  `land --json` also reports stale refs and structural conflicts. The CLI
+  lands only the proposed edition. A divergent target requires integrating
+  and proposing the combined edition. Reviews stay with their original proposal.
+
+The [two-agent hjq consumer](tests/agents/README.md) runs this workflow
+against a pinned archive and compares the result with a direct edit.
 
 ## Compile a stored edition
 

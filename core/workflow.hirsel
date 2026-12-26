@@ -737,21 +737,69 @@ pub fn rebase_change(
             Numbered(_) => fail("a kept answer is of another operation"),
         }
     }
+    let draft = stage_rebase(mut tx, schema, request, limits)?
+    if let Some(id) = draft.conflict {
+        end_call(mut tx, schema, call, Clashed(id))?
+        return Ok(Conflicted(id))
+    }
+    let head = draft.head
+    let tip = request.expected
+    let next = if draft.base == head.edition {
+        tip
+    } else {
+        let change = read_change(tx, schema, request.project, request.change)?
+        if draft.base == tip.edition {
+            let advanced = Ref(
+                edition: head.edition,
+                root: head.root,
+                generation: tip.generation + 1,
+            )
+            put_tip(mut tx, schema, change, advanced, head.edition)?
+            advanced
+        } else {
+            save(
+                mut tx,
+                schema,
+                change,
+                [head.edition, tip.edition],
+                head.edition,
+                draft.root,
+                request.author,
+                request.message,
+            )?
+        }
+    }
+    end_call(mut tx, schema, call, Moved(next))?
+    Ok(Rebased(next))
+}
+
+pub type RebaseDraft: send {
+    base: EditionId,
+    head: Ref,
+    root: Digest,
+    conflict: Option[ConflictId],
+}
+
+/// Materialize the structural merge and any clashes without advancing either ref. After
+/// analysis, check both refs in the transaction that resolves the clash or rebases the tip.
+pub fn stage_rebase(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: RebaseChange,
+    limits: Limits,
+) -> Result[RebaseDraft, Error] {
     let change = read_change(tx, schema, request.project, request.change)?
     let tip = change.tip
     check_ref(request.expected, tip)?
     let head = resolve_target(tx, schema, request.project, request.target)?
     let base = shared_base(tx, schema, head.edition, tip.edition)?
-    if base == head.edition {
-        end_call(mut tx, schema, call, Moved(tip))?
-        return Ok(Rebased(tip))
-    }
-    if base == tip.edition {
-        // All of the change has landed, so it goes on from the head.
-        let next = Ref(edition: head.edition, root: head.root, generation: tip.generation + 1)
-        put_tip(mut tx, schema, change, next, head.edition)?
-        end_call(mut tx, schema, call, Moved(next))?
-        return Ok(Rebased(next))
+    if base == head.edition || base == tip.edition {
+        let root = if base == head.edition {
+            tip.root
+        } else {
+            head.root
+        }
+        return Ok(RebaseDraft(base, head, root, conflict: None))
     }
     let mut held = 0u64
     let base_root = read_edition(tx, schema, base)?.root
@@ -779,21 +827,9 @@ pub fn rebase_change(
                 resolved: None,
             ),
         )?
-        end_call(mut tx, schema, call, Clashed(id))?
-        return Ok(Conflicted(id))
+        return Ok(RebaseDraft(base, head, root: joined.root, conflict: Some(id)))
     }
-    let next = save(
-        mut tx,
-        schema,
-        change,
-        [head.edition, tip.edition],
-        head.edition,
-        joined.root,
-        request.author,
-        request.message,
-    )?
-    end_call(mut tx, schema, call, Moved(next))?
-    Ok(Rebased(next))
+    Ok(RebaseDraft(base, head, root: joined.root, conflict: None))
 }
 
 /// Settles every clash of a conflict and saves the result as a new edition of its change, to be

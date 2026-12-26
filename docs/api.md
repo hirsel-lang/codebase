@@ -436,6 +436,13 @@ pub type Landing: codec + shareable + send = Landed(Ref) | Conflicted(ConflictId
 
 pub type Rebase: codec + shareable + send = Rebased(Ref) | Conflicted(ConflictId)
 
+pub type RebaseDraft: send {
+    base: EditionId,
+    head: Ref,
+    root: Digest,
+    conflict: Option[ConflictId],
+}
+
 pub type CreateProject: send {
     project: String,
     target: String,
@@ -620,6 +627,15 @@ pub fn land_proposal(
     request: LandProposal,
     limits: Limits,
 ) -> Result[Landing, Error]
+
+/// Materialize the structural merge and any clashes without advancing either ref. After
+/// analysis, check both refs in the transaction that resolves the clash or rebases the tip.
+pub fn stage_rebase(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: RebaseChange,
+    limits: Limits,
+) -> Result[RebaseDraft, Error]
 
 /// Brings a target's head into a change. The tip stays if the head already led to it, or if the two
 /// conflict, which keeps a `MergeConflict`.

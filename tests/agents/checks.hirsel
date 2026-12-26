@@ -1,0 +1,246 @@
+fn num(j: std.json.Json, path: String) -> String {
+    if let Some(node) = std.json.pointer(j, path) {
+        if let Some(n) = std.json.as_u64(node) {
+            return "\(n)"
+        }
+    }
+    "NA"
+}
+
+fn field(j: std.json.Json, path: String) -> String {
+    if let Some(node) = std.json.pointer(j, path) {
+        if let Some(v) = std.json.as_text(node) {
+            return clone(v)
+        }
+        if let Some(b) = std.json.as_bool(node) {
+            return "\(b)"
+        }
+    }
+    "NA"
+}
+
+fn number(j: std.json.Json, path: String) -> Result[u64, String] {
+    Ok(int.parse::[u64](num(j, path)) ?=> |_| "missing counter \(path)")
+}
+
+fn check_test(j: std.json.Json, name: String) -> Result[(), String] {
+    if field(j, "/command") != "test"
+        || field(j, "/result/passed") != "true"
+        || num(j, "/result/summary/passed") != "1"
+        || num(j, "/result/summary/cached") != "0"
+        || num(j, "/result/summary/failed") != "0"
+        || num(j, "/result/summary/not_run") != "0"
+        || field(j, "/result/tests/0/definition") != SELECTOR
+        || field(j, "/result/tests/0/source") != "executed"
+        || field(j, "/result/tests/0/passed") != "true"
+        || num(j, "/result/tests/0/status") != "0" {
+        return Error("\(name) did not execute and pass the exact hjq test")
+    }
+    Ok(())
+}
+
+fn root_of(line: String, edition: u64, generation: u64) -> Result[String, String] {
+    let prefix = "edition=\(edition) generation=\(generation) root="
+    if !string.starts_with(line, prefix) {
+        return Error("unexpected ref: \(line)")
+    }
+    let id = string.trim_ascii(string.slice(line, string.byte_len(prefix), string.byte_len(line)))
+    if string.byte_len(id) != 64 {
+        return Error("invalid root")
+    }
+    Ok(clone(id))
+}
+
+fn job(e: Run, op: String, id: u64, history: String) -> List[String] {
+    let mut args: List[
+        String,
+    ] = [
+        clone(op),
+        "db",
+        "hjq",
+        "--hirsel-bin",
+        clone(e.hirsel),
+        "--edition", "\(id)",
+        "--code-store",
+        clone(history),
+        "--frozen",
+        "--json",
+        "--release",
+    ]
+    if op == "test" {
+        list.push(mut args, "--exact")
+        list.push(mut args, clone(SELECTOR))
+    } else {
+        for arg in [
+            "--report-phases",
+            "--grant",
+            "Stdin",
+            "--grant",
+            "Stdout",
+            "--grant",
+            "Stderr",
+            "--grant",
+            "Dir=.",
+            "-o",
+            "image",
+        ] {
+            list.push(mut args, clone(arg))
+        }
+    }
+    take args
+}
+
+fn verify_root(doc: std.json.Json, root: String) -> Result[(), String] {
+    if field(doc, "/source_tree/root") != root
+        || field(doc, "/source_tree/lock_sha256") != LOCK_SHA
+        || field(doc, "/source_tree/profile") != "release" {
+        return Error("compiler answered for different inputs")
+    }
+    Ok(())
+}
+
+fn build(
+    e: Run,
+    name: String,
+    id: u64,
+    root: String,
+    history: String,
+    warm: bool,
+) -> Result[(String, u64), String] waits {
+    no_checkout(e)?
+    let mut args = job(e, "build", id, history)
+    if warm {
+        list.push(mut args, "--base-edition")
+        list.push(mut args, "3")
+    }
+    let ran = timed(e, name, e.cli, args, "store", 0)?
+    put(e.dir, "\(name).json", ran.text)?
+    let image = "\(e.base)/store/image"
+    let digest = sha(e.h, image)?
+    let mut line = "\(name)\t\(ran.ns)"
+    region r {
+        let doc = std.json.parse(r, ran.text) ?=> |_| "invalid build JSON"
+        verify_root(doc, root)?
+        if field(doc, "/result/accepted") != "true"
+            || field(doc, "/result/native/identity") != digest {
+            return Error("missing build or wrong image")
+        }
+        if warm
+            && (
+                number(doc, "/result/rechecked")? == 0
+                    || number(doc, "/result/reused")? == 0
+                    || number(doc, "/result/native/compiled")? == 0
+                    || number(doc, "/result/native/reused")? == 0
+            ) {
+            return Error("combined edit did not recheck and reuse")
+        }
+        for path in [
+            "/result/rechecked",
+            "/result/reused",
+            "/result/native/compiled",
+            "/result/native/reused",
+            "/source_tree/files_demanded",
+        ] {
+            string.push(mut line, "\t\(num(doc,path))")
+        }
+    }
+    let prior = read(e.dir, "summary.tsv")?
+    put(e.dir, "summary.tsv", "\(prior)\(line)\t\(digest)\n")?
+    let ran_image = timed(
+        e, "\(name)-run",
+        image,
+        ["-n", "-r", "(\"\\u0027<&\" | @html), (\"/?\" | @uri)"],
+        "store",
+        0,
+    )?
+    put(e.dir, "\(name).out", ran_image.text)?
+    let uri = if warm {
+        "%2f%3f"
+    } else {
+        "%2F%3F"
+    }
+    if ran_image.text != "&#39;&lt;&amp;\n\(uri)\n" {
+        return Error("wrong hjq output: \(ran_image.text)")
+    }
+    no_checkout(e)?
+    Ok((take digest, ran.done))
+}
+
+fn law(
+    e: Run,
+    name: String,
+    id: u64,
+    root: String,
+    history: String,
+    pass: bool,
+) -> Result[(), String] waits {
+    no_checkout(e)?
+    let ran = timed(
+        e,
+        name,
+        e.cli,
+        job(e, "test", id, history),
+        "store",
+        if pass {
+            0
+        } else {
+            1
+        },
+    )?
+    put(e.dir, "\(name).json", ran.text)?
+    region r {
+        let doc = std.json.parse(r, ran.text) ?=> |_| "invalid test result"
+        verify_root(doc, root)?
+        if pass {
+            check_test(doc, name)?
+        } else if field(doc, "/result/tests/0/definition") != SELECTOR
+            || field(doc, "/result/tests/0/source") != "executed"
+            || field(doc, "/result/tests/0/passed") != "false"
+            || num(doc, "/result/summary/failed") != "1" {
+            return Error("expected an executed failure for the combined definition")
+        }
+    }
+    no_checkout(e)?
+    Ok(())
+}
+
+fn overlap(e: Run, a: String, b: String) -> Result[(), String] waits {
+    let words = job(e, "test", 4, "b-tests")
+    let start = host.mono_ns(e.clock)
+    let Spawned(
+        take child,
+        _,
+        Some(take output),
+        _,
+    ) = launch(e.h, e.cli, words, "\(e.base)/store")? else {
+        return Error("missing B test output")
+    }
+    let mut p = take child
+    let landed = cli(
+        e,
+        "land-a",
+        "land",
+        ["1", "--expected-edition", "2", "--expected-gen", "2", "--author", "A"],
+    )
+    let alive = exec.wait(mut p, At(e.clock, host.mono_ns(e.clock)))
+    let Error(TimedOut) = alive else {
+        return Error("B process did not overlap A's landing")
+    }
+    let (status, result) = finish(take p, take output)?
+    let elapsed = host.mono_ns(e.clock) - start
+    let mut log = read(e.dir, "commands.tsv")?
+    string.push(mut log, "test-b-overlapping-land-a\t\(elapsed)\t\(status)\t\(e.cli) ")
+    string.join(mut log, words, " ")
+    string.push(mut log, "\n")
+    put(e.dir, "commands.tsv", log)?
+    put(e.dir, "test-b.json", result)?
+    if root_of(landed?, 3, 3)? != a || status != 0 {
+        return Error("concurrent job or landing failed")
+    }
+    region r {
+        let doc = std.json.parse(r, result) ?=> |_| "invalid B answer"
+        verify_root(doc, b)?
+        check_test(doc, "B")?
+    }
+    Ok(())
+}

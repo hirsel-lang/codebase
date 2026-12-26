@@ -1,0 +1,390 @@
+const HJQ: String = "9f868d58ae8a7a72d2745658082ca6ae6e5f2342"
+
+const ARCHIVE_SHA: String = "2471ec6b1cc0864ffa116760431a89bac9bfbc26895e18167a52f1afd9d7e3b6"
+
+const LOCK_SHA: String = "64eda06f1374d24af62f5ffdb16cefb18b2288dc319b19fc269704e35236a290"
+
+const BASE_ROOT: String = "0cc53519fa05e19e7a586153611c7cee019f366d973190274f0ff33d6eafa334"
+
+const SELECTOR: String = "local/hjq@0/hjq/objects_interpolation_and_formats"
+
+fn run(home: Dir, clock: Clock, h: HostExec, out: Stdout, argv: Args) -> Result[(), String] waits {
+    let Some(path) = args.get(argv, 0) else {
+        return Error("expected a Hirsel kit directory")
+    }
+    let kit = query(h, "/usr/bin/readlink", ["-f", clone(path)])?
+    let revision = query(h, "\(kit)/hirsel", ["--version"])?
+    let root = query(h, "/usr/bin/pwd", ["-P"])?
+    let archive = "\(root)/hjq.tar"
+    if sha(h, archive)? != ARCHIVE_SHA {
+        return Error("expected git archive of \(HJQ)")
+    }
+    let cli_path = "\(root)/codebase"
+    let host_name = query(h, "/usr/bin/hostname", [])?
+    let id = host.wall_ms(clock)
+    let runs = mkdir(home, "runs")?
+    std.dir.create_dir(runs, "\(id)") ?=> |_| "cannot allocate run"
+    let run_dir = mkdir(runs, "\(id)")?
+    let e = Run(
+        dir: run_dir,
+        clock,
+        h,
+        base: "\(root)/runs/\(id)",
+        cli: take cli_path,
+        hirsel: "\(kit)/hirsel",
+        archive: take archive,
+    )
+    stdout.write_line(out, e.base) ?=> |_| "stdout"
+    put(e.dir, "commands.tsv", "operation\twall_ns\texit\tcommand\n")?
+    put(
+        e.dir,
+        "summary.tsv",
+        "case\twall_ns\trechecked\treused\tcompiled\tnative_reused\tfiles\tsha256\n",
+    )?
+    let provenance = "host\t\(host_name)\njobs\t4\nkit\t\(revision)\nhirsel_sha256\t\(sha(h, e.hirsel)?)\nhjq\t\(HJQ)\narchive_sha256\t\(ARCHIVE_SHA)\ncodebase_sha256\t\(sha(h, e.cli)?)\ndriver_sha256\t\(sha(h, "\(root)/agents")?)\n"
+    put(e.dir, "run.tsv", provenance)?
+    if let Error(why) = workflow(e) {
+        put(e.dir, "failure.txt", why)?
+        return Error(clone(why))
+    }
+    std.dir.remove_all(e.dir, "store") ?=> |_| "cannot remove isolated Store"
+    put(e.dir, "result.txt", "PASS\n")?
+    stdout.write_line(out, read(e.dir, "summary.tsv")?) ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(d: Dir, c: Clock, h: HostExec, out: Stdout, argv: Args) -> Result[(), Exit] waits {
+    if let Error(why) = run(d, c, h, out, argv) {
+        let _ = stdout.write_line(out, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
+
+fn changed(data: String, from: String, to: String) -> Result[String, String] {
+    let Some((before, after)) = string.split_once(data, from) else {
+        return Error("missing pinned edit")
+    }
+    if string.contains(after, from) {
+        return Error("ambiguous pinned edit")
+    }
+    Ok("\(before)\(to)\(after)")
+}
+
+fn edit(
+    e: Run,
+    name: String,
+    base: u64,
+    id: u64,
+    files: List[(String, String)],
+) -> Result[String, String] waits {
+    let mut args: List[
+        String,
+    ] = [
+        clone(name),
+        "--expected-edition", "\(base)",
+        "--expected-gen",
+        "1",
+        "--author",
+        clone(name),
+    ]
+    let store = std.dir.narrow(e.dir, "store") ?=> |_| "cannot open Store work directory"
+    for (path, data) in files {
+        put(store, "\(path).edit", data)?
+        for arg in ["--put", clone(path), "\(path).edit"] {
+            list.push(mut args, clone(arg))
+        }
+    }
+    let next = cli(e, "edit-\(name)", "edit", args)?
+    for (path, _) in files {
+        host.remove(e.dir, "store/\(path).edit") ?=> |_| "cannot remove edit input"
+    }
+    root_of(next, id, 2)
+}
+
+fn propose(
+    e: Run,
+    name: String,
+    change: String,
+    id: u64,
+    generation: u64,
+    proposal: u64,
+    observed: u64,
+) -> Result[(), String] waits {
+    let proposal_line = cli(
+        e, "propose-\(name)",
+        "propose",
+        [
+            clone(change),
+            "--expected-edition", "\(id)",
+            "--expected-gen", "\(generation)",
+            "--summary",
+            clone(name),
+        ],
+    )?
+    let review = cli(
+        e, "review-\(name)",
+        "review",
+        ["\(proposal)", "--reviewer", "fixture", "--approve"],
+    )?
+    if !string.starts_with(
+        proposal_line, "proposal=\(proposal) target=main edition=\(observed) generation=\(observed) ",
+    )
+        || review != "proposal=\(proposal) edition=\(id) reviews=1\n" {
+        return Error("wrong observed target or proposal review")
+    }
+    Ok(())
+}
+
+fn integrate(e: Run, name: String, id: u64, next: u64) -> Result[String, String] waits {
+    no_checkout(e)?
+    let answer = invoke(
+        e, "integrate-\(name)",
+        "integrate",
+        [
+            clone(name),
+            "--expected-edition", "\(id)",
+            "--expected-gen",
+            "2",
+            "--hirsel-bin",
+            clone(e.hirsel),
+        ],
+        if next == id {
+            3
+        } else {
+            0
+        },
+    )?
+    no_checkout(e)?
+    region r {
+        let doc = std.json.parse(r, answer) ?=> |_| "bad integration result"
+        let (base, target) = if name == "signature" {
+            (3u64, 8u64)
+        } else {
+            (2u64, 3u64)
+        }
+        if number(doc, "/base")? != base
+            || number(doc, "/target/edition")? != target
+            || number(doc, "/original/edition")? != id
+            || number(doc, "/tip/edition")? != next {
+            return Error("wrong integration refs")
+        }
+        if name == "signature" {
+            if field(doc, "/status") != "conflicts"
+                || field(doc, "/analysis/result/report/conflicts/0/kind") != "check_failure"
+                || !string.contains(answer, "\"kind\":\"contract_change\"")
+                || !string.contains(answer, "format_uri_str")
+                || !string.contains(answer, "\"path\":\"laws.hirsel\"")
+                || !string.contains(answer, "\"path\":\"format.hirsel\"") {
+                return Error("missing signature conflict or sites")
+            }
+        } else if next == id {
+            if field(doc, "/status") != "conflicts"
+                || field(doc, "/clashes/0/kind") != "overlapping_edits"
+                || field(doc, "/clashes/0/sites/0/path") != "format.hirsel"
+                || number(doc, "/clashes/0/sites/0/line")? != 21
+                || number(doc, "/conflict")? == 0 {
+                return Error("missing conflict reason or site")
+            }
+        } else {
+            if field(doc, "/analysis/result/report/status") != "clean"
+                || number(doc, "/analysis/result/report/unattributed")? != 0
+                || number(doc, "/analysis/result/report/references")? == 0
+                || number(doc, "/analysis/result/report/checker_reuse/body_checks")? == 0
+                || number(doc, "/analysis/result/report/checker_reuse/body_hits")? == 0
+                || !string.contains(answer, SELECTOR) {
+                return Error("missing semantic impact or checker reuse")
+            }
+            if name == "cross"
+                && (
+                    field(doc, "/analysis/result/report/interactions/0/kind") != "changed_call"
+                        || !string.contains(answer, "format_html_str")
+                        || !string.contains(answer, "laws.hirsel")
+                        || !string.contains(answer, "format.hirsel")
+                ) {
+                return Error("missing cross-file call sites")
+            }
+        }
+        return Ok(field(doc, "/tip/root"))
+    }
+}
+
+fn expect_file(e: Run, id: u64, path: String, expected: String) -> Result[(), String] waits {
+    if cli(e, "read-\(id)-\(path)", "cat", [clone(path), "--edition", "\(id)"])? != expected {
+        return Error("wrong edition \(id) content at \(path)")
+    }
+    Ok(())
+}
+
+fn workflow(e: Run) -> Result[(), String] waits {
+    unpack(e, "unpack", "store/import")?
+    let _ = cli(e, "init", "init", [])?
+    let original = cli(e, "import", "import", ["import", "--message", clone(HJQ)])?
+    std.dir.remove_all(e.dir, "store/import") ?=> |_| "cannot remove import"
+    if root_of(original, 2, 2)? != BASE_ROOT {
+        return Error("unexpected import root")
+    }
+    for agent in ["A", "B", "cross", "overlap"] {
+        let tip = cli(
+            e, "branch-\(agent)",
+            "branch",
+            [clone(agent), "--base-edition", "2", "--author", clone(agent)],
+        )?
+        if root_of(tip, 2, 1)? != BASE_ROOT {
+            return Error("wrong branch root")
+        }
+    }
+    let format = cli(e, "read-a", "cat", ["format.hirsel", "--change", "A"])?
+    let laws = cli(e, "read-b", "cat", ["laws.hirsel", "--change", "B"])?
+    let header = "fn objects_interpolation_and_formats() waits {"
+    let html = changed(format, "&apos;", "&#39;")?
+    let uri = changed(format, "0123456789ABCDEF", "0123456789abcdef")?
+    let both = changed(html, "0123456789ABCDEF", "0123456789abcdef")?
+    let tested = changed(
+        laws,
+        header, "\(header)\n    assert(format_uri_str(\"/?\") == \"%2f%3f\")",
+    )?
+    let dependency = changed(
+        laws,
+        header, "\(header)\n    assert(format_html_str(\"'\") == \"&apos;\")",
+    )?
+    let a = edit(e, "A", 2, 3, [("format.hirsel", clone(html))])?
+    let b = edit(e, "B", 2, 4, [("format.hirsel", clone(uri)), ("laws.hirsel", clone(tested))])?
+    let cross = edit(e, "cross", 2, 5, [("laws.hirsel", clone(dependency))])?
+    let disputed = changed(format, "&apos;", "&#x27;")?
+    let overlap_root = edit(e, "overlap", 2, 6, [("format.hirsel", clone(disputed))])?
+    if !string.starts_with(cli(e, "initial-target", "log", ["--limit", "1"])?, original) {
+        return Error("draft escaped before land")
+    }
+    expect_file(e, 3, "laws.hirsel", laws)?
+    expect_file(e, 4, "format.hirsel", uri)?
+    propose(e, "A", "A", 3, 2, 1, 2)?
+    propose(e, "B", "B", 4, 2, 2, 2)?
+    overlap(e, a, b)?
+    let stale = invoke(
+        e,
+        "stale-land",
+        "land",
+        ["2", "--expected-edition", "2", "--expected-gen", "2", "--json"],
+        1,
+    )?
+    if !string.contains(stale, "\"status\":\"stale\"") || !string.contains(stale, a) {
+        return Error("stale landing was not guarded")
+    }
+    let retry = invoke(
+        e,
+        "retry-land",
+        "land",
+        ["2", "--expected-edition", "3", "--expected-gen", "3", "--json"],
+        3,
+    )?
+    if !string.contains(retry, "\"kind\":\"both_changed\"")
+        || !string.contains(retry, "format.hirsel") {
+        return Error("divergent landing lost the path conflict")
+    }
+    if integrate(e, "overlap", 6, 6)? != overlap_root {
+        return Error("conflict overwrote draft")
+    }
+    expect_file(e, 6, "format.hirsel", disputed)?
+    law(e, "cross-parent", 5, cross, "cross-tests", true)?
+    law(e, "target-parent", 3, a, "cross-tests", true)?
+    propose(e, "cross", "cross", 5, 2, 3, 3)?
+    let refused = invoke(
+        e,
+        "unreviewed-merge",
+        "land",
+        ["3", "--expected-edition", "3", "--expected-gen", "3", "--json"],
+        1,
+    )?
+    if !string.contains(refused, "target diverged") {
+        return Error("landing must not create an unreviewed edition")
+    }
+    let interaction = integrate(e, "cross", 5, 7)?
+    law(e, "cross-combined", 7, interaction, "cross-tests", false)?
+    let _ = build(e, "agent-parent", 3, a, "agent-history", false)?
+    let _ = build(e, "control-parent", 3, a, "control-history", false)?
+    let _ = cli(e, "control-branch", "branch", ["control", "--base-edition", "3"])?
+    let start = host.mono_ns(e.clock)
+    let combined = integrate(e, "B", 4, 8)?
+    let checked = host.mono_ns(e.clock) - start
+    let (digest, done) = build(e, "combined", 8, combined, "agent-history", true)?
+    let elapsed = done - start
+    let direct = host.mono_ns(e.clock)
+    let control = edit(
+        e,
+        "control",
+        3,
+        9,
+        [("format.hirsel", clone(both)), ("laws.hirsel", clone(tested))],
+    )?
+    let (reference, finished) = build(e, "control", 9, control, "control-history", true)?
+    let control_elapsed = finished - direct
+    put(
+        e.dir,
+        "elapsed.tsv", "integrate_to_checked_ns\t\(checked)\nintegrate_to_image_ns\t\(elapsed)\nedit_to_image_ns\t\(control_elapsed)\n",
+    )?
+    if control != combined || digest != reference {
+        return Error("combined root or native result differs from control")
+    }
+    law(e, "combined-law", 8, combined, "b-tests", true)?
+    let receipts = cli(e, "combined-receipts", "receipts", ["--edition", "8"])?
+    if !string.contains(receipts, "edition=8 root=\(combined) command=test")
+        || !string.contains(receipts, read(e.dir, "combined-law.json")?)
+        || !string.contains(receipts, read(e.dir, "combined.json")?) {
+        return Error("missing combined receipts")
+    }
+    if !string.starts_with(
+        cli(e, "before-land", "log", ["--limit", "1"])?, "edition=3 generation=3 root=\(a)\n",
+    ) {
+        return Error("draft escaped during analysis")
+    }
+    propose(e, "combined", "B", 8, 3, 4, 3)?
+    let landed = cli(
+        e,
+        "land-combined",
+        "land",
+        ["4", "--expected-edition", "3", "--expected-gen", "3"],
+    )?
+    if root_of(landed, 8, 4)? != combined
+        || !string.starts_with(cli(e, "main", "log", [])?, landed) {
+        return Error("wrong main after landing")
+    }
+    expect_file(e, 8, "format.hirsel", both)?
+    expect_file(e, 8, "laws.hirsel", tested)?
+    expect_file(e, 4, "format.hirsel", uri)?
+    expect_file(e, 3, "format.hirsel", html)?
+    expect_file(e, 2, "format.hirsel", format)?
+    expect_file(e, 2, "laws.hirsel", laws)?
+    let _ = cli(e, "branch-signature", "branch", ["signature", "--base-edition", "3"])?
+    let sig = changed(
+        html,
+        "fn format_uri_str(s: String)",
+        "fn format_uri_str(s: String, slash: bool)",
+    )?
+    let body = changed(
+        sig,
+        "if is_uri_unreserved(c)",
+        "if is_uri_unreserved(c) || (slash && c == b'/')",
+    )?
+    let updated = changed(
+        body,
+        "format_uri_str(val_tostring(v))",
+        "format_uri_str(val_tostring(v), false)",
+    )?
+    let draft = edit(e, "signature", 3, 10, [("format.hirsel", clone(updated))])?
+    law(e, "signature-parent", 10, draft, "cross-tests", true)?
+    if integrate(e, "signature", 10, 10)? != draft
+        || !string.starts_with(cli(e, "after-conflict", "log", ["--limit", "1"])?, landed)
+        || !string.starts_with(
+            cli(
+                e,
+                "signature-tip",
+                "log",
+                ["--change", "signature", "--limit", "1"],
+            )?, "edition=10 generation=2 root=\(draft)\n",
+        ) {
+        return Error("semantic conflict moved a ref")
+    }
+    expect_file(e, 10, "format.hirsel", updated)?
+    no_checkout(e)
+}

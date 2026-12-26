@@ -2,7 +2,7 @@ const USAGE: String =
     #|codebase COMMAND STORE PROJECT [ARGS] [OPTIONS]
     #|  init | import DIR | ls | cat PATH | log | diff LEFT RIGHT | receipts --edition N
     #|  branch CHANGE | edit CHANGE | propose CHANGE | review PROPOSAL | land PROPOSAL
-    #|  rebase CHANGE | resolve CONFLICT | revert --target NAME --to-edition N
+    #|  integrate CHANGE | rebase CHANGE | resolve CONFLICT | revert --target NAME --to-edition N
     #|  check | build | test [--member PATH] [--base-edition N] [--json]
     #|Build accepts repeated --grant KIND (including Dir=PATH).
     #|Select with --target NAME (default main), --edition N or --change NAME.
@@ -68,7 +68,10 @@ fn allowed(command: String) -> Result[String, codebase.Error] {
         "edit" | "resolve" => Ok("\(update)--message --put --put-exec --link --rm --mv "),
         "propose" => Ok("\(update)--summary --target "),
         "review" => Ok(" --reviewer --approve --reject --note "),
-        "land" => Ok("\(update)--message "),
+        "land" => Ok("\(update)--message --json "),
+        "integrate" => Ok(
+            " --expected-edition --expected-gen --author --target --message --hirsel-bin ",
+        ),
         "revert" => Ok("\(update)--target --message --to-edition "),
         "rebase" => Ok("\(update)--target --message "),
         "receipts" => Ok(" --edition "),
@@ -94,6 +97,7 @@ fn parse(words: List[String]) -> Result[Options, codebase.Error] {
             | "review"
             | "land"
             | "rebase"
+            | "integrate"
             | "resolve" => 4u64,
         "diff" => 5u64,
         _ => 3u64,
@@ -430,8 +434,34 @@ fn update(
             ),
             limits,
         )? {
-            Landed(head) => Ok(describe(head)),
-            Conflicted(id) => conflict_text(tx, s, id),
+            Landed(head) => {
+                let proposal = codebase.read_proposal(tx, s, number(o.arg)?)?
+                if head.edition != proposal.edition {
+                    return Error(Failed(
+                        "target diverged: integrate the change and propose the combined edition",
+                    ))
+                }
+                Ok(
+                    if has(o, "--json") {
+                        ref_json(head)
+                    } else {
+                        describe(head)
+                    },
+                )
+            },
+            Conflicted(id) => {
+                if !has(o, "--json") {
+                    return conflict_text(tx, s, id)
+                }
+                let conflict = codebase.read_conflict(tx, s, id)?
+                let mut rows: List[String] = []
+                for clash in conflict.clashes {
+                    list.push(mut rows, path_conflict(clash))
+                }
+                let mut clashes = string.new()
+                string.join(mut clashes, rows, ",")
+                Ok("{\"status\":\"conflicts\",\"conflict\":\(id),\"clashes\":[\(clashes)]}")
+            },
         },
         "edit" | "resolve" => {
             let mut base = guard.root
@@ -584,6 +614,7 @@ fn run(
         std.dir.narrow(d, o.store_path) ?=> |_| Failed("cannot open \(o.store_path)")
     }
     match o.command {
+        "integrate" => integrate(dir, c, r, tasks, h, out, o),
         "check" | "build" | "test" => compile(dir, c, r, tasks, h, out, o),
         "ls" | "cat" | "log" | "diff" | "receipts" => {
             let pin = pinned(dir, c)?
@@ -603,7 +634,8 @@ fn run(
             let text = answer?
             stdout.write_line(out, text) ?=> |_| Failed("cannot write output")
             Ok(
-                if string.starts_with(text, "conflict=") {
+                if string.starts_with(text, "conflict=")
+                    || string.starts_with(text, "{\"status\":\"conflicts\"") {
                     3
                 } else {
                     0
@@ -672,7 +704,17 @@ pub fn main(
                 OutOfTime => "transaction timed out",
                 _ => "request refused",
             }
-            let _ = stderr.write_line(err, "codebase: \(detail)")
+            if o.command == "integrate" || (o.command == "land" && has(o, "--json")) {
+                let result = match why {
+                    StaleRef(
+                        current: head,
+                    ) => "{\"status\":\"stale\",\"current\":\(ref_json(head))}",
+                    _ => "{\"status\":\"refused\",\"reason\":\(std.json.quote(detail))}",
+                }
+                let _ = stdout.write_line(out, result)
+            } else {
+                let _ = stderr.write_line(err, "codebase: \(detail)")
+            }
             Error(Exit(status: 1))
         },
     }

@@ -1,0 +1,171 @@
+type Run {
+    dir: Dir,
+    clock: Clock,
+    h: HostExec,
+    base: String,
+    cli: String,
+    hirsel: String,
+    archive: String,
+}
+
+fn put(d: Dir, name: String, raw: String) -> Result[(), String] waits {
+    std.file.replace(d, name, string.as_bytes(raw)) ?=> |_| "cannot write \(name)"
+    Ok(())
+}
+
+fn read(d: Dir, name: String) -> Result[String, String] waits {
+    let mut raw = string.new()
+    std.file.read_string(d, mut raw, name) ?=> |_| "cannot read \(name)"
+    Ok(raw)
+}
+
+fn mkdir(d: Dir, name: String) -> Result[Dir, String] waits {
+    Ok(std.dir.create_dir_all(d, name) ?=> |_| "cannot create \(name)")
+}
+
+fn launch(
+    h: HostExec,
+    program: String,
+    words: List[String],
+    cwd: String,
+) -> Result[Spawned, String] waits {
+    let mut argv: List[Bytes] = []
+    for w in words {
+        list.push(mut argv, clone(string.as_bytes(w)))
+    }
+    let cmd = HostCommand(
+        args: take argv,
+        inherit_env: true,
+        set: [("HIRSEL_MAX_JOBS", b"4"), ("HIRSEL_NO_RESIDENT", b"1"), ("LC_ALL", b"C")],
+        remove: [],
+        cwd: clone(cwd),
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Inherited,
+        foreground: false,
+    )
+    Ok(exec.host_path(h, program, take cmd) ?=> |_| "cannot start \(program)")
+}
+
+fn finish(take proc_in: Proc, take output: ReadHalf) -> Result[(u8, String), String] waits {
+    let mut proc = take proc_in
+    let mut pipe = take output
+    let mut data: Bytes = []
+    loop {
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let n = host.recv_bounded(mut pipe, mut chunk, 65536, Never) ?=> |_| "read output"
+        if n == 0 {
+            break
+        }
+        list.append(mut data, chunk)
+    }
+    let Ok(Exited(status)) = exec.wait(mut proc, Never) else {
+        return Error("abnormal exit")
+    }
+    Ok((status, string.from_utf8(take data) ?=> |_| "invalid UTF-8 output"))
+}
+
+fn command(
+    h: HostExec,
+    program: String,
+    words: List[String],
+    cwd: String,
+) -> Result[(u8, String), String] waits {
+    let Spawned(take child, _, Some(take output), _) = launch(h, program, words, cwd)? else {
+        return Error("missing output pipe")
+    }
+    finish(take child, take output)
+}
+
+fn query(h: HostExec, program: String, words: List[String]) -> Result[String, String] waits {
+    let (status, raw) = command(h, program, words, "")?
+    if status != 0 {
+        return Error("failed \(program)")
+    }
+    Ok(clone(string.trim_ascii(raw)))
+}
+
+fn sha(h: HostExec, file: String) -> Result[String, String] waits {
+    let line = query(h, "/usr/bin/sha256sum", [clone(file)])?
+    let Some((hash, _)) = string.split_once(line, " ") else {
+        return Error("bad digest")
+    }
+    Ok(clone(hash))
+}
+
+type Execution {
+    text: String,
+    ns: u64,
+    done: u64,
+}
+
+fn timed(
+    e: Run,
+    name: String,
+    path: String,
+    words: List[String],
+    cwd: String,
+    expected: u8,
+) -> Result[Execution, String] waits {
+    let start = host.mono_ns(e.clock)
+    let (status, text) = command(e.h, path, words, "\(e.base)/\(cwd)")?
+    let done = host.mono_ns(e.clock)
+    let ns = done - start
+    let mut line = "\(name)\t\(ns)\t\(status)\t\(path)"
+    for arg in words {
+        string.push(mut line, " \(arg)")
+    }
+    let mut log = read(e.dir, "commands.tsv")?
+    string.push(mut log, "\(line)\n")
+    put(e.dir, "commands.tsv", log)?
+    if status != expected {
+        put(e.dir, "\(name).error", text)?
+        return Error("\(name) exited \(status)")
+    }
+    Ok(Execution(text: take text, ns, done))
+}
+
+fn invoke(
+    e: Run,
+    name: String,
+    op: String,
+    words: List[String],
+    expected: u8,
+) -> Result[String, String] waits {
+    let mut args: List[String] = [clone(op), "db", "hjq"]
+    for word in words {
+        list.push(mut args, clone(word))
+    }
+    let ran = timed(e, name, e.cli, args, "store", expected)?
+    if op != "cat" {
+        put(e.dir, "\(name).txt", ran.text)?
+    }
+    Ok(clone(ran.text))
+}
+
+fn cli(e: Run, name: String, op: String, words: List[String]) -> Result[String, String] waits {
+    invoke(e, name, op, words, 0)
+}
+
+fn unpack(e: Run, name: String, folder: String) -> Result[(), String] waits {
+    let _ = mkdir(e.dir, folder)?
+    let _ = timed(e, name, "/usr/bin/tar", ["-xf", clone(e.archive)], folder, 0)?
+    Ok(())
+}
+
+fn no_checkout(e: Run) -> Result[(), String] waits {
+    let store = std.dir.narrow(e.dir, "store") ?=> |_| "cannot open Store folder"
+    let mut walk = std.dir.walk(store, None)
+    while let Some(entry) = std.dir.next(mut walk) ?=> |_| "walk failed" {
+        let path = view entry.name
+        if string.ends_with(path, ".hirsel")
+            || path == "hirsel.hdata"
+            || path == "hirsel.lock"
+            || path == "tree"
+            || path == "import"
+            || string.ends_with(path, ".edit") {
+            return Error("unexpected checkout file \(path)")
+        }
+    }
+    Ok(())
+}

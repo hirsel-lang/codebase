@@ -156,6 +156,24 @@ fn receive(mut pipe: ReadHalf, mut data: Bytes, end: u64) -> Result[(), codebase
     Ok(())
 }
 
+fn send_bytes(mut input: WriteHalf, response: Bytes) -> Result[(), codebase.Error] waits {
+    let mut sent = 0u64
+    while sent < list.len(response) {
+        let n = host.send_pair(
+            mut input,
+            list.slice(response, sent, list.len(response)),
+            b"",
+            Never,
+        )
+            ?=> |_| Failed("cannot send compiler reply")
+        if n == 0 {
+            return Error(Failed("compiler closed its input"))
+        }
+        sent += n
+    }
+    Ok(())
+}
+
 fn serve(
     pin: Pin,
     mut input: WriteHalf,
@@ -205,20 +223,7 @@ fn serve(
             }
         }
         let response = codebase.encode_reply(reply)?
-        let mut sent = 0u64
-        while sent < list.len(response) {
-            let n = host.send_pair(
-                mut input,
-                list.slice(response, sent, list.len(response)),
-                b"",
-                Never,
-            )
-                ?=> |_| Failed("cannot send compiler reply")
-            if n == 0 {
-                return Error(Failed("compiler closed its input"))
-            }
-            sent += n
-        }
+        send_bytes(mut input, response)?
     }
 }
 
@@ -356,19 +361,13 @@ fn save_receipt(
     answer
 }
 
-fn compile(
-    dir: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
+fn start_compiler(
     h: HostExec,
-    out: Stdout,
     o: Options,
-) -> Result[u8, codebase.Error] waits {
-    let pin = pinned(dir, c)?
-    let build = prepare(pin, o)?
+    take argv: List[Bytes],
+) -> Result[Spawned, codebase.Error] waits {
     let command = HostCommand(
-        args: clone(build.argv),
+        args: take argv,
         inherit_env: true,
         set: [],
         remove: [],
@@ -384,7 +383,21 @@ fn compile(
     } else {
         exec.host_search(h, bin, command)
     }
-    let done = communicate(pin, started ?=> |_| Failed("cannot start '\(bin)'"))?
+    Ok(started ?=> |_| Failed("cannot start '\(bin)'"))
+}
+
+fn compile(
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    h: HostExec,
+    out: Stdout,
+    o: Options,
+) -> Result[u8, codebase.Error] waits {
+    let pin = pinned(dir, c)?
+    let build = prepare(pin, o)?
+    let done = communicate(pin, start_compiler(h, o, clone(build.argv))?)?
     stdout.write_bytes(out, done.output) ?=> |_| Failed("cannot write compiler output")
     let record = match receipt(o, build, done) {
         Ok(take valid) => take valid,
