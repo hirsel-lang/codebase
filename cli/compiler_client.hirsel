@@ -1,33 +1,6 @@
-type Pin {
-    reader: store.Reader,
-    snapshot: store.Snapshot,
-    schema: codebase.Schema,
-}
+const PIN_BYTES: u64 = 67108864
 
-fn pinned(d: Dir, c: Clock) -> Result[Pin, codebase.Error] waits {
-    let opening = store.read_only_opening(d) ?=> Store
-    let ro = store.open_read_only(d, c, opening) ?=> Store
-    Ok(Pin(
-        reader: store.read_only_reader(ro, 67108864) ?=> Store,
-        snapshot: store.read_only_snapshot(ro),
-        schema: store.bind_read_only(ro, codebase.declare_schema) ?=> Store,
-    ))
-}
-
-fn inspect[R](
-    pin: Pin,
-    body: scoped[view] fn(store.Tx) -> Result[R, codebase.Error],
-) -> Result[R, codebase.Error] waits {
-    match store.look_scoped(pin.reader, pin.snapshot, Some(1099511627776), body) ?=> Store {
-        Seen(take seen) => {
-            let store.Seen(value: take value, ..) = take seen
-            take value
-        },
-        Failed(causes, _) => Error(Failed(std.task.causes_text(causes))),
-        Refused(capacity, _) => Error(Store(Full(capacity))),
-        Stopped(..) => Error(OutOfTime),
-    }
-}
+const READ_STEPS: u64 = 1099511627776
 
 type Build {
     head: codebase.Ref,
@@ -36,19 +9,21 @@ type Build {
     argv: List[Bytes],
 }
 
-fn prepare(pin: Pin, o: Options) -> Result[Build, codebase.Error] waits {
+fn prepare(pin: codebase.Pin, o: Options) -> Result[Build, codebase.Error] waits {
     let (
         head,
         base,
-    ) = inspect(
+    ) = codebase.inspect(
         pin,
-        scoped fn(tx: store.Tx) -> Result[(codebase.Ref, Option[codebase.Digest]), codebase.Error] {
-            let head = selected(tx, pin.schema, o)?
+        READ_STEPS,
+        scoped fn(
+            tx: store.Tx,
+            schema: codebase.Schema,
+        ) -> Result[(codebase.Ref, Option[codebase.Digest]), codebase.Error] {
+            let head = selected(tx, schema, o)?
             let mut base: Option[codebase.Digest] = None
             if has(o, "--base-edition") {
-                base = Some(
-                    edition(tx, pin.schema, o.project, required(o, "--base-edition")?)?.root,
-                )
+                base = Some(edition(tx, schema, o.project, required(o, "--base-edition")?)?.root)
             }
             Ok((head, base))
         },
@@ -175,7 +150,7 @@ fn send_bytes(mut input: WriteHalf, response: Bytes) -> Result[(), codebase.Erro
 }
 
 fn serve(
-    pin: Pin,
+    pin: codebase.Pin,
     mut input: WriteHalf,
     mut output: ReadHalf,
 ) -> Result[Completed, codebase.Error] waits {
@@ -205,10 +180,14 @@ fn serve(
         }
         let Some(
             reply,
-        ) = inspect(
+        ) = codebase.inspect(
             pin,
-            scoped fn(tx: store.Tx) -> Result[Option[codebase.Reply], codebase.Error] {
-                codebase.serve_request(tx, pin.schema, request, codebase.default_limits())
+            READ_STEPS,
+            scoped fn(
+                tx: store.Tx,
+                schema: codebase.Schema,
+            ) -> Result[Option[codebase.Reply], codebase.Error] {
+                codebase.serve_request(tx, schema, request, codebase.default_limits())
             },
         )? else {
             return Error(Failed("compiler did not request content"))
@@ -227,7 +206,7 @@ fn serve(
     }
 }
 
-fn communicate(pin: Pin, take child: Spawned) -> Result[Completed, codebase.Error] waits {
+fn communicate(pin: codebase.Pin, take child: Spawned) -> Result[Completed, codebase.Error] waits {
     let Spawned(take proc, Some(take stdin), Some(take stdout), _) = take child else {
         return Error(Failed("compiler requires stdin and stdout pipes"))
     }
@@ -395,7 +374,7 @@ fn compile(
     out: Stdout,
     o: Options,
 ) -> Result[u8, codebase.Error] waits {
-    let pin = pinned(dir, c)?
+    let pin = codebase.pinned(dir, c, PIN_BYTES)?
     let build = prepare(pin, o)?
     let done = communicate(pin, start_compiler(h, o, clone(build.argv))?)?
     stdout.write_bytes(out, done.output) ?=> |_| Failed("cannot write compiler output")

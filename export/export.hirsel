@@ -26,20 +26,24 @@ pub fn export_target(
     let (
         target_ref,
         ordered,
-    ) = look_pinned(
-        reader,
-        snapshot,
-        scoped fn(tx: store.Tx) -> Result[(codebase.Ref, List[codebase.Edition]), Error] {
-            let head = codebase.resolve_target(tx, schema, clone(project), clone(target))
-                ?=> Codebase
-            let editions = collect_ordered_history(
-                tx,
-                schema,
-                head.edition,
-                config.history_page_size,
-            )?
-            Ok((head, take editions))
-        },
+    ) = (
+        codebase.look_at(
+            reader,
+            snapshot,
+            LOOK_STEPS,
+            scoped fn(tx: store.Tx) -> Result[(codebase.Ref, List[codebase.Edition]), Error] {
+                let head = codebase.resolve_target(tx, schema, clone(project), clone(target))
+                    ?=> Codebase
+                let editions = collect_ordered_history(
+                    tx,
+                    schema,
+                    head.edition,
+                    config.history_page_size,
+                )?
+                Ok((head, take editions))
+            },
+        )
+            ?=> read_error
     )?
 
     let mut repo = open_or_init_repo(destination, config.bare, config.format, initial_branch)?
@@ -243,20 +247,10 @@ fn no_sign(_: Bytes) -> Result[Option[String], String] waits {
     Ok(None)
 }
 
-fn look_pinned[R](
-    reader: store.Reader,
-    snapshot: store.Snapshot,
-    body: scoped[view] fn(store.Tx) -> Result[R, Error],
-) -> Result[R, Error] waits {
-    let looked = store.look_scoped(reader, snapshot, Some(LOOK_STEPS), body) ?=> Store
-    match looked {
-        Seen(take seen) => {
-            let store.Seen(value: take value, ..) = take seen
-            take value
-        },
-        Failed(causes, _) => Error(Codebase(Failed(std.task.causes_text(causes)))),
-        Refused(capacity, _) => Error(Store(Full(capacity))),
-        Stopped(..) => Error(Codebase(OutOfTime)),
+fn read_error(take why: codebase.Error) -> Error {
+    match take why {
+        Store(take err) => Store(take err),
+        take other => Codebase(take other),
     }
 }
 
@@ -458,13 +452,17 @@ fn export_dir_pinned(
     if let Some(cached) = map.get(tree_cache, dir_id) {
         return Ok(clone(cached))
     }
-    let entries = look_pinned(
-        reader,
-        snapshot,
-        scoped fn(tx: store.Tx) -> Result[List[(Bytes, source_tree.directory.Entry)], Error] {
-            let node = codebase.read_directory(tx, schema, dir_id, limits) ?=> Codebase
-            Ok(source_tree.directory.entries(node))
-        },
+    let entries = (
+        codebase.look_at(
+            reader,
+            snapshot,
+            LOOK_STEPS,
+            scoped fn(tx: store.Tx) -> Result[List[(Bytes, source_tree.directory.Entry)], Error] {
+                let node = codebase.read_directory(tx, schema, dir_id, limits) ?=> Codebase
+                Ok(source_tree.directory.entries(node))
+            },
+        )
+            ?=> read_error
     )?
     let mut git_entries: List[git.tree.Entry] = list.with_capacity(list.len(entries))
     for (name, entry) in entries {
@@ -473,15 +471,19 @@ fn export_dir_pinned(
                 let git_blob_id = match map.get(blob_cache, blob_id) {
                     Some(cached) => clone(cached),
                     None => {
-                        let data = look_pinned(
-                            reader,
-                            snapshot,
-                            scoped fn(tx: store.Tx) -> Result[Bytes, Error] {
-                                Ok(
-                                    codebase.read_blob_bytes(tx, schema, blob_id, limits)
-                                        ?=> Codebase,
-                                )
-                            },
+                        let data = (
+                            codebase.look_at(
+                                reader,
+                                snapshot,
+                                LOOK_STEPS,
+                                scoped fn(tx: store.Tx) -> Result[Bytes, Error] {
+                                    Ok(
+                                        codebase.read_blob_bytes(tx, schema, blob_id, limits)
+                                            ?=> Codebase,
+                                    )
+                                },
+                            )
+                                ?=> read_error
                         )?
                         let id = git.repository.write_sound(mut repo, Blob, data) ?=> Git
                         map.insert(mut blob_cache, blob_id, clone(id))

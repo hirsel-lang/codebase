@@ -392,11 +392,12 @@ fn integrate(
     let planned = plan(mut db, o)
     store.close(take db) ?=> Store
     let candidate = planned?
-    let pin = pinned(dir, c)?
-    let input = inspect(
+    let pin = codebase.pinned(dir, c, PIN_BYTES)?
+    let input = codebase.inspect(
         pin,
-        scoped fn(tx: store.Tx) -> Result[MergeInput, codebase.Error] {
-            snapshots(tx, pin.schema, candidate)
+        READ_STEPS,
+        scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[MergeInput, codebase.Error] {
+            snapshots(tx, schema, candidate)
         },
     )?
     let (status, analysis) = if list.is_empty(input.clashes) {

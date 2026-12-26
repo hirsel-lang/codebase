@@ -5,7 +5,7 @@ This document defines the standalone public library surface of `hirsel.ai/codeba
 ## Package & Workspace Layout
 
 - **Repository:** `https://github.com/hirsel-lang/codebase`
-- **Workspace root:** `hirsel.hdata` (`pkg_v1.Workspace(members: ["core", "cli"])`)
+- **Workspace root:** `hirsel.hdata` (`core`, `cli`, `export` and `tests/agents`)
 - **Core library package:** `core/hirsel.hdata`
   - Package name: `"hirsel.ai/codebase"` (version `"0.1.0"`, `major: 0`)
   - Module: `codebase`
@@ -14,8 +14,7 @@ This document defines the standalone public library surface of `hirsel.ai/codeba
     - `("store", Toolchain(package: "store", major: 1, authority: []))`
     - `("source_tree", Published(...))` pinned from `git+https://github.com/hirsel-lang/git?dir=source_tree#554fbcfde9564cc2a99d84cd70a3d837253dee4a`
   - Zero Git, OS, UI, auth, network, or compiler-process dependencies.
-- **CLI & checkout-free build consumer:** `cli/hirsel.hdata` (`"hirsel.ai/codebase_cli"`), depends on `("codebase", Path(package: "hirsel.ai/codebase", major: 0, path: "../core", authority: []))`.
-- **Optional external packages (e.g. `export/`):** Reference core via `("codebase", Path(package: "hirsel.ai/codebase", major: 0, path: "../core", authority: []))` and `source_tree` via the same pinned Git dependency, keeping `core` completely free of Git dependencies.
+- **CLI and optional exporter:** Both use `Path(package: "hirsel.ai/codebase", major: 0, path: "../core", authority: [Dir, Clock, Tasks])` and the same pinned `source_tree`. Codebase core has no Git dependency.
 
 ## Content Identity & Storage Model
 
@@ -178,9 +177,58 @@ pub fn look[R](
     db: store.Db,
     body: scoped[view] fn(store.Tx) -> Result[R, Error],
 ) -> Result[R, Error] waits
+
+pub opaque type Pin
+
+pub fn pinned(d: Dir, c: Clock, pin_bytes: u64) -> Result[Pin, Error] waits
+
+pub fn inspect[R](
+    pin: Pin,
+    steps: u64,
+    body: scoped[view] fn(store.Tx, Schema) -> Result[R, Error],
+) -> Result[R, Error] waits
+
+pub fn look_at[R](
+    reader: store.Reader,
+    snapshot: store.Snapshot,
+    steps: u64,
+    body: scoped[view] fn(store.Tx) -> R,
+) -> Result[R, Error] waits
 ```
 
-Callers open their own `store.Db`, `store.Reader` or `store.ReadOnly` and pass a `Schema` and a `store.Tx` to the operations. An application with collections of its own calls `declare_schema` from its own declaration. Otherwise `open_schema` does it all.
+Open a read-only directory once with `pinned`. It binds the existing schema
+and captures one Store snapshot. Each `inspect` starts a short transaction
+on that snapshot. Separate reads see the same targets, editions and receipts
+across writer commits. Open a new pin for later writes.
+
+```hirsel
+let pin = codebase.pinned(dir, clock, 67108864)?
+let steps = 1099511627776u64
+let head = codebase.inspect(
+    pin, steps,
+    scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[codebase.Ref, codebase.Error] {
+        codebase.resolve_target(tx, s, project, "main")
+    },
+)?
+let receipts = codebase.inspect(
+    pin, steps,
+    scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[List[codebase.Receipt], codebase.Error] {
+        codebase.list_receipts_for_edition(tx, s, head.edition, 32)
+    },
+)?
+```
+
+`pin_bytes` bounds pinned cold pages. `steps` limits each transaction.
+File, page and receipt limits still belong to the individual operations.
+An exhausted step budget returns `OutOfTime`. A Store refusal becomes
+`Store(Full(...))`. The callback's own error passes through unchanged.
+An error leaves the pin reusable.
+
+Applications with a Store reader and snapshot can use `look_at`. Its outer
+result covers the read transaction and the callback value can carry the
+application's own errors. All original operations still accept a `store.Tx`
+and `Schema` directly. An application with collections of its own calls
+`declare_schema` from its declaration. Otherwise `open_schema` binds a writer.
 
 Writes that take a `mut tx` belong inside `commit`. When one returns an error, the transaction must be given up, which `commit` does if its body returns that error. An application that runs its own transactions must wait for the ticket before it reports success.
 

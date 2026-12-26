@@ -617,11 +617,12 @@ fn run(
         "integrate" => integrate(dir, c, r, tasks, h, out, o),
         "check" | "build" | "test" => compile(dir, c, r, tasks, h, out, o),
         "ls" | "cat" | "log" | "diff" | "receipts" => {
-            let pin = pinned(dir, c)?
-            let data = inspect(
+            let pin = codebase.pinned(dir, c, PIN_BYTES)?
+            let data = codebase.inspect(
                 pin,
-                scoped fn(tx: store.Tx) -> Result[Bytes, codebase.Error] {
-                    read_command(tx, pin.schema, o)
+                READ_STEPS,
+                scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[Bytes, codebase.Error] {
+                    read_command(tx, schema, o)
                 },
             )?
             stdout.write_bytes(out, data) ?=> |_| Failed("cannot write output")

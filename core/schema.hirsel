@@ -265,11 +265,56 @@ pub fn look[R](
     body: scoped[view] fn(store.Tx) -> Result[R, Error],
 ) -> Result[R, Error] waits {
     let reader = store.reader(db) ?=> Store
-    let looked = store.look_scoped(reader, store.snapshot(db), Some(STEPS), body) ?=> Store
+    look_at(reader, store.snapshot(db), STEPS, body)?
+}
+
+pub opaque type Pin {
+    reader: store.Reader,
+    snapshot: store.Snapshot,
+    schema: Schema,
+}
+
+/// Open one read-only view of a Codebase directory. The reader can pin up to
+/// `pin_bytes` bytes of cold pages. Open again to see subsequent writes.
+pub fn pinned(d: Dir, c: Clock, pin_bytes: u64) -> Result[Pin, Error] waits {
+    let opening = store.read_only_opening(d) ?=> Store
+    let ro = store.open_read_only(d, c, opening) ?=> Store
+    Ok(Pin(
+        reader: store.read_only_reader(ro, pin_bytes) ?=> Store,
+        snapshot: store.read_only_snapshot(ro),
+        schema: store.bind_read_only(ro, declare_schema) ?=> Store,
+    ))
+}
+
+/// Give each call a bounded transaction on the same snapshot and its bound schema.
+pub fn inspect[R](
+    pin: Pin,
+    steps: u64,
+    body: scoped[view] fn(store.Tx, Schema) -> Result[R, Error],
+) -> Result[R, Error] waits {
+    look_at(
+        pin.reader,
+        pin.snapshot,
+        steps,
+        scoped fn(tx: store.Tx) -> Result[R, Error] {
+            body(tx, pin.schema)
+        },
+    )?
+}
+
+/// For clients with their own reader and snapshot. Transaction errors stay separate
+/// from the value returned by the callback, which can use its own error type.
+pub fn look_at[R](
+    reader: store.Reader,
+    snapshot: store.Snapshot,
+    steps: u64,
+    body: scoped[view] fn(store.Tx) -> R,
+) -> Result[R, Error] waits {
+    let looked = store.look_scoped(reader, snapshot, Some(steps), body) ?=> Store
     match looked {
         Seen(take seen) => {
             let store.Seen(value: take value, ..) = take seen
-            take value
+            Ok(take value)
         },
         Failed(causes, _) => Error(Failed(std.task.causes_text(causes))),
         Refused(capacity, _) => Error(Store(Full(capacity))),

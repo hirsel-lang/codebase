@@ -153,8 +153,128 @@ fn launch_tree(x: Exec, build: Build) -> Result[Spawned, codebase.Error] waits {
     Ok(exec.spawn(x, launch) ?=> |_| Failed("cannot launch compiler"))
 }
 
-fn compile_tree(x: Exec, pin: Pin, build: Build) -> Result[Completed, codebase.Error] waits {
+fn compile_tree(
+    x: Exec,
+    pin: codebase.Pin,
+    build: Build,
+) -> Result[Completed, codebase.Error] waits {
     communicate(pin, launch_tree(x, build)?)
+}
+
+fn pinned_head(tx: store.Tx, s: codebase.Schema) -> Result[codebase.Ref, codebase.Error] {
+    codebase.resolve_target(tx, s, "p", "main")
+}
+
+@test
+fn pinned_reads_keep_one_view_across_writes(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), codebase.Error] waits {
+    let dir = temp(d)
+    let Error(Store(_)) = codebase.pinned(dir, c, PIN_BYTES) else {
+        fail("opened an empty directory as Codebase")
+    }
+    let mut db = writer(dir, c, r, tasks)?
+    let (schema, first) = start(mut db)?
+    let blob = codebase.stage_blob(mut db, schema, b"before", codebase.default_limits())?
+    let saved = import_files(
+        mut db,
+        schema,
+        first,
+        [
+            codebase.ImportFile(
+                path: "src/file",
+                next: File(id: blob.id, size: blob.size, executable: false),
+            ),
+        ],
+    )?
+    store.close(take db) ?=> Store
+    let pin = codebase.pinned(dir, c, PIN_BYTES)?
+    assert(codebase.inspect(pin, READ_STEPS, pinned_head)? == saved)
+
+    let mut again = writer(dir, c, r, tasks)?
+    let bound = codebase.open_schema(mut again)?
+    let after = import_files(mut again, bound, saved, [])?
+    store.close(take again) ?=> Store
+    let id = save_receipt(
+        dir,
+        c,
+        r,
+        tasks,
+        codebase.RecordReceipt(
+            edition: saved.edition,
+            root: saved.root,
+            job: codebase.BuildJob(
+                command: "check",
+                member: ".",
+                platform: "linux",
+                profile: "dev",
+                flags: [],
+            ),
+            lock: None,
+            toolchain: "test",
+            passed: true,
+            output: None,
+            diagnostics: "",
+            request_key: None,
+        ),
+    )?
+
+    let Error(OutOfTime) = codebase.inspect(pin, 1, pinned_head) else {
+        fail("ignored the caller's read bound")
+    }
+    let Error(
+        NoEdition(missing),
+    ) = codebase.inspect(
+        pin,
+        READ_STEPS,
+        scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[codebase.Edition, codebase.Error] {
+            codebase.read_edition(tx, s, after.edition)
+        },
+    ) else {
+        fail("a later edition was visible or the callback error was lost")
+    }
+    assert(missing == after.edition)
+    let current = codebase.pinned(dir, c, PIN_BYTES)?
+    for fresh in [false, true] {
+        let view_pin = if fresh {
+            view current
+        } else {
+            view pin
+        }
+        let head = codebase.inspect(view_pin, READ_STEPS, pinned_head)?
+        assert(
+            head
+                == if fresh {
+                    after
+                } else {
+                    saved
+                },
+        )
+        codebase.inspect(
+            view_pin,
+            READ_STEPS,
+            scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[(), codebase.Error] {
+                let limits = codebase.default_limits()
+                let ed = codebase.read_edition(tx, s, head.edition)?
+                let file = codebase.read_path(tx, s, ed.root, "src/file", limits)?
+                let rows = codebase.list_receipts_for_edition(tx, s, saved.edition, 2)?
+                if fresh {
+                    assert(file == None && list.len(rows) == 1 && rows[0].id == id)
+                } else {
+                    let Some(Leaf(id: content, ..)) = file else {
+                        fail("lost a pinned file")
+                    }
+                    assert(codebase.read_blob_bytes(tx, s, content, limits)? == b"before")
+                    assert(list.is_empty(rows))
+                }
+                Ok(())
+            },
+        )?
+    }
+    Ok(())
 }
 
 @test
@@ -209,7 +329,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     assert(result.is_err(parse(["build", "db", "p", "-o", "a", "-o", "b"])))
     assert(result.is_err(parse(["check", "db", "p", "--grant", "Stdout"])))
     let o = parse(args)?
-    let pin = pinned(dir, c)?
+    let pin = codebase.pinned(dir, c, PIN_BYTES)?
     let build = prepare(pin, o)?
     let child = launch_tree(x, build)?
     let mut again = writer(dir, c, r, tasks)?
@@ -240,23 +360,18 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
         fail(result.unwrap(string.from_utf8(clone(done.output))))
     }
     assert(done.demand.dirs == 2 && done.demand.files == 3)
-    let payload = inspect(
+    let payload = codebase.inspect(
         pin,
-        scoped fn(tx: store.Tx) -> Result[u64, codebase.Error] {
+        READ_STEPS,
+        scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[u64, codebase.Error] {
             let Some(
                 Folder(id: src, ..),
-            ) = codebase.read_path(
-                tx,
-                pin.schema,
-                good.root,
-                "src",
-                codebase.default_limits(),
-            )? else {
+            ) = codebase.read_path(tx, schema, good.root, "src", codebase.default_limits())? else {
                 fail("missing src")
             }
             Ok(
-                list.len(codebase.read_directory_bytes(tx, pin.schema, good.root)?)
-                    + list.len(codebase.read_directory_bytes(tx, pin.schema, src)?),
+                list.len(codebase.read_directory_bytes(tx, schema, good.root)?)
+                    + list.len(codebase.read_directory_bytes(tx, schema, src)?),
             )
         },
     )?
@@ -301,7 +416,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
         list.push(mut changed, clone(arg))
     }
     let bad_options = parse(changed)?
-    let newer = pinned(dir, c)?
+    let newer = codebase.pinned(dir, c, PIN_BYTES)?
     assert(prepare(newer, o)?.head == moved && prepare(pin, o)?.head == good)
     let bad = prepare(newer, bad_options)?
     assert(bad.head == draft && bad.base == Some(good.root))
@@ -315,11 +430,11 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     let Error(WrongRoot(..)) = save_receipt(dir, c, r, tasks, refused) else {
         fail("wrong root recorded")
     }
-    let final_pin = pinned(dir, c)?
-    inspect(
+    let final_pin = codebase.pinned(dir, c, PIN_BYTES)?
+    codebase.inspect(
         final_pin,
-        scoped fn(tx: store.Tx) -> Result[(), codebase.Error] {
-            let schema = view final_pin.schema
+        READ_STEPS,
+        scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[(), codebase.Error] {
             let results = codebase.list_receipts_for_edition(tx, schema, draft.edition, 10)?
             assert(list.len(results) == 1 && !results[0].passed && results[0].root == draft.root)
             let previous = option.unwrap(
