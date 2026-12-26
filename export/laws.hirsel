@@ -82,6 +82,32 @@ fn setup_rich_project(
 
     // Edition 2: import base tree with regular, executable, empty, binary, symlink, nested dir,
     // and a file we will later delete.
+    let mut files: List[
+        codebase.ImportFile,
+    ] = [
+        codebase.ImportFile(path: "README.md", next: text_file("hello world\n")),
+        codebase.ImportFile(path: "bin/run.sh", next: exec_file("#!/bin/sh\necho hi\n")),
+        codebase.ImportFile(path: "empty.txt", next: file_next([], false)),
+        codebase.ImportFile(path: "data/blob.bin", next: file_next(clone(bin_bytes), false)),
+        codebase.ImportFile(path: "bin/latest", next: link_next("run.sh")),
+        codebase.ImportFile(path: "obsolete/drop.txt", next: text_file("remove me\n")),
+    ]
+    for i in 0u64 .. 76 {
+        let key = i % 53
+        let data = raw_bytes("entry \(key)")
+        if key == i {
+            stage_raw(mut db, schema, data)?
+        }
+        let path = if i == 42 {
+            "wide/part42/inner"
+        } else {
+            "wide/part\(i)"
+        }
+        list.push(
+            mut files,
+            codebase.ImportFile(path: take path, next: file_next(data, i % 2 == 0)),
+        )
+    }
     let head1 = codebase.import_tree(
         mut db,
         schema,
@@ -89,17 +115,7 @@ fn setup_rich_project(
             project: "demo",
             target: "main",
             expected: head0,
-            files: [
-                codebase.ImportFile(path: "README.md", next: text_file("hello world\n")),
-                codebase.ImportFile(path: "bin/run.sh", next: exec_file("#!/bin/sh\necho hi\n")),
-                codebase.ImportFile(path: "empty.txt", next: file_next([], false)),
-                codebase.ImportFile(
-                    path: "data/blob.bin",
-                    next: file_next(clone(bin_bytes), false),
-                ),
-                codebase.ImportFile(path: "bin/latest", next: link_next("run.sh")),
-                codebase.ImportFile(path: "obsolete/drop.txt", next: text_file("remove me\n")),
-            ],
+            files: take files,
             author: "ada",
             message: "import base files",
             request_key: None,

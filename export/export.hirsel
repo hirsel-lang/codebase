@@ -18,7 +18,7 @@ pub fn export_target(
     config: Config,
 ) -> Result[Exported, Error] waits {
     let ref_name = resolve_ref_name(target, config.ref_name)?
-    let initial_branch = initial_branch_for(ref_name, target)?
+    let initial_branch = initial_branch_for(ref_name, target)
     if config.history_page_size == 0 {
         return Error(InvalidPageSize)
     }
@@ -181,7 +181,7 @@ pub fn write_snapshot(
     config: Config,
 ) -> Result[Exported, Error] waits {
     let ref_name = resolve_ref_name(snapshot.target, config.ref_name)?
-    let initial_branch = initial_branch_for(ref_name, snapshot.target)?
+    let initial_branch = initial_branch_for(ref_name, snapshot.target)
 
     let mut repo = open_or_init_repo(destination, config.bare, config.format, initial_branch)?
     let existing = read_existing_ref(mut repo, ref_name)?
@@ -270,16 +270,27 @@ fn resolve_ref_name(target: String, custom: Option[String]) -> Result[String, Er
     Ok(take name)
 }
 
-fn initial_branch_for(ref_name: String, target: String) -> Result[String, Error] {
+fn initial_branch_for(ref_name: String, target: String) -> String {
     if let Some(branch) = string.strip_prefix(ref_name, "refs/heads/") {
-        let _ = git.repository.check_first_branch(clone(branch))
-            ?=> |_| InvalidRefName(clone(ref_name))
-        return Ok(clone(branch))
+        return clone(branch)
     }
     if result.is_ok(git.repository.check_first_branch(clone(target))) {
-        return Ok(clone(target))
+        return clone(target)
     }
-    Ok("main")
+    "main"
+}
+
+fn complete_chain(page: List[codebase.Edition]) -> bool {
+    for i in 0u64 .. list.len(page) {
+        let parents = page[i].parents
+        if i + 1 == list.len(page) {
+            return list.len(parents) == 0
+        }
+        if list.len(parents) != 1 || parents[0] != page[i + 1].id {
+            return false
+        }
+    }
+    false
 }
 
 fn collect_ordered_history(
@@ -288,15 +299,14 @@ fn collect_ordered_history(
     tip_edition: codebase.EditionId,
     page_size: u64,
 ) -> Result[List[codebase.Edition], Error] {
+    let mut page = codebase.walk_history(tx, schema, tip_edition, page_size) ?=> Codebase
+    if complete_chain(page) {
+        list.reverse(mut page)
+        return Ok(take page)
+    }
     let mut seen: Map[codebase.EditionId, codebase.Edition] = map.new()
     let mut frontier: heap.Heap[codebase.EditionId] = heap.new()
-    push_frontier(mut frontier, tip_edition)
-    while heap.len(frontier) > 0 {
-        let start = pop_frontier(mut frontier)
-        if map.contains(seen, start) {
-            continue
-        }
-        let page = codebase.walk_history(tx, schema, start, page_size) ?=> Codebase
+    loop {
         let mut newly_added: List[codebase.EditionId] = []
         for take ed in take page {
             let id = ed.id
@@ -315,8 +325,17 @@ fn collect_ordered_history(
                 }
             }
         }
+        loop {
+            if heap.len(frontier) == 0 {
+                return topo_sort_editions(take seen)
+            }
+            let start = pop_frontier(mut frontier)
+            if !map.contains(seen, start) {
+                page = codebase.walk_history(tx, schema, start, page_size) ?=> Codebase
+                break
+            }
+        }
     }
-    topo_sort_editions(take seen)
 }
 
 fn push_frontier(mut frontier: heap.Heap[codebase.EditionId], id: codebase.EditionId) {
@@ -439,6 +458,44 @@ fn collect_dir_tx(
     Ok(())
 }
 
+type BlobBatch = Map[codebase.Digest, Result[Bytes, codebase.Error]]
+
+fn read_leaf_batch(
+    tx: store.Tx,
+    schema: codebase.Reads,
+    entries: List[(Bytes, source_tree.directory.Entry)],
+    start: u64,
+    limits: codebase.Limits,
+    cached: Map[codebase.Digest, git.object.Id],
+) -> BlobBatch {
+    let mut batch: BlobBatch = map.new()
+    let mut held = 0u64
+    for i in start .. order.min(list.len(entries), start + 32) {
+        let (_, Leaf(id: id, size: size, ..)) = entries[i] else {
+            break
+        }
+        if map.contains(cached, id) || map.contains(batch, id) {
+            continue
+        }
+        if held > 0 && size > 1048576 - held {
+            break
+        }
+        let data = codebase.read_blob_bytes(tx, schema, id, limits)
+        let stop = match data {
+            Ok(raw) => {
+                held += list.len(raw)
+                held >= 1048576
+            },
+            Error(_) => true,
+        }
+        map.insert(mut batch, id, take data)
+        if stop {
+            break
+        }
+    }
+    take batch
+}
+
 fn export_dir_pinned(
     reader: store.Reader,
     snapshot: store.Snapshot,
@@ -464,27 +521,44 @@ fn export_dir_pinned(
         )
             ?=> read_error
     )?
+    let mut batch: BlobBatch = map.new()
     let mut git_entries: List[git.tree.Entry] = list.with_capacity(list.len(entries))
-    for (name, entry) in entries {
+    for i in 0u64 .. list.len(entries) {
+        let (name, entry) = entries[i]
         match entry {
             Leaf(kind: kind, id: blob_id, ..) => {
                 let git_blob_id = match map.get(blob_cache, blob_id) {
                     Some(cached) => clone(cached),
                     None => {
-                        let data = (
-                            codebase.look_at(
+                        if map.len(batch) == 0 && i + 1 < list.len(entries) {
+                            if let Ok(
+                                take next,
+                            ) = codebase.look_at(
                                 reader,
                                 snapshot,
                                 LOOK_STEPS,
-                                scoped fn(tx: store.Tx) -> Result[Bytes, Error] {
-                                    Ok(
-                                        codebase.read_blob_bytes(tx, schema, blob_id, limits)
-                                            ?=> Codebase,
-                                    )
+                                scoped fn(tx: store.Tx) -> BlobBatch {
+                                    read_leaf_batch(tx, schema, entries, i, limits, blob_cache)
                                 },
+                            ) {
+                                batch = take next
+                            }
+                        }
+                        let data = match map.remove(mut batch, blob_id) {
+                            Some(take result) => (take result) ?=> Codebase,
+                            None => (
+                                codebase.look_at(
+                                    reader,
+                                    snapshot,
+                                    LOOK_STEPS,
+                                    scoped fn(tx: store.Tx) -> Result[Bytes, codebase.Error] {
+                                        codebase.read_blob_bytes(tx, schema, blob_id, limits)
+                                    },
+                                )
+                                    ?=> read_error
                             )
-                                ?=> read_error
-                        )?
+                                ?=> Codebase,
+                        }
                         let id = git.repository.write_sound(mut repo, Blob, data) ?=> Git
                         map.insert(mut blob_cache, blob_id, clone(id))
                         take id
@@ -600,9 +674,8 @@ fn open_or_init_repo(
     format: git.object.Format,
     initial_branch: String,
 ) -> Result[git.repository.Repository, Error] waits {
-    let has_head = result.is_ok(host.stat(destination, "HEAD"))
-    let has_objects = result.is_ok(host.stat(destination, "objects"))
-    if has_head && has_objects {
+    if result.is_ok(host.stat(destination, "HEAD"))
+        && result.is_ok(host.stat(destination, "objects")) {
         return Ok(git.repository.open(destination, destination, Verified) ?=> Git)
     }
     if result.is_ok(host.stat(destination, ".git")) {
