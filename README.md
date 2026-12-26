@@ -71,6 +71,8 @@ The CLI pins a read-only snapshot, starts Hirsel and serves requested directorie
 
 Use `--member PATH` for a workspace member. The compiler reads the stored lock and needs dependencies already in the package store. Pass `--package-store DIR` or `--frozen` as needed. The default compiler cache is `.codebase-cache`. `--code-store DIR` selects another directory under the working directory or user cache. `--base-edition N` is a reuse hint. The compiler decides which cached work remains valid.
 
+For programs that take grants at build time, pass repeated `--grant KIND` to `codebase build`, for example `--grant Stdin --grant Stdout --grant Stderr --grant Dir=.`. Use `--grant Dir=PATH` for a directory because the compiler rejects `--dir` with `--source-tree`. These flags apply to the program being built. Codebase forwards them in order and includes them in the stored build job. The compiler still reads the source from the pinned edition.
+
 Replace the example test selector with the full definition path from your package. Builds accept `-o FILE` or `--emit recipe`. Builds and tests accept `--target-triple TRIPLE` and `--profile dev|release` (`--release` selects release). With `--json`, the CLI checks the reported root, profile, demand counts and exit status, and records the compiler identity and available lock and output digests. `--toolchain ID` requires JSON and checks that identity. Plain output records the compiler command name or path instead. The CLI forwards compiler stdout and exit status. Store retains up to 4 MiB of diagnostics per receipt and a digest for longer output.
 
 ## Run the laws

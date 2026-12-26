@@ -117,7 +117,7 @@ fn save_draft(
 }
 
 const MANIFEST: String =
-    #|pkg_v1.Package(name: "local/tool", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("src/main.hirsel", "main")], dependencies: [], program: Some(Program(module: Some("main"), grants: Some([]))))
+    #|pkg_v1.Package(name: "local/tool", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("src/main.hirsel", "main")], dependencies: [])
     #|
 
 const LOCK: String =
@@ -136,7 +136,7 @@ const LOCK: String =
     #|
 
 const SOURCE: String =
-    #|pub fn main() -> Result[(), Exit] { Ok(()) }
+    #|pub fn main(input: Stdin, out: Stdout, err: Stderr, dir: Dir) -> Result[(), Exit] { Ok(()) }
     #|@test
     #|fn example() { assert(true) }
     #|
@@ -187,7 +187,27 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     let cache = "compiler-\(host.mono_ns(c))"
     let args: List[
         String,
-    ] = ["build", "db", "p", "--json", "--code-store", clone(cache), "-o", "\(cache)-program"]
+    ] = [
+        "build",
+        "db",
+        "p",
+        "--json",
+        "--code-store",
+        clone(cache),
+        "-o", "\(cache)-program",
+        "--grant",
+        "Stdin",
+        "--grant",
+        "Dir=.",
+        "--grant",
+        "Stdout",
+        "--grant",
+        "Stderr",
+    ]
+    assert(result.is_err(parse(["build", "db", "p", "--dir", "."])))
+    assert(result.is_err(parse(["build", "db", "p", "--grant"])))
+    assert(result.is_err(parse(["build", "db", "p", "-o", "a", "-o", "b"])))
+    assert(result.is_err(parse(["check", "db", "p", "--grant", "Stdout"])))
     let o = parse(args)?
     let pin = pinned(dir, c)?
     let build = prepare(pin, o)?
@@ -248,6 +268,21 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
                 + string.byte_len(SOURCE),
     )
     let record = receipt(o, build, done)?
+    assert(
+        record.job.flags
+            == [
+                "--json",
+                "-o", "\(cache)-program",
+                "--grant",
+                "Stdin",
+                "--grant",
+                "Dir=.",
+                "--grant",
+                "Stdout",
+                "--grant",
+                "Stderr",
+            ],
+    )
     assert(
         record.passed
             && record.output != None

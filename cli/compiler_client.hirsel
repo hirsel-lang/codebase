@@ -114,6 +114,10 @@ fn prepare(pin: Pin, o: Options) -> Result[Build, codebase.Error] waits {
             list.push(mut flags, clone(arg))
         }
     }
+    for grant in o.grants {
+        list.push(mut flags, "--grant")
+        list.push(mut flags, clone(grant))
+    }
     for flag in flags {
         list.push(mut argv, raw(flag))
     }

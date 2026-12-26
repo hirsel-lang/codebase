@@ -4,6 +4,7 @@ const USAGE: String =
     #|  branch CHANGE | edit CHANGE | propose CHANGE | review PROPOSAL | land PROPOSAL
     #|  rebase CHANGE | resolve CONFLICT | revert --target NAME --to-edition N
     #|  check | build | test [--member PATH] [--base-edition N] [--json]
+    #|Build accepts repeated --grant KIND (including Dir=PATH).
     #|Select with --target NAME (default main), --edition N or --change NAME.
     #|Guard updates with --expected-edition N --expected-gen G.
     #|Edits take --put PATH FILE, --put-exec PATH FILE, --link PATH TARGET, --rm PATH or --mv FROM TO.
@@ -21,6 +22,7 @@ type Options {
     arg: String,
     right: String,
     values: Map[String, String],
+    grants: List[String],
     operations: List[Operation],
 }
 
@@ -71,7 +73,7 @@ fn allowed(command: String) -> Result[String, codebase.Error] {
         "rebase" => Ok("\(update)--target --message "),
         "receipts" => Ok(" --edition "),
         "check" => Ok(compiler),
-        "build" => Ok("\(compiler)--release --target-triple -o --emit "),
+        "build" => Ok("\(compiler)--release --target-triple -o --emit --grant "),
         "test" => Ok("\(compiler)--release --target-triple --all --exact "),
         _ => Error(Failed("unknown command '\(command)'")),
     }
@@ -114,6 +116,7 @@ fn parse(words: List[String]) -> Result[Options, codebase.Error] {
             ""
         },
         values: map.new(),
+        grants: [],
         operations: [],
     )
     while at < list.len(words) {
@@ -136,7 +139,9 @@ fn parse(words: List[String]) -> Result[Options, codebase.Error] {
         if at + count > list.len(words) {
             return Error(Failed("missing argument for \(flag)"))
         }
-        if count == 2 || flag == "--rm" {
+        if flag == "--grant" {
+            list.push(mut o.grants, clone(words[at]))
+        } else if count == 2 || flag == "--rm" {
             list.push(
                 mut o.operations,
                 Operation(
