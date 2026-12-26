@@ -168,6 +168,9 @@ pub fn reads(schema: Schema) -> Reads
 /// `store.bind_declaration`, `store.bind_read_only` and `store.bind_snapshot`.
 pub fn declare_schema(mut d: store.Declare) -> Result[Schema, store.Error]
 
+/// Choose a part width of 1 through 1,048,576 bytes for new uploads.
+pub fn declare_chunked(mut d: store.Declare, chunk: u32) -> Result[Schema, store.Error]
+
 /// Creates the collections in a new Store and finds them again in one that has them.
 pub fn open_schema(mut db: store.Db) -> Result[Schema, Error] waits
 
@@ -337,6 +340,16 @@ pub fn read_directory(
 
 pub fn read_blob_size(tx: store.Tx, schema: Reads, blob_id: Digest) -> Result[u64, Error]
 
+/// Reads only overlapping chunks of a sealed file. The result stops at the end of the file.
+pub fn read_blob_range(
+    tx: store.Tx,
+    schema: Reads,
+    blob_id: Digest,
+    offset: u64,
+    length: u64,
+    limits: Limits,
+) -> Result[Bytes, Error]
+
 /// The bytes of a file or of a link's target, checked against their ID. Whether they are a file, an
 /// executable or a link is said by the directory entry.
 pub fn read_blob_bytes(
@@ -386,6 +399,36 @@ pub fn diff_roots(
 `list_tree_page` and `diff_roots` order whole paths by their bytes, so `a.txt` comes before `a/b`.
 
 ## Content
+
+For a service handling one transaction per call, choose a chunk width when declaring the schema.
+Keep an opaque `Upload` per active transfer in the service's own Store rows. Part zero starts a
+transfer or restarts it from the beginning. Send consecutive parts of that width, with a possibly
+shorter last part. Retrying a subsequent part with identical bytes leaves it unchanged. At the end
+pass the expected content ID and size to `seal_upload` and remove the cursor in the same transaction.
+For empty files pass `None`. Sealing checks the full SHA-256 before attaching the staged chunks.
+Abandoning a transfer leaves its chunks for `sweep_uploads`. A range read touches only the chunks
+that intersect the request. Use `read_blob_bytes` for full-file digest verification on read.
+
+```hirsel
+pub opaque type Upload: codec + shareable + send
+
+pub fn stage_part(
+    mut tx: store.Tx,
+    schema: Schema,
+    previous: Option[Upload],
+    index: u64,
+    data: Bytes,
+    limits: Limits,
+) -> Result[Upload, Error]
+
+pub fn seal_upload(
+    mut tx: store.Tx,
+    schema: Schema,
+    upload: Option[Upload],
+    content: Content,
+    limits: Limits,
+) -> Result[Content, Error]
+```
 
 ```hirsel
 /// Content that the Store holds, as an edit names it.
@@ -713,6 +756,18 @@ pub fn edit_change(
     mut tx: store.Tx,
     schema: Schema,
     request: EditChange,
+    limits: Limits,
+) -> Result[Saved, Error]
+
+/// A deliberate save makes a new edition even for identical bytes.
+/// With (target, observed), apply the batch to observed.root and guard both that target and
+/// request.expected. Either move leaves the change untouched and keeps a StaleWrite conflict.
+/// Both refs participate in the request fingerprint.
+pub fn save_draft(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: EditChange,
+    onto: Option[(String, Ref)],
     limits: Limits,
 ) -> Result[Saved, Error]
 

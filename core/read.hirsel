@@ -110,6 +110,39 @@ pub fn read_blob_bytes(
     Ok(take data)
 }
 
+/// Read only overlapping chunks of a sealed file. The result stops at the end of the file.
+pub fn read_blob_range(
+    tx: store.Tx,
+    schema: Reads,
+    blob_id: Digest,
+    offset: u64,
+    length: u64,
+    limits: Limits,
+) -> Result[Bytes, Error] {
+    let info = content_info(tx, schema, blob_id)?
+    let Some(span) = store.blob_span(info, offset, length) else {
+        return Ok([])
+    }
+    check_size(FileBytes, span.len, limits.tree.file)?
+    let mut data: Bytes = list.with_capacity(span.len)
+    let mut skip = span.skip
+    for i in span.first .. span.last + 1 {
+        let Some(part) = store.blob_chunk(tx, schema.contents, info, i) ?=> Store else {
+            return Error(WrongContent(blob_id))
+        }
+        let end = order.min(list.len(part), skip + span.len - list.len(data))
+        if end <= skip {
+            return Error(WrongContent(blob_id))
+        }
+        list.append(mut data, list.slice(part, skip, end))
+        skip = 0
+    }
+    if list.len(data) != span.len {
+        return Error(WrongContent(blob_id))
+    }
+    Ok(take data)
+}
+
 /// The entry at a path below a root, or None. Reads one directory for each name in the path.
 pub fn read_path(
     tx: store.Tx,

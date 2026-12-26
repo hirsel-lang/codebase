@@ -66,6 +66,103 @@ pub fn put_blob(
     put_content(mut tx, schema, data)
 }
 
+/// Keep this cursor with the caller's upload session. Only a verified seal makes bytes visible.
+pub opaque type Upload: codec + shareable + send {
+    handle: store.BlobUpload,
+}
+
+/// Part zero starts or restarts an upload. Subsequent parts are consecutive and retryable.
+pub fn stage_part(
+    mut tx: store.Tx,
+    schema: Schema,
+    previous: Option[Upload],
+    index: u64,
+    data: Bytes,
+    limits: Limits,
+) -> Result[Upload, Error] {
+    let blobs = view schema.access.contents
+    let width: u64 = int.widen(store.blob_limits(blobs).chunk)
+    let size = list.len(data)
+    let bound = order.min(limits.tree.file, CONTENT_LIMIT)
+    check_size(FileBytes, size, width)?
+    if size == 0 || index >= (bound + width - 1) / width {
+        return Error(TooLarge(what: FileBytes, size, limit: bound))
+    }
+    check_size(FileBytes, index * width + size, bound)?
+    let handle = if index == 0 {
+        if let Some(old) = previous {
+            let _ = store.blob_abort(mut tx, blobs, old.handle) ?=> Store
+        }
+        store.blob_begin(mut tx, blobs) ?=> Store
+    } else {
+        let Some(old) = previous else {
+            return Error(Failed("missing upload"))
+        }
+        let Some(info) = store.blob_staged(tx, blobs, old.handle) ?=> Store else {
+            return Error(Failed("expired upload"))
+        }
+        if index < info.chunks {
+            if let Some(part) = store.blob_chunk(tx, blobs, info, index) ?=> Store {
+                if part == data {
+                    return Ok(clone(old))
+                }
+            }
+            return Error(Failed("part changed"))
+        }
+        if index != info.chunks || info.size != index * width {
+            return Error(Failed("noncontiguous upload"))
+        }
+        old.handle
+    }
+    let _ = store.blob_append(mut tx, blobs, handle, data) ?=> Store
+    Ok(Upload(handle))
+}
+
+/// Verify every staged byte in order, then attach once without rewriting the payload.
+pub fn seal_upload(
+    mut tx: store.Tx,
+    schema: Schema,
+    upload: Option[Upload],
+    content: Content,
+    limits: Limits,
+) -> Result[Content, Error] {
+    check_size(FileBytes, content.size, order.min(limits.tree.file, CONTENT_LIMIT))?
+    let blobs = view schema.access.contents
+    if has_content(tx, schema.access, content)? {
+        if let Some(old) = upload {
+            let _ = store.blob_abort(mut tx, blobs, old.handle) ?=> Store
+        }
+        return Ok(content)
+    }
+    let Some(pending) = upload else {
+        if content.size != 0 {
+            return Error(NoContent(content.id))
+        }
+        if content.id != std.sha256.hash(b"") {
+            return Error(WrongContent(content.id))
+        }
+        return put_content(mut tx, schema, b"")
+    }
+    let Some(info) = store.blob_staged(tx, blobs, pending.handle) ?=> Store else {
+        return Error(NoContent(content.id))
+    }
+    if info.size != content.size {
+        return Error(WrongSize(id: content.id, stored: info.size, named: content.size))
+    }
+    let mut hash = std.sha256.start()
+    for i in 0u64 .. info.chunks {
+        let Some(part) = store.blob_chunk(tx, blobs, info, i) ?=> Store else {
+            return Error(WrongContent(content.id))
+        }
+        std.sha256.add(mut hash, part, 0, list.len(part))
+    }
+    if std.sha256.finish(hash) != content.id {
+        return Error(WrongContent(content.id))
+    }
+    let _ = store.blob_attach(mut tx, blobs, content.id, pending.handle) ?=> Store
+    Ok(content)
+}
+
 /// Removes up to `limit` rows of uploads that began before `stale_before_ms` and never became
 /// content, and returns how many it removed. Zero means that none are left.
 pub fn sweep_uploads(
@@ -89,7 +186,7 @@ fn check_link(target: Bytes, limits: Limits) -> Result[(), Error] {
 
 fn stage(mut db: store.Db, schema: Schema, data: Bytes) -> Result[Content, Error] waits {
     let content = Content(id: std.sha256.hash(data), size: list.len(data))
-    let chunk: u64 = int.widen(CHUNK)
+    let chunk: u64 = int.widen(store.blob_limits(schema.access.contents).chunk)
     if content.size <= chunk {
         let _ = transact(
             mut db,
@@ -135,9 +232,10 @@ fn finish_upload(
     upload: store.BlobUpload,
     data: Bytes,
 ) -> Result[(), Error] waits {
+    let width: u64 = int.widen(store.blob_limits(schema.access.contents).chunk)
     let mut from = 0u64
     while from < content.size {
-        let to = order.min(from + int.widen(CHUNK), content.size)
+        let to = order.min(from + width, content.size)
         let _ = transact(
             mut db,
             scoped fn(mut tx: store.Tx) -> Result[(), Error] {
@@ -180,9 +278,10 @@ fn attach(mut tx: store.Tx, schema: Schema, content: Content, data: Bytes) -> Re
         return Ok(())
     }
     let upload = store.blob_begin(mut tx, schema.access.contents) ?=> Store
+    let width: u64 = int.widen(store.blob_limits(schema.access.contents).chunk)
     let mut from = 0u64
     while from < content.size {
-        let to = order.min(from + int.widen(CHUNK), content.size)
+        let to = order.min(from + width, content.size)
         let _ = store.blob_append(
             mut tx,
             schema.access.contents,

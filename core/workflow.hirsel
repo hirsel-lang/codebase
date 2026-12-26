@@ -450,13 +450,41 @@ pub fn edit_change(
     request: EditChange,
     limits: Limits,
 ) -> Result[Saved, Error] {
-    let call = lookup_call(
-        tx,
-        schema,
-        request.project,
-        request.request_key,
-        edit_fingerprint(request),
-    )?
+    save_edit(mut tx, schema, request, None, false, limits)
+}
+
+/// Record a new edition even for identical bytes. With an observed target, apply the edits to
+/// that exact tree instead of merging. A move of either reference keeps the losing tree.
+pub fn save_draft(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: EditChange,
+    onto: Option[(String, Ref)],
+    limits: Limits,
+) -> Result[Saved, Error] {
+    save_edit(mut tx, schema, request, onto, true, limits)
+}
+
+fn save_edit(
+    mut tx: store.Tx,
+    schema: Schema,
+    request: EditChange,
+    onto: Option[(String, Ref)],
+    versioned: bool,
+    limits: Limits,
+) -> Result[Saved, Error] {
+    let fingerprint = if versioned {
+        let mut print = printed("save_draft")
+        print_digest(mut print, edit_fingerprint(request))
+        if let Some((name, head)) = onto {
+            print_text(mut print, name)
+            print_ref(mut print, head)
+        }
+        std.sha256.hash(print)
+    } else {
+        edit_fingerprint(request)
+    }
+    let call = lookup_call(tx, schema, request.project, request.request_key, fingerprint)?
     if let Some(answer) = call.answer {
         return match answer {
             Moved(tip) => Ok(Saved(tip)),
@@ -472,22 +500,37 @@ pub fn edit_change(
     }
     check_contents(tx, schema.access, request.edits)?
     let mut held = 0u64
-    let expected = request.expected.root
+    let (expected, base, current) = match onto {
+        None => (request.expected.root, change.base, true),
+        Some((target, observed)) => {
+            let head = resolve_target(tx, schema.access, request.project, target)?
+            let edition = edition_in(tx, schema.access, request.project, observed.edition)?
+            if edition.root != observed.root {
+                return Error(StaleRef(current: head))
+            }
+            (observed.root, observed.edition, observed == head)
+        },
+    }
     match applied(tx, schema.access, expected, clone(request.edits), limits, mut held) {
         Ok(take made) => {
             keep_links(mut tx, schema, request.edits)?
             keep_directories(mut tx, schema, made.delta)?
-            if request.expected == tip {
-                if made.root == tip.root {
+            if request.expected == tip && current {
+                if !versioned && made.root == tip.root {
                     end_call(mut tx, schema, call, Moved(tip))?
                     return Ok(Saved(tip))
+                }
+                let parents: List[EditionId] = if option.is_some(onto) && base != tip.edition {
+                    [base, tip.edition]
+                } else {
+                    [tip.edition]
                 }
                 let next = save(
                     mut tx,
                     schema,
                     change,
-                    [tip.edition],
-                    change.base,
+                    parents,
+                    base,
                     made.root,
                     request.author,
                     request.message,
@@ -501,6 +544,7 @@ pub fn edit_change(
                 mut tx,
                 schema,
                 request,
+                onto,
                 tip,
                 made.root,
                 joined.root,
@@ -515,8 +559,18 @@ pub fn edit_change(
                 theirs,
                 draft,
                 take clashes,
-            ) = wrong_guards(mut tx, schema, tip.root, request.edits, limits)?
-            let id = add_stale(mut tx, schema, request, tip, theirs, draft, take clashes)?
+            ) = wrong_guards(
+                mut tx,
+                schema,
+                if option.is_some(onto) {
+                    expected
+                } else {
+                    tip.root
+                },
+                request.edits,
+                limits,
+            )?
+            let id = add_stale(mut tx, schema, request, onto, tip, theirs, draft, take clashes)?
             end_call(mut tx, schema, call, Clashed(id))?
             Ok(Stale(id))
         },
@@ -1883,6 +1937,7 @@ fn add_stale(
     mut tx: store.Tx,
     schema: Schema,
     request: EditChange,
+    onto: Option[(String, Ref)],
     tip: Ref,
     theirs_root: Digest,
     draft_root: Digest,
@@ -1895,9 +1950,15 @@ fn add_stale(
             project: clone(request.project),
             change: clone(request.change),
             kind: StaleWrite,
-            target: None,
+            target: match onto {
+                Some((target, _)) => Some(clone(target)),
+                None => None,
+            },
             proposal: None,
-            base_root: request.expected.root,
+            base_root: match onto {
+                Some((_, observed)) => observed.root,
+                None => request.expected.root,
+            },
             ours: tip,
             theirs_root,
             theirs_edition: None,

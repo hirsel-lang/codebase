@@ -8,6 +8,10 @@ fn memory(c: Clock, r: Random) -> Result[store.Db, Error] {
 
 fn begin(mut db: store.Db) -> Result[(Schema, Ref), Error] waits {
     let schema = open_schema(mut db)?
+    create_main(mut db, schema)
+}
+
+fn create_main(mut db: store.Db, schema: Schema) -> Result[(Schema, Ref), Error] waits {
     let head = commit(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
@@ -24,7 +28,7 @@ fn begin(mut db: store.Db) -> Result[(Schema, Ref), Error] waits {
             )
         },
     )?
-    Ok((schema, head))
+    Ok((clone(schema), head))
 }
 
 fn raw(text: String) -> Bytes {
@@ -443,6 +447,114 @@ fn test_long_content_is_kept_once_and_whole(c: Clock, r: Random) -> Result[(), E
     )?
     assert(commit(mut db, sweep)? > 0)
     assert(commit(mut db, sweep)? == 0)
+    Ok(())
+}
+
+fn part_schema(mut d: store.Declare) -> Result[Schema, store.Error] {
+    declare_chunked(mut d, 16384)
+}
+
+fn on_observed(
+    mut db: store.Db,
+    s: Schema,
+    expected: Ref,
+    observed: Ref,
+    key: String,
+) -> Result[Saved, Error] waits {
+    let request = EditChange(
+        project: "p",
+        change: "draft",
+        expected,
+        edits: [add("fresh", file("fixed"))],
+        author: "ann",
+        message: "replace draft",
+        request_key: Some(clone(key)),
+    )
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Saved, Error] {
+            save_draft(mut tx, s, request, Some(("main", observed)), default_limits())
+        },
+    )
+}
+
+@test
+fn multipart_and_guarded_draft(c: Clock, r: Random) -> Result[(), Error] waits {
+    let mut db = memory(c, r)?
+    let schema = store.bind_declaration(mut db, Migrate, part_schema) ?=> Store
+    let (s, first) = create_main(mut db, schema)?
+    let limits = default_limits()
+    let width = 16384u64
+    let data = long_content(16777216)
+    let content = Content(id: std.sha256.hash(data), size: list.len(data))
+    let mut upload: Option[Upload] = None
+    for batch in 0u64 .. 128 {
+        let prior = clone(upload)
+        upload = commit(
+            mut db,
+            scoped fn(mut tx: store.Tx) -> Result[Option[Upload], Error] {
+                let mut cursor = clone(prior)
+                for i in batch * 8 .. batch * 8 + 8 {
+                    let part = list.slice(data, i * width, (i + 1) * width)
+                    cursor = Some(stage_part(mut tx, s, cursor, i, part, limits)?)
+                    if i % 8 == 7 {
+                        cursor = Some(stage_part(mut tx, s, cursor, i, part, limits)?)
+                    }
+                }
+                Ok(take cursor)
+            },
+        )?
+    }
+    let forged = Content(id: std.sha256.hash(b"other"), size: content.size)
+    let bad = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Content, Error] {
+            seal_upload(mut tx, s, upload, forged, limits)
+        },
+    )
+    let Error(WrongContent(_)) = bad else {
+        fail("unverified upload")
+    }
+    let _ = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[(), Error] {
+            let Error(NoContent(_)) = read_blob_size(tx, s.access, content.id) else {
+                fail("unsealed upload visible")
+            }
+            assert(seal_upload(mut tx, s, upload, content, limits)? == content)
+            assert(seal_upload(mut tx, s, None, content, limits)? == content)
+            for offset in [0u64, width - 3, 10 * width, content.size - 1, content.size] {
+                let got = read_blob_range(tx, s.access, content.id, offset, width, limits)?
+                assert(got == list.slice(data, offset, order.min(offset + width, content.size)))
+            }
+            Ok(())
+        },
+    )?
+    stage_texts(mut db, s, ["fixed", "bad", "other"])?
+    let draft = branch_with(mut db, s, "draft", [add("broken", file("bad"))])?
+    let rival = branch_with(mut db, s, "rival", [add("other", file("other"))])?
+    let head = land(mut db, s, "rival", rival)?
+    let Stale(id) = on_observed(mut db, s, draft, first, "stale")? else {
+        fail("replaced a moved target")
+    }
+    let Stale(retried) = on_observed(mut db, s, draft, first, "stale")? else {
+        fail("stale retry saved")
+    }
+    assert(retried == id)
+    assert(tip_of(db, s, "draft")? == draft)
+    assert(tree(db, s, conflict_at(db, s, id)?.theirs_root)? == ["fresh - fixed"])
+    let Saved(next) = on_observed(mut db, s, draft, head, "save")? else {
+        fail("current refs refused")
+    }
+    assert(tree(db, s, next.root)? == ["fresh - fixed", "other - other"])
+    let Saved(replayed) = on_observed(mut db, s, draft, head, "save")? else {
+        fail("lost reply became a competing edit")
+    }
+    assert(replayed == next)
+    let Stale(_) = on_observed(mut db, s, draft, head, "lost")? else {
+        fail("replaced a moved draft")
+    }
+    assert(tip_of(db, s, "draft")? == next && main_head(db, s)? == head)
     Ok(())
 }
 

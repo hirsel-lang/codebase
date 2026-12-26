@@ -194,6 +194,14 @@ pub fn default_limits() -> Limits {
 /// Declares the collections, all named `codebase.*`, next to those of the application. Fits
 /// `store.bind_declaration`, `store.bind_read_only` and `store.bind_snapshot`.
 pub fn declare_schema(mut d: store.Declare) -> Result[Schema, store.Error] {
+    declare_chunked(mut d, CHUNK)
+}
+
+/// Choose the width of a streaming writer's parts. Existing blobs keep their own width.
+pub fn declare_chunked(mut d: store.Declare, chunk: u32) -> Result[Schema, store.Error] {
+    if chunk == 0 || chunk > CHUNK {
+        return Error(Limit(Value))
+    }
     let directories: store.TableDecl[
         Digest,
         Bytes,
@@ -236,7 +244,7 @@ pub fn declare_schema(mut d: store.Declare) -> Result[Schema, store.Error] {
             mut d,
             "codebase.contents",
             std.codec.key_of(),
-            store.BlobLimits(chunk: CHUNK, max: CONTENT_LIMIT),
+            store.BlobLimits(chunk, max: CONTENT_LIMIT),
         )?,
         projects: store.finish(mut d, take projects)?,
         editions: store.finish(mut d, take editions)?,
