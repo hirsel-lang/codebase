@@ -114,23 +114,34 @@ pub fn record_receipt(
     Ok(id)
 }
 
-/// Up to `limit` receipts of one edition, the newest first.
-pub fn list_receipts_for_edition(
+pub type ReceiptPage: shareable + send {
+    receipts: List[Receipt],
+    next_cursor: Option[ReceiptId],
+}
+
+/// Newest first within one edition. Pass next_cursor as after for the next page.
+/// None means exhausted, even when the last page is exactly full.
+pub fn list_receipts_page(
     tx: store.Tx,
     schema: Schema,
     edition: EditionId,
+    after: Option[ReceiptId],
     limit: u64,
-) -> Result[List[Receipt], Error] {
+) -> Result[ReceiptPage, Error] {
+    if limit == 0 {
+        return Error(ZeroLimit)
+    }
     let _ = read_edition(tx, schema, edition)?
-    let mut found: List[Receipt] = []
-    let mut rows = receipts_of(tx, schema, edition) ?=> Store
-    while list.len(found) < limit {
-        let Some((_, take receipt)) = store.next_in(tx, mut rows) ?=> Store else {
+    let mut page = ReceiptPage(receipts: [], next_cursor: None)
+    let mut rows = receipts_of(tx, schema, edition, after) ?=> Store
+    while let Some((_, take receipt)) = store.next_in(tx, mut rows) ?=> Store {
+        if list.len(page.receipts) == limit {
+            page.next_cursor = Some(page.receipts[limit - 1].id)
             break
         }
-        list.push(mut found, take receipt)
+        list.push(mut page.receipts, take receipt)
     }
-    Ok(take found)
+    Ok(take page)
 }
 
 /// The newest passing receipt of a job for an edition or, if it has none, for the nearest of up to
@@ -149,7 +160,7 @@ pub fn latest_good_receipt(
             break
         }
         let edition = read_edition(tx, schema, next.id)?
-        let mut rows = receipts_of(tx, schema, next.id) ?=> Store
+        let mut rows = receipts_of(tx, schema, next.id, None) ?=> Store
         while let Some((_, take receipt)) = store.next_in(tx, mut rows) ?=> Store {
             if receipt.passed && receipt.job == job {
                 return Ok(Some(take receipt))
@@ -192,12 +203,16 @@ fn receipts_of(
     tx: store.Tx,
     schema: Schema,
     edition: EditionId,
+    after: Option[ReceiptId],
 ) -> Result[store.TxRows[(EditionId, ReceiptId), Receipt], store.Error] in tx {
     store.range_reverse(
         tx,
         schema.receipts,
         Included((edition, 0)),
-        Included((edition, 18446744073709551615)),
+        match after {
+            None => Included((edition, 18446744073709551615)),
+            Some(id) => Excluded((edition, id)),
+        },
     )
 }
 

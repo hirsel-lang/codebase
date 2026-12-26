@@ -1,6 +1,7 @@
 const USAGE: String =
     #|codebase COMMAND STORE PROJECT [ARGS] [OPTIONS]
-    #|  init | import DIR | ls | cat PATH | log | diff LEFT RIGHT | receipts --edition N
+    #|  init | import DIR | ls | cat PATH | log | diff LEFT RIGHT
+    #|  receipts --edition N [--after RECEIPT] [--limit N]
     #|  branch CHANGE | edit CHANGE | propose CHANGE | review PROPOSAL | land PROPOSAL
     #|  integrate CHANGE | rebase CHANGE | resolve CONFLICT | revert --target NAME --to-edition N
     #|  check | build | test [--member PATH] [--base-edition N] [--json]
@@ -74,7 +75,7 @@ fn allowed(command: String) -> Result[String, codebase.Error] {
         ),
         "revert" => Ok("\(update)--target --message --to-edition "),
         "rebase" => Ok("\(update)--target --message "),
-        "receipts" => Ok(" --edition "),
+        "receipts" => Ok(" --edition --after --limit "),
         "check" => Ok(compiler),
         "build" => Ok("\(compiler)--release --target-triple -o --emit --grant "),
         "test" => Ok("\(compiler)--release --target-triple --all --exact "),
@@ -247,7 +248,18 @@ fn read_command(tx: store.Tx, s: codebase.Schema, o: Options) -> Result[Bytes, c
     }
     if o.command == "receipts" {
         let ed = edition(tx, s, o.project, required(o, "--edition")?)?
-        for receipt in codebase.list_receipts_for_edition(tx, s, ed.id, 18446744073709551615)? {
+        let after = match optional(o, "--after") {
+            Some(id) => Some(number(id)?),
+            None => None,
+        }
+        let page = codebase.list_receipts_page(
+            tx,
+            s,
+            ed.id,
+            after,
+            number(value(o, "--limit", "16"))?,
+        )?
+        for receipt in page.receipts {
             let job = view receipt.job
             string.push(
                 mut out, "receipt=\(receipt.id) edition=\(ed.id) root=\(std.digest.to_hex(ed.root)) command=\(job.command) member=\(job.member) profile=\(job.profile) platform=\(job.platform) toolchain=\(receipt.toolchain) passed=\(receipt.passed)\n",
@@ -255,6 +267,9 @@ fn read_command(tx: store.Tx, s: codebase.Schema, o: Options) -> Result[Bytes, c
             if !string.is_empty(receipt.diagnostics) {
                 string.push(mut out, "\(receipt.diagnostics)\n")
             }
+        }
+        if let Some(id) = page.next_cursor {
+            string.push(mut out, "next=\(id)\n")
         }
         return Ok(raw(out))
     }

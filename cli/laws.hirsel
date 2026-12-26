@@ -166,6 +166,118 @@ fn pinned_head(tx: store.Tx, s: codebase.Schema) -> Result[codebase.Ref, codebas
 }
 
 @test
+fn receipt_pages_cross_sixty_four_without_crossing_editions(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), codebase.Error] waits {
+    let dir = temp(d)
+    let mut db = writer(dir, c, r, tasks)?
+    let (s, first) = start(mut db)?
+    let other = save_draft(mut db, s, first, "other", b"x")?
+    let request = codebase.RecordReceipt(
+        edition: first.edition,
+        root: first.root,
+        job: codebase.BuildJob(
+            command: "test",
+            member: ".",
+            platform: "",
+            profile: "dev",
+            flags: [],
+        ),
+        lock: None,
+        toolchain: "test",
+        passed: true,
+        output: None,
+        diagnostics: "",
+        request_key: None,
+    )
+    codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[(), codebase.Error] {
+            assert(codebase.list_receipts_page(tx, s, first.edition, None, 1)?.next_cursor == None)
+            let mut row = clone(request.job)
+            for i in 0u64 .. 144 {
+                let head = if i % 2 == 0 {
+                    first
+                } else {
+                    other
+                }
+                row.flags = ["\(i)"]
+                let id = codebase.record_receipt(
+                    mut tx,
+                    s,
+                    codebase.RecordReceipt(
+                        edition: head.edition,
+                        root: head.root,
+                        job: clone(row),
+                        lock: None,
+                        toolchain: "test",
+                        passed: true,
+                        output: None,
+                        diagnostics: "",
+                        request_key: None,
+                    ),
+                )?
+                assert(id == i + 1)
+            }
+            Ok(())
+        },
+    )?
+    store.close(take db) ?=> Store
+    let pin = codebase.pinned(dir, c, PIN_BYTES)?
+    let _ = save_receipt(dir, c, r, tasks, request)?
+    let current = codebase.pinned(dir, c, PIN_BYTES)?
+    for limit in [1u64, 8u64, 17u64, 64u64, 72u64, 73u64] {
+        let mut after: Option[u64] = None
+        let mut remaining = 72u64
+        loop {
+            let source = if after == None {
+                view pin
+            } else {
+                view current
+            }
+            let page = codebase.inspect(
+                source,
+                READ_STEPS,
+                scoped fn(
+                    tx: store.Tx,
+                    schema: codebase.Schema,
+                ) -> Result[codebase.ReceiptPage, codebase.Error] {
+                    codebase.list_receipts_page(tx, schema, first.edition, after, limit)
+                },
+            )?
+            assert(list.len(page.receipts) == order.min(remaining, limit))
+            for row in page.receipts {
+                remaining -= 1
+                assert(row.edition == first.edition && row.id == remaining * 2 + 1)
+                assert(row.job.flags == ["\(remaining * 2)"])
+            }
+            after = page.next_cursor
+            if remaining == 0 {
+                assert(after == None)
+                break
+            }
+            assert(after == Some(remaining * 2 + 1))
+        }
+    }
+    let opts = parse(["receipts", "db", "p", "--edition", "1", "--limit", "2", "--after", "143"])?
+    codebase.inspect(
+        current,
+        READ_STEPS,
+        scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[(), codebase.Error] {
+            let text = string.lossy_utf8(read_command(tx, schema, opts)?)
+            assert(string.starts_with(text, "receipt=141 ") && string.ends_with(text, "next=139\n"))
+            let Error(ZeroLimit) = codebase.list_receipts_page(tx, schema, 1, None, 0) else {
+                fail("zero page limit accepted")
+            }
+            Ok(())
+        },
+    )
+}
+
+@test
 fn pinned_reads_keep_one_view_across_writes(
     d: Dir,
     tasks: Tasks,
@@ -260,7 +372,7 @@ fn pinned_reads_keep_one_view_across_writes(
                 let limits = codebase.default_limits()
                 let ed = codebase.read_edition(tx, s, head.edition)?
                 let file = codebase.read_path(tx, s, ed.root, "src/file", limits)?
-                let rows = codebase.list_receipts_for_edition(tx, s, saved.edition, 2)?
+                let rows = codebase.list_receipts_page(tx, s, saved.edition, None, 2)?.receipts
                 if fresh {
                     assert(file == None && list.len(rows) == 1 && rows[0].id == id)
                 } else {
@@ -435,7 +547,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
         final_pin,
         READ_STEPS,
         scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[(), codebase.Error] {
-            let results = codebase.list_receipts_for_edition(tx, schema, draft.edition, 10)?
+            let results = codebase.list_receipts_page(tx, schema, draft.edition, None, 10)?.receipts
             assert(list.len(results) == 1 && !results[0].passed && results[0].root == draft.root)
             let previous = option.unwrap(
                 codebase.latest_good_receipt(tx, schema, draft.edition, bad.job, 10)?,

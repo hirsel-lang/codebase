@@ -1126,7 +1126,7 @@ fn test_a_receipt_speaks_for_its_own_edition_only(c: Clock, r: Random) -> Result
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[(), Error] {
-            let receipts = list_receipts_for_edition(tx, s, broken.edition, 10)?
+            let receipts = list_receipts_page(tx, s, broken.edition, None, 10)?.receipts
             assert(list.len(receipts) == 1 && receipts[0].id == failed)
             assert(!receipts[0].passed && receipts[0].diagnostics == "f:1: no")
             let last = latest_good_receipt(tx, s, broken.edition, job("build"), 10)?

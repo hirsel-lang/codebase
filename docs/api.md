@@ -210,10 +210,10 @@ let head = codebase.inspect(
         codebase.resolve_target(tx, s, project, "main")
     },
 )?
-let receipts = codebase.inspect(
+let page = codebase.inspect(
     pin, steps,
-    scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[List[codebase.Receipt], codebase.Error] {
-        codebase.list_receipts_for_edition(tx, s, head.edition, 32)
+    scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[codebase.ReceiptPage, codebase.Error] {
+        codebase.list_receipts_page(tx, s, head.edition, None, 8)
     },
 )?
 ```
@@ -792,13 +792,22 @@ pub fn record_receipt(
     request: RecordReceipt,
 ) -> Result[ReceiptId, Error]
 
-/// Up to `limit` receipts of one edition, the newest first.
-pub fn list_receipts_for_edition(
+pub type ReceiptPage: shareable + send {
+    receipts: List[Receipt],
+    next_cursor: Option[ReceiptId],
+}
+
+/// Up to limit receipts of one edition, newest first. Start with None and pass
+/// next_cursor as after for each later call. A returned None means exhausted.
+/// The exclusive ID bound skips newer rows. The index reads at most limit + 1
+/// records, including the lookahead. ZeroLimit rejects a zero page size.
+pub fn list_receipts_page(
     tx: store.Tx,
     schema: Schema,
     edition: EditionId,
+    after: Option[ReceiptId],
     limit: u64,
-) -> Result[List[Receipt], Error]
+) -> Result[ReceiptPage, Error]
 
 /// The newest passing receipt of a job for an edition or, if it has none, for the nearest of up to
 /// `limit` editions that led to it. It speaks for its own edition only: compare `edition` before

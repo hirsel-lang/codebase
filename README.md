@@ -114,6 +114,10 @@ against a pinned archive and compares the result with a direct edit.
 
 The CLI pins a read-only snapshot, starts Hirsel and serves requested directories and blobs over pipes. A writer can advance the target during compilation. After the child exits, the CLI opens a writer to append a receipt to the selected edition. Failed drafts retain their own diagnostics and leave earlier passing receipts intact.
 
+`receipts --edition N` returns the newest 16 receipts by default. Choose a
+positive `--limit` and, if the last line says `next=ID`, pass `--after ID`
+for the next page. A new receipt cannot displace an older entry on later pages.
+
 Use `--member PATH` for a workspace member. The compiler reads the stored lock and needs dependencies already in the package store. Pass `--package-store DIR` or `--frozen` as needed. The default compiler cache is `.codebase-cache`. `--code-store DIR` selects another directory under the working directory or user cache. `--base-edition N` is a reuse hint. The compiler decides which cached work remains valid.
 
 For programs that take grants at build time, pass repeated `--grant KIND` to `codebase build`, for example `--grant Stdin --grant Stdout --grant Stderr --grant Dir=.`. Use `--grant Dir=PATH` for a directory because the compiler rejects `--dir` with `--source-tree`. These flags apply to the program being built. Codebase forwards them in order and includes them in the stored build job. The compiler still reads the source from the pinned edition.
