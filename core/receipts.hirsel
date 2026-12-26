@@ -154,7 +154,8 @@ pub fn latest_good_receipt(
     job: BuildJob,
     limit: u64,
 ) -> Result[Option[Receipt], Error] {
-    let mut front: List[Reached] = [Reached(id: start_edition, sides: 1)]
+    let mut front: heap.Heap[(u64, u8)] = heap.new()
+    reach(mut front, Reached(id: start_edition, sides: 1))
     for _ in 0u64 .. limit {
         let Some(next) = pop_reached(mut front) else {
             break

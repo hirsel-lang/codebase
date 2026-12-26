@@ -49,7 +49,8 @@ pub fn walk_history(
     limit: u64,
 ) -> Result[List[Edition], Error] {
     let mut found: List[Edition] = []
-    let mut front: List[Reached] = [Reached(id: start_edition, sides: 1)]
+    let mut front: heap.Heap[(u64, u8)] = heap.new()
+    reach(mut front, Reached(id: start_edition, sides: 1))
     while list.len(found) < limit {
         let Some(next) = pop_reached(mut front) else {
             break
@@ -162,7 +163,7 @@ pub fn list_tree_page(
     }
     let mut held = 0u64
     let mut entries: List[(String, source_tree.directory.Entry)] = []
-    let mut open: List[Listing] = [listing(tx, schema, "", root, limits, mut held)?]
+    let mut open: List[Listing] = [listing(tx, schema, "", root, after_path, limits, mut held)?]
     while !list.is_empty(open) {
         let top = list.len(open) - 1
         if open[top].at == list.len(open[top].rows) {
@@ -198,7 +199,7 @@ pub fn list_tree_page(
                     return Ok(cut_page(take entries))
                 }
                 open[top].at += 1
-                list.push(mut open, listing(tx, schema, path, id, limits, mut held)?)
+                list.push(mut open, listing(tx, schema, path, id, after_path, limits, mut held)?)
             },
         }
     }
@@ -249,13 +250,53 @@ fn listing(
     schema: Reads,
     start: String,
     id: Digest,
+    after: Option[String],
     limits: Limits,
     mut held: u64,
 ) -> Result[Listing, Error] {
     check_size(HeldBytes, held, limits.tree.held)?
     let node = read_directory(tx, schema, id, limits)?
     held += list.len(source_tree.directory.encoding(node))
-    Ok(Listing(start: clone(start), rows: source_tree.directory.entries(node), at: 0))
+    let rows = source_tree.directory.entries(node)
+    let at = listing_at(rows, start, after)
+    Ok(Listing(start: clone(start), rows, at))
+}
+
+fn listing_at(
+    rows: List[(Bytes, source_tree.directory.Entry)],
+    start: String,
+    after: Option[String],
+) -> u64 {
+    let Some(_) = after else {
+        return 0
+    }
+    match list.binary_search_by(
+        rows,
+        scoped fn(row: (Bytes, source_tree.directory.Entry)) -> Order {
+            let mut path = clone(start)
+            string.push(mut path, text_of(row.0))
+            match row.1 {
+                Leaf(..) => {
+                    if is_after(path, after) {
+                        Greater
+                    } else {
+                        Less
+                    }
+                },
+                Folder(..) => {
+                    string.push(mut path, "/")
+                    if is_passed(path, after) {
+                        Less
+                    } else {
+                        Greater
+                    }
+                },
+            }
+        },
+    ) {
+        Ok(at) => at,
+        Error(at) => at,
+    }
 }
 
 fn cut_page(take entries: List[(String, source_tree.directory.Entry)]) -> TreePage {
@@ -384,22 +425,28 @@ type Reached: plain {
 }
 
 // Parents have lower IDs, so once the highest is taken no more can lead to it.
-fn pop_reached(mut front: List[Reached]) -> Option[Reached] {
-    let mut next = list.pop(mut front)?
-    while !list.is_empty(front) && front[list.len(front) - 1].id == next.id {
-        next.sides |= option.unwrap(list.pop(mut front)).sides
+fn pop_reached(mut front: heap.Heap[(u64, u8)]) -> Option[Reached] {
+    let Some((inverted, mut sides)) = heap.pop(mut front) else {
+        return None
     }
-    Some(next)
+    let id = ~inverted
+    loop {
+        let Some(next) = option.copied(heap.peek(front)) else {
+            break
+        }
+        if next.0 != inverted {
+            break
+        }
+        sides |= next.1
+        let _ = heap.pop(mut front)
+    }
+    Some(Reached(id: id, sides: sides))
 }
 
-// Keeps the front in the order of the IDs.
-fn reach(mut front: List[Reached], next: Reached) {
-    list.push(mut front, next)
-    let mut at = list.len(front) - 1
-    while at > 0 && front[at - 1].id > front[at].id {
-        list.swap(mut front, at - 1, at)
-        at -= 1
-    }
+// Keeps the front in descending ID order. Complementing the ID makes the min-heap
+// return the same highest ID that the former sorted list returned.
+fn reach(mut front: heap.Heap[(u64, u8)], next: Reached) {
+    heap.push(mut front, (~next.id, next.sides))
 }
 
 const HISTORY_LIMIT: u64 = 1000000
@@ -412,7 +459,7 @@ fn common_ancestor(
     left: EditionId,
     right: EditionId,
 ) -> Result[Option[EditionId], Error] {
-    let mut front: List[Reached] = []
+    let mut front: heap.Heap[(u64, u8)] = heap.new()
     reach(mut front, Reached(id: left, sides: 1))
     reach(mut front, Reached(id: right, sides: 2))
     for _ in 0u64 .. HISTORY_LIMIT {

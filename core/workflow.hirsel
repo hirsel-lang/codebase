@@ -1066,6 +1066,44 @@ fn merged(
     }
 }
 
+fn read_path_cached(
+    tx: store.Tx,
+    schema: Reads,
+    root: Digest,
+    path: String,
+    limits: Limits,
+    mut directories: Map[Digest, source_tree.directory.Directory],
+) -> Result[Option[source_tree.directory.Entry], Error] {
+    check_path(path, limits)?
+    let raw = string.as_bytes(path)
+    let end = list.len(raw)
+    let mut folder = root
+    let mut from = 0u64
+    loop {
+        let mut to = from
+        while to < end && raw[to] != b'/' {
+            to += 1
+        }
+        let node = match map.get(directories, folder) {
+            Some(cached) => clone(cached),
+            None => {
+                let node = read_directory(tx, schema, folder, limits)?
+                map.insert(mut directories, folder, clone(node))
+                node
+            },
+        }
+        let name = list.slice(raw, from, to)
+        if to == end {
+            return Ok(source_tree.directory.find(node, name))
+        }
+        let Some(Folder(id: id, ..)) = source_tree.directory.find(node, name) else {
+            return Ok(None)
+        }
+        folder = id
+        from = to + 1
+    }
+}
+
 // Splits edits whose guards don't all hold in the tree. Returns the tree with all that the edits
 // would write, the tree with only those whose guards hold, and what is at the others' paths. Where
 // the edits don't fit together without their guards, the tree itself stands in, and the clashes
@@ -1080,10 +1118,18 @@ fn wrong_guards(
     let mut clashes: List[ClashRow] = []
     let mut sound: List[source_tree.tree.Change] = []
     let mut all: List[source_tree.tree.Change] = []
+    let mut directories: Map[Digest, source_tree.directory.Directory] = map.new()
     for edit in edits {
         match edit {
             Write(path: path, old: old, next: next) => {
-                let found = read_path(tx, schema.access, root, text_of(path), limits)?
+                let found = read_path_cached(
+                    tx,
+                    schema.access,
+                    root,
+                    text_of(path),
+                    limits,
+                    mut directories,
+                )?
                 if holds(old, found) {
                     list.push(mut sound, clone(edit))
                 } else {
@@ -1092,8 +1138,22 @@ fn wrong_guards(
                 list.push(mut all, Write(path: clone(path), old: leaf_of(found), next: clone(next)))
             },
             Move(from: from, entry: entry, to: to, old: old) => {
-                let source = read_path(tx, schema.access, root, text_of(from), limits)?
-                let found = read_path(tx, schema.access, root, text_of(to), limits)?
+                let source = read_path_cached(
+                    tx,
+                    schema.access,
+                    root,
+                    text_of(from),
+                    limits,
+                    mut directories,
+                )?
+                let found = read_path_cached(
+                    tx,
+                    schema.access,
+                    root,
+                    text_of(to),
+                    limits,
+                    mut directories,
+                )?
                 if source == Some(entry) && holds(old, found) {
                     list.push(mut sound, clone(edit))
                     list.push(mut all, clone(edit))

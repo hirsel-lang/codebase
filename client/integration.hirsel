@@ -225,17 +225,36 @@ fn send_lsp(mut input: WriteHalf, text: String) -> Result[(), codebase.Error] wa
     send_bytes(mut input, string.as_bytes(text))
 }
 
-fn read_lsp(mut output: ReadHalf, wanted: u64) -> Result[String, codebase.Error] waits {
+fn receive_lsp_chunk(
+    mut output: ReadHalf,
+    mut data: Bytes,
+    amount: u64,
+) -> Result[(), codebase.Error] waits {
+    list.reserve(mut data, amount)
+    let n = host.recv_bounded(mut output, mut data, amount, Never)
+        ?=> |_| Failed("cannot read LSP output")
+    if n == 0 {
+        return Error(Failed("LSP output ended early"))
+    }
+    Ok(())
+}
+
+fn read_lsp(
+    mut output: ReadHalf,
+    wanted: u64,
+    mut buffered: Bytes,
+) -> Result[(String, Bytes), codebase.Error] waits {
     loop {
-        let mut header: Bytes = []
-        while !std.list.ends_with(header, b"\r\n\r\n") {
-            let n = list.len(header)
-            if n >= 8192 {
+        let Some(marker) = list.find_bytes(buffered, 0, b"\r\n\r\n") else {
+            if list.len(buffered) >= 8192 {
                 return Error(Failed("oversized LSP header"))
             }
-            receive(mut output, mut header, n + 1)?
+            let room = 8192 - list.len(buffered)
+            receive_lsp_chunk(mut output, mut buffered, if room < 4096 { room } else { 4096 })?
+            continue
         }
-        let text = string.lossy_utf8(header)
+        let header_end = marker + 4
+        let text = string.lossy_utf8(list.slice(buffered, 0, header_end))
         let Some((_, size)) = string.split_once(text, "Content-Length: ") else {
             return Error(Failed("missing LSP content length"))
         }
@@ -244,13 +263,38 @@ fn read_lsp(mut output: ReadHalf, wanted: u64) -> Result[String, codebase.Error]
         if n > 67108864 {
             return Error(Failed("oversized LSP reply"))
         }
+        list.drop_prefix(mut buffered, header_end)
         let mut data: Bytes = []
-        receive(mut output, mut data, n)?
+        let initial = if list.len(buffered) < n {
+            list.len(buffered)
+        } else {
+            n
+        }
+        if initial > 0 {
+            list.append(mut data, list.slice(buffered, 0, initial))
+            list.drop_prefix(mut buffered, initial)
+        }
+        while list.len(data) < n {
+            let remaining = n - list.len(data)
+            let chunk = if remaining < 4096 {
+                remaining
+            } else {
+                4096
+            }
+            receive_lsp_chunk(mut output, mut buffered, chunk)?
+            let count = if list.len(buffered) < remaining {
+                list.len(buffered)
+            } else {
+                remaining
+            }
+            list.append(mut data, list.slice(buffered, 0, count))
+            list.drop_prefix(mut buffered, count)
+        }
         let body = string.from_utf8(take data) ?=> |_| Failed("invalid LSP text")
         region r {
             let doc = std.json.parse(r, body) ?=> |_| Failed("malformed LSP reply")
             if std.json.u64_field(doc, "id") == Ok(wanted) {
-                return Ok(take body)
+                return Ok((take body, clone(buffered)))
             }
         }
     }
@@ -265,14 +309,18 @@ fn exchange_merge(
         mut input,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}",
     )?
-    let _ = read_lsp(mut output, 1)?
+    let mut buffered: Bytes = []
+    let (_, next_buffer) = read_lsp(mut output, 1, mut buffered)?
+    buffered = take next_buffer
     send_lsp(mut input, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")?
     send_lsp(
         mut input, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"hirsel/merge\",\"params\":{\"snapshots\":\(files)}}",
     )?
-    let reply = read_lsp(mut output, 2)?
+    let (reply, next_buffer) = read_lsp(mut output, 2, mut buffered)?
+    buffered = take next_buffer
     send_lsp(mut input, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}")?
-    let _ = read_lsp(mut output, 3)?
+    let (_, next_buffer) = read_lsp(mut output, 3, mut buffered)?
+    buffered = take next_buffer
     send_lsp(mut input, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")?
     Ok(take reply)
 }

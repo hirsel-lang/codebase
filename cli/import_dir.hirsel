@@ -120,6 +120,9 @@ fn import_dir(
                     db,
                     scoped fn(tx: store.Tx) -> Result[(codebase.Ref, bool), codebase.Error] {
                         let current = edition(tx, access, o.project, cursor.edition)?
+                        if list.is_empty(current.parents) {
+                            return Error(KeyReused(clone(key)))
+                        }
                         let parent = edition(tx, access, o.project, current.parents[0])?
                         Ok((
                             codebase.Ref(
