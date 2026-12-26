@@ -335,6 +335,7 @@ fn test_export_topology_modes_determinism_advance_and_diverged_ref(
 ) -> Result[(), Error] waits {
     let mut db = memory_db(c, r)?
     let schema = codebase.open_schema(mut db) ?=> Codebase
+    let access = codebase.reads(schema)
     let merged_head = setup_rich_project(mut db, schema)?
 
     // Use a tiny history_page_size (2) to force multi-page DAG collection.
@@ -342,7 +343,7 @@ fn test_export_topology_modes_determinism_advance_and_diverged_ref(
     cfg.history_page_size = 2
 
     let repo_dir_1 = fresh_subdir(d, ".tmp-export-law-1")?
-    let res1 = export_from_db(db, schema, "demo", "main", repo_dir_1, clone(cfg))?
+    let res1 = export_from_db(db, access, "demo", "main", repo_dir_1, clone(cfg))?
     assert(res1.ref_name == "refs/heads/main")
     assert(res1.target_ref == merged_head)
     // 5 editions: root(1), import(2), ada(3), ben(4), merge(5).
@@ -350,13 +351,13 @@ fn test_export_topology_modes_determinism_advance_and_diverged_ref(
     assert(res1.outcome == Created)
 
     // Repeat export is idempotent and preserves exact tip OID.
-    let res_repeat = export_from_db(db, schema, "demo", "main", repo_dir_1, clone(cfg))?
+    let res_repeat = export_from_db(db, access, "demo", "main", repo_dir_1, clone(cfg))?
     assert(res_repeat.tip_commit == res1.tip_commit)
     assert(res_repeat.outcome == Unchanged)
 
     // Exporting into a second fresh directory produces bit-for-bit identical commit OID.
     let repo_dir_2 = fresh_subdir(d, ".tmp-export-law-2")?
-    let res2 = export_from_db(db, schema, "demo", "main", repo_dir_2, clone(cfg))?
+    let res2 = export_from_db(db, access, "demo", "main", repo_dir_2, clone(cfg))?
     assert(res2.tip_commit == res1.tip_commit)
     assert(res2.outcome == Created)
 
@@ -364,7 +365,7 @@ fn test_export_topology_modes_determinism_advance_and_diverged_ref(
     let collected = codebase.look(
         db,
         scoped fn(tx: store.Tx) -> Result[TargetSnapshot, codebase.Error] {
-            match collect_target(tx, schema, "demo", "main", clone(cfg)) {
+            match collect_target(tx, access, "demo", "main", clone(cfg)) {
                 Ok(take snap) => Ok(take snap),
                 Error(Codebase(take e)) => Error(take e),
                 Error(_) => Error(Failed("collect_target failed")),
@@ -501,7 +502,7 @@ fn test_export_topology_modes_determinism_advance_and_diverged_ref(
         fail("expected followup to land")
     }
 
-    let res_adv = export_from_db(db, schema, "demo", "main", repo_dir_1, clone(cfg))?
+    let res_adv = export_from_db(db, access, "demo", "main", repo_dir_1, clone(cfg))?
     assert(res_adv.target_ref == advanced_head)
     assert(res_adv.editions_exported == 6)
     assert(res_adv.outcome == FastForwarded(previous: res1.tip_commit))
@@ -540,7 +541,7 @@ fn test_export_topology_modes_determinism_advance_and_diverged_ref(
     assert(option.is_none(fault))
 
     // Re-running export now MUST fail with DivergedRef.
-    let refused = export_from_db(db, schema, "demo", "main", repo_dir_1, clone(cfg))
+    let refused = export_from_db(db, access, "demo", "main", repo_dir_1, clone(cfg))
     match refused {
         Error(DivergedRef(ref_name, existing, exported)) => {
             assert(ref_name == "refs/heads/main")
@@ -555,7 +556,7 @@ fn test_export_topology_modes_determinism_advance_and_diverged_ref(
     let still_head = codebase.look(
         db,
         scoped fn(tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
-            codebase.resolve_target(tx, schema, "demo", "main")
+            codebase.resolve_target(tx, access, "demo", "main")
         },
     )
         ?=> Codebase
@@ -571,6 +572,7 @@ fn test_failed_export_rejects_invalid_inputs_without_mutating_target(
 ) -> Result[(), Error] waits {
     let mut db = memory_db(c, r)?
     let schema = codebase.open_schema(mut db) ?=> Codebase
+    let access = codebase.reads(schema)
     let head = codebase.commit(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
@@ -592,7 +594,7 @@ fn test_failed_export_rejects_invalid_inputs_without_mutating_target(
     let out_dir = fresh_subdir(d, ".tmp-export-law-fail")?
     let mut bad_ref_cfg = default_config()
     bad_ref_cfg.ref_name = Some("HEAD")
-    let err_ref = export_from_db(db, schema, "p", "main", out_dir, bad_ref_cfg)
+    let err_ref = export_from_db(db, access, "p", "main", out_dir, bad_ref_cfg)
     assert(
         match err_ref {
             Error(InvalidRefName(_)) => true,
@@ -602,7 +604,7 @@ fn test_failed_export_rejects_invalid_inputs_without_mutating_target(
 
     let mut bad_page_cfg = default_config()
     bad_page_cfg.history_page_size = 0
-    let err_page = export_from_db(db, schema, "p", "main", out_dir, bad_page_cfg)
+    let err_page = export_from_db(db, access, "p", "main", out_dir, bad_page_cfg)
     assert(
         match err_page {
             Error(InvalidPageSize) => true,
@@ -610,7 +612,7 @@ fn test_failed_export_rejects_invalid_inputs_without_mutating_target(
         },
     )
 
-    let err_missing = export_from_db(db, schema, "p", "nope", out_dir, default_config())
+    let err_missing = export_from_db(db, access, "p", "nope", out_dir, default_config())
     assert(
         match err_missing {
             Error(Codebase(NoTarget(_))) => true,
@@ -624,7 +626,7 @@ fn test_failed_export_rejects_invalid_inputs_without_mutating_target(
     let after = codebase.look(
         db,
         scoped fn(tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
-            codebase.resolve_target(tx, schema, "p", "main")
+            codebase.resolve_target(tx, access, "p", "main")
         },
     )
         ?=> Codebase
@@ -640,6 +642,7 @@ fn test_shared_bytes_modes_custom_ref_sha256_symbolic_ref_and_pinned_snapshot(
 ) -> Result[(), Error] waits {
     let mut db = memory_db(c, r)?
     let schema = codebase.open_schema(mut db) ?=> Codebase
+    let access = codebase.reads(schema)
     let head0 = codebase.commit(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
@@ -706,7 +709,7 @@ fn test_shared_bytes_modes_custom_ref_sha256_symbolic_ref_and_pinned_snapshot(
     cfg.format = Sha256
     cfg.bare = true
     cfg.ref_name = Some("refs/codebase/pinned")
-    let res = export_target(reader, pinned_snap, schema, "shared", "main", sha256_dir, cfg)?
+    let res = export_target(reader, pinned_snap, access, "shared", "main", sha256_dir, cfg)?
     assert(res.target_ref == head1)
     assert(res.editions_exported == 2)
     assert(res.ref_name == "refs/codebase/pinned")
@@ -760,7 +763,7 @@ fn test_shared_bytes_modes_custom_ref_sha256_symbolic_ref_and_pinned_snapshot(
     assert(option.is_none(git.repository.edit_ref(mut git_repo, sym_edit, sig) ?=> Git))
     let mut sym_cfg = default_config()
     sym_cfg.ref_name = Some("refs/heads/sym")
-    let sym_res = export_from_db(db, schema, "shared", "main", sha256_dir, sym_cfg)
+    let sym_res = export_from_db(db, access, "shared", "main", sha256_dir, sym_cfg)
     assert(
         match sym_res {
             Error(SymbolicRef(name)) => name == "refs/heads/sym",

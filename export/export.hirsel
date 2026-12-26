@@ -11,7 +11,7 @@ const READ_ONLY_PIN_BYTES: u64 = 67108864
 pub fn export_target(
     reader: store.Reader,
     snapshot: store.Snapshot,
-    schema: codebase.Schema,
+    schema: codebase.Reads,
     project: String,
     target: String,
     destination: Dir,
@@ -113,7 +113,7 @@ pub fn export_target(
 /// Pins a read-only `(reader, snapshot)` from `db` once and exports `(project, target)`.
 pub fn export_from_db(
     db: store.Db,
-    schema: codebase.Schema,
+    schema: codebase.Reads,
     project: String,
     target: String,
     destination: Dir,
@@ -128,7 +128,7 @@ pub fn export_from_db(
 /// `(project, target)`.
 pub fn export_from_read_only(
     ro: store.ReadOnly,
-    schema: codebase.Schema,
+    schema: codebase.Reads,
     project: String,
     target: String,
     destination: Dir,
@@ -143,7 +143,7 @@ pub fn export_from_read_only(
 /// directly from a caller-provided pinned read-only `store.Tx`.
 pub fn collect_target(
     tx: store.Tx,
-    schema: codebase.Schema,
+    schema: codebase.Reads,
     project: String,
     target: String,
     config: Config,
@@ -284,7 +284,7 @@ fn initial_branch_for(ref_name: String, target: String) -> Result[String, Error]
 
 fn collect_ordered_history(
     tx: store.Tx,
-    schema: codebase.Schema,
+    schema: codebase.Reads,
     tip_edition: codebase.EditionId,
     page_size: u64,
 ) -> Result[List[codebase.Edition], Error] {
@@ -409,7 +409,7 @@ fn topo_sort_editions(
 
 fn collect_dir_tx(
     tx: store.Tx,
-    schema: codebase.Schema,
+    schema: codebase.Reads,
     dir_id: codebase.Digest,
     limits: codebase.Limits,
     mut directories: Map[codebase.Digest, source_tree.directory.Directory],
@@ -442,7 +442,7 @@ fn collect_dir_tx(
 fn export_dir_pinned(
     reader: store.Reader,
     snapshot: store.Snapshot,
-    schema: codebase.Schema,
+    schema: codebase.Reads,
     dir_id: codebase.Digest,
     limits: codebase.Limits,
     mut repo: git.repository.Repository,

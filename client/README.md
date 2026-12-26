@@ -17,14 +17,16 @@ for root, profile, exit and demand validation. The plain output mode used
 by the CLI has no structured compiler identity or root to verify.
 
 This example uses an existing `db`, bound `schema` and an `Exec` profile
-named `hirsel`. The host can add its own rows in the final transaction.
+named `hirsel`. The pin supplies `codebase.Reads` to `prepare`. The host keeps
+its `codebase.Schema` to record the receipt alongside its own rows.
 
 ```hirsel
-let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db))?
+let access = codebase.reads(schema)
+let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db), access)
 let options = client.compiler("check")
 let build = codebase.inspect(
     pin, steps,
-    scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[client.Build, codebase.Error] {
+    scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[client.Build, codebase.Error] {
         let head = codebase.resolve_target(tx, s, project, "main")?
         client.prepare(tx, s, project, head, options)
     },

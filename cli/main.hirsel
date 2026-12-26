@@ -192,7 +192,7 @@ fn parse(words: List[String]) -> Result[Options, codebase.Error] {
 
 fn edition(
     tx: store.Tx,
-    s: codebase.Schema,
+    s: codebase.Reads,
     project: String,
     id: u64,
 ) -> Result[codebase.Edition, codebase.Error] {
@@ -203,7 +203,7 @@ fn edition(
     Ok(take ed)
 }
 
-fn selected(tx: store.Tx, s: codebase.Schema, o: Options) -> Result[codebase.Ref, codebase.Error] {
+fn selected(tx: store.Tx, s: codebase.Reads, o: Options) -> Result[codebase.Ref, codebase.Error] {
     if has(o, "--edition") {
         let ed = edition(tx, s, o.project, required(o, "--edition")?)?
         return Ok(codebase.Ref(edition: ed.id, root: ed.root, generation: 0))
@@ -214,7 +214,7 @@ fn selected(tx: store.Tx, s: codebase.Schema, o: Options) -> Result[codebase.Ref
     codebase.resolve_target(tx, s, o.project, value(o, "--target", "main"))
 }
 
-fn expected(tx: store.Tx, s: codebase.Schema, o: Options) -> Result[codebase.Ref, codebase.Error] {
+fn expected(tx: store.Tx, s: codebase.Reads, o: Options) -> Result[codebase.Ref, codebase.Error] {
     let ed = edition(tx, s, o.project, required(o, "--expected-edition")?)?
     Ok(codebase.Ref(edition: ed.id, root: ed.root, generation: required(o, "--expected-gen")?))
 }
@@ -227,7 +227,7 @@ fn raw(text: String) -> Bytes {
     clone(string.as_bytes(text))
 }
 
-fn read_command(tx: store.Tx, s: codebase.Schema, o: Options) -> Result[Bytes, codebase.Error] {
+fn read_command(tx: store.Tx, s: codebase.Reads, o: Options) -> Result[Bytes, codebase.Error] {
     let limits = codebase.default_limits()
     let mut out = string.new()
     if o.command == "diff" {
@@ -336,6 +336,7 @@ fn update(
     o: Options,
     staged: List[source_tree.tree.Next],
 ) -> Result[String, codebase.Error] {
+    let access = codebase.reads(s)
     let author = value(o, "--author", "local")
     let target = value(o, "--target", "main")
     let message = value(o, "--message", o.command)
@@ -364,7 +365,7 @@ fn update(
         return Ok(describe(head))
     }
     if o.command == "review" {
-        let proposal = codebase.read_proposal(tx, s, number(o.arg)?)?
+        let proposal = codebase.read_proposal(tx, access, number(o.arg)?)?
         let verdict: codebase.Verdict = if has(o, "--approve") {
             Approve
         } else {
@@ -385,7 +386,7 @@ fn update(
         )?
         return Ok("proposal=\(proposal.id) edition=\(proposal.edition) reviews=\(n)")
     }
-    let guard = expected(tx, s, o)?
+    let guard = expected(tx, access, o)?
     match o.command {
         "propose" => {
             let id = codebase.propose_change(
@@ -401,7 +402,7 @@ fn update(
                     request_key,
                 ),
             )?
-            let proposal = codebase.read_proposal(tx, s, id)?
+            let proposal = codebase.read_proposal(tx, access, id)?
             Ok("proposal=\(id) target=\(proposal.target) \(describe(proposal.observed))")
         },
         "revert" => Ok(describe(
@@ -434,7 +435,7 @@ fn update(
             limits,
         )? {
             Rebased(head) => Ok(describe(head)),
-            Conflicted(id) => conflict_text(tx, s, id),
+            Conflicted(id) => conflict_text(tx, access, id),
         },
         "land" => match codebase.land_proposal(
             mut tx,
@@ -450,7 +451,7 @@ fn update(
             limits,
         )? {
             Landed(head) => {
-                let proposal = codebase.read_proposal(tx, s, number(o.arg)?)?
+                let proposal = codebase.read_proposal(tx, access, number(o.arg)?)?
                 if head.edition != proposal.edition {
                     return Error(Failed(
                         "target diverged: integrate the change and propose the combined edition",
@@ -466,9 +467,9 @@ fn update(
             },
             Conflicted(id) => {
                 if !has(o, "--json") {
-                    return conflict_text(tx, s, id)
+                    return conflict_text(tx, access, id)
                 }
-                let conflict = codebase.read_conflict(tx, s, id)?
+                let conflict = codebase.read_conflict(tx, access, id)?
                 let mut rows: List[String] = []
                 for clash in conflict.clashes {
                     list.push(mut rows, client.path_conflict(clash))
@@ -482,11 +483,11 @@ fn update(
             let mut base = guard.root
             let mut clashes: Map[String, bool] = map.new()
             if o.command == "resolve" {
-                let conflict = codebase.read_conflict(tx, s, number(o.arg)?)?
+                let conflict = codebase.read_conflict(tx, access, number(o.arg)?)?
                 if conflict.project != o.project {
                     return Error(NoConflict(conflict.id))
                 }
-                let tip = codebase.read_change(tx, s, o.project, conflict.change)?.tip
+                let tip = codebase.read_change(tx, access, o.project, conflict.change)?.tip
                 if tip != guard && conflict.resolved == None {
                     return Error(StaleRef(current: tip))
                 }
@@ -499,7 +500,7 @@ fn update(
             let mut edits: List[source_tree.tree.Change] = []
             for i in 0u64 .. list.len(o.operations) {
                 let op = view o.operations[i]
-                let old = codebase.read_path(tx, s, base, op.path, limits)?
+                let old = codebase.read_path(tx, access, base, op.path, limits)?
                 if op.flag == "--mv" {
                     let Some(entry) = old else {
                         return Error(InvalidPath(clone(op.path)))
@@ -515,7 +516,7 @@ fn update(
                             from: raw(op.path),
                             entry,
                             to: raw(op.value),
-                            old: codebase.read_path(tx, s, base, op.value, limits)?,
+                            old: codebase.read_path(tx, access, base, op.value, limits)?,
                         ),
                     )
                 } else if map.contains(clashes, op.path) {
@@ -560,14 +561,14 @@ fn update(
                 limits,
             )? {
                 Saved(head) => Ok(describe(head)),
-                Stale(id) => conflict_text(tx, s, id),
+                Stale(id) => conflict_text(tx, access, id),
             }
         },
         _ => Error(Failed("unknown update")),
     }
 }
 
-fn conflict_text(tx: store.Tx, s: codebase.Schema, id: u64) -> Result[String, codebase.Error] {
+fn conflict_text(tx: store.Tx, s: codebase.Reads, id: u64) -> Result[String, codebase.Error] {
     let conflict = codebase.read_conflict(tx, s, id)?
     let change = codebase.read_change(tx, s, conflict.project, conflict.change)?
     let mut text = "conflict=\(id) change=\(change.name) \(describe(change.tip))"
@@ -636,7 +637,7 @@ fn run(
             let data = codebase.inspect(
                 pin,
                 READ_STEPS,
-                scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[Bytes, codebase.Error] {
+                scoped fn(tx: store.Tx, schema: codebase.Reads) -> Result[Bytes, codebase.Error] {
                     read_command(tx, schema, o)
                 },
             )?

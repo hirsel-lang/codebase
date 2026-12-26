@@ -35,7 +35,7 @@ fn prepare(pin: codebase.Pin, o: Options) -> Result[client.Build, codebase.Error
     codebase.inspect(
         pin,
         READ_STEPS,
-        scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[client.Build, codebase.Error] {
+        scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[client.Build, codebase.Error] {
             client.prepare(tx, s, o.project, selected(tx, s, o)?, args)
         },
     )

@@ -56,7 +56,7 @@ pub fn record_receipt(
     schema: Schema,
     request: RecordReceipt,
 ) -> Result[ReceiptId, Error] {
-    let edition = read_edition(tx, schema, request.edition)?
+    let edition = read_edition(tx, schema.access, request.edition)?
     if edition.root != request.root {
         return Error(WrongRoot(edition: request.edition, root: request.root))
     }
@@ -109,7 +109,7 @@ pub fn record_receipt(
         diagnostics: clone(request.diagnostics),
         created_ms: store.info(mut tx).at,
     )
-    store.put(mut tx, schema.receipts, (request.edition, id), receipt) ?=> Store
+    store.put(mut tx, schema.access.receipts, (request.edition, id), receipt) ?=> Store
     end_call(mut tx, schema, call, Numbered(id))?
     Ok(id)
 }
@@ -123,7 +123,7 @@ pub type ReceiptPage: shareable + send {
 /// None means exhausted, even when the last page is exactly full.
 pub fn list_receipts_page(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     edition: EditionId,
     after: Option[ReceiptId],
     limit: u64,
@@ -149,7 +149,7 @@ pub fn list_receipts_page(
 /// taking it for `start_edition`'s.
 pub fn latest_good_receipt(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     start_edition: EditionId,
     job: BuildJob,
     limit: u64,
@@ -177,7 +177,7 @@ pub fn latest_good_receipt(
 /// also if the receipt's edition has the same root.
 pub fn verify_receipt_matches(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     receipt: ReceiptId,
     inputs: ReceiptInputs,
 ) -> Result[Receipt, Error] {
@@ -201,7 +201,7 @@ pub fn verify_receipt_matches(
 
 fn receipts_of(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     edition: EditionId,
     after: Option[ReceiptId],
 ) -> Result[store.TxRows[(EditionId, ReceiptId), Receipt], store.Error] in tx {

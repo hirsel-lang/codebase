@@ -11,6 +11,11 @@ Codebase keeps a team's source, drafts, reviews and compiler results in Hirsel S
 
 The native workflow needs no Git repository. Files and directories use the shared `hirsel.ai/source_tree` format. See the [API](docs/api.md) and [architecture](docs/architecture.md) for the library contracts.
 
+Hosts can keep a writer `Schema` and pass `codebase.reads(schema)` to a
+consumer that updates its own tables in the same transaction. This gives
+the consumer [read access to every project in the Store](docs/api.md#sharing-read-access-in-a-write-transaction),
+including drafts and receipts.
+
 ## Build
 
 Use an installed Hirsel with `--source-tree-stdio` support. From the workspace root, run

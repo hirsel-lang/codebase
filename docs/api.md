@@ -156,8 +156,13 @@ pub type Bounded: codec + key + shareable + send =
 ## Opening and Transactions
 
 ```hirsel
-/// The handles of the library's collections in one Store.
+/// Read access to all Codebase projects in one Store.
+pub opaque type Reads: shareable + send
+
+/// Full Codebase access, including the writer's request log and ID counters.
 pub opaque type Schema: shareable + send
+
+pub fn reads(schema: Schema) -> Reads
 
 /// Declares the collections, all named `codebase.*`, next to those of the application. Fits
 /// `store.bind_declaration`, `store.bind_read_only` and `store.bind_snapshot`.
@@ -184,14 +189,15 @@ pub opaque type Pin
 pub fn pin_snapshot(
     take reader: store.Reader,
     take snapshot: store.Snapshot,
-) -> Result[Pin, Error]
+    access: Reads,
+) -> Pin
 
 pub fn pinned(d: Dir, c: Clock, pin_bytes: u64) -> Result[Pin, Error] waits
 
 pub fn inspect[R](
     pin: Pin,
     steps: u64,
-    body: scoped[view] fn(store.Tx, Schema) -> Result[R, Error],
+    body: scoped[view] fn(store.Tx, Reads) -> Result[R, Error],
 ) -> Result[R, Error] waits
 
 pub fn look_at[R](
@@ -206,21 +212,34 @@ Open a read-only directory once with `pinned`. It binds the existing schema
 and captures one Store snapshot. Each `inspect` starts a short transaction
 on that snapshot. Separate reads see the same targets, editions and receipts
 across writer commits. Open a new pin for later writes.
-If you already own a Store, pass its reader and snapshot to `pin_snapshot`.
-This binds the Codebase schema to the snapshot without opening a directory.
+Use `pinned` for a directory containing only Codebase collections. Store
+checks every declared collection, including row codecs, and refuses an
+incomplete declaration. If your application has its own tables, bind its
+full declaration with `store.bind_declaration`, `store.bind_read_only` or
+`store.bind_snapshot`. Pass the bound read access, reader and snapshot
+from the same Store to `pin_snapshot`. This constructs a pin without
+reopening the directory or declaring a subset of its tables.
+
+```hirsel
+let tables = store.bind_declaration(mut db, Open, declare_host) ?=> Store
+let access = codebase.reads(tables.writer)
+let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db), access)
+```
+
+For a standalone directory, the equivalent read starts with `pinned`.
 
 ```hirsel
 let pin = codebase.pinned(dir, clock, 67108864)?
 let steps = 1099511627776u64
 let head = codebase.inspect(
     pin, steps,
-    scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[codebase.Ref, codebase.Error] {
+    scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[codebase.Ref, codebase.Error] {
         codebase.resolve_target(tx, s, project, "main")
     },
 )?
 let page = codebase.inspect(
     pin, steps,
-    scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[codebase.ReceiptPage, codebase.Error] {
+    scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[codebase.ReceiptPage, codebase.Error] {
         codebase.list_receipts_page(tx, s, head.edition, None, 8)
     },
 )?
@@ -234,9 +253,45 @@ An error leaves the pin reusable.
 
 Applications with a Store reader and snapshot can use `look_at`. Its outer
 result covers the read transaction and the callback value can carry the
-application's own errors. All original operations still accept a `store.Tx`
-and `Schema` directly. An application with collections of its own calls
-`declare_schema` from its declaration. Otherwise `open_schema` binds a writer.
+application's own errors.
+
+### Sharing read access in a write transaction
+
+A host with its own tables calls `declare_schema` inside its Store declaration.
+Otherwise `open_schema` binds a writer. Keep the resulting `Schema` in the
+host and call `let access = codebase.reads(schema)` once. Pass the consumer
+only `access`, a transaction and its own table handles. The consumer can
+read Codebase and update its own rows atomically. For example, inside a
+`commit` callback the host can call `index_latest(mut tx, access, own, id)`.
+
+```hirsel
+fn index_latest(
+    mut tx: store.Tx,
+    access: codebase.Reads,
+    own: store.Table[u64, u64],
+    id: codebase.EditionId,
+) -> Result[(), codebase.Error] {
+    let edition = codebase.read_edition(tx, access, id)?
+    let page = codebase.list_receipts_page(tx, access, edition.id, None, 1)?
+    for receipt in page.receipts {
+        store.put(mut tx, own, edition.id, receipt.id) ?=> Store
+    }
+    Ok(())
+}
+```
+
+`Reads` is opaque. It exposes neither raw handles nor a way back to
+`Schema`. Even with a mutable transaction, operations such as
+`record_receipt` and `edit_change` require `Schema`. A `Pin` keeps only
+read access and gives it to each `inspect` callback.
+
+**Read access covers all Codebase projects in the Store.** It includes
+drafts, reviews, receipts and content addressed by digest. Selecting a
+project or checking `edition.project` filters an operation. It does not
+restrict what the holder can read. A host that needs to restrict visibility
+must keep `Reads` and return only the selected data. Other authority stays
+with its holder, including a writer schema, a database or the ability to
+bind declarations, raw Store handles and directory access.
 
 Writes that take a `mut tx` belong inside `commit`. When one returns an error, the transaction must be given up, which `commit` does if its body returns that error. An application that runs its own transactions must wait for the ticket before it reports success.
 
@@ -246,47 +301,47 @@ The memory for content that is read or written comes from the caller's process a
 
 ## Pinned Read API (for Exporters, Compilers, and Read-Only Tools)
 
-Every read takes a pinned `store.Tx`, from `look` or from `store.look_scoped` on a `store.Reader` snapshot, so it sees one consistent view while writers go on.
+Each read takes a `store.Tx` and `Reads`. It sees the transaction's view, including earlier writes in the same transaction. Use `inspect` for repeated reads on a pinned snapshot.
 
 ```hirsel
 /// Where a target stands.
 pub fn resolve_target(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     project: String,
     target: String,
 ) -> Result[Ref, Error]
 
-pub fn read_edition(tx: store.Tx, schema: Schema, edition_id: EditionId) -> Result[Edition, Error]
+pub fn read_edition(tx: store.Tx, schema: Reads, edition_id: EditionId) -> Result[Edition, Error]
 
 /// The edition and those that led to it, each once and from the highest ID down, so each comes
 /// before its parents. At most `limit` of them: start again from the parents of the last few to go
 /// on.
 pub fn walk_history(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     start_edition: EditionId,
     limit: u64,
 ) -> Result[List[Edition], Error]
 
 /// The encoding of a directory as stored, unchecked.
-pub fn read_directory_bytes(tx: store.Tx, schema: Schema, dir_id: Digest) -> Result[Bytes, Error]
+pub fn read_directory_bytes(tx: store.Tx, schema: Reads, dir_id: Digest) -> Result[Bytes, Error]
 
 /// A directory, checked against its ID.
 pub fn read_directory(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     dir_id: Digest,
     limits: Limits,
 ) -> Result[source_tree.directory.Directory, Error]
 
-pub fn read_blob_size(tx: store.Tx, schema: Schema, blob_id: Digest) -> Result[u64, Error]
+pub fn read_blob_size(tx: store.Tx, schema: Reads, blob_id: Digest) -> Result[u64, Error]
 
 /// The bytes of a file or of a link's target, checked against their ID. Whether they are a file, an
 /// executable or a link is said by the directory entry.
 pub fn read_blob_bytes(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     blob_id: Digest,
     limits: Limits,
 ) -> Result[Bytes, Error]
@@ -294,7 +349,7 @@ pub fn read_blob_bytes(
 /// The entry at a path below a root, or None. Reads one directory for each name in the path.
 pub fn read_path(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     root: Digest,
     path: String,
     limits: Limits,
@@ -311,7 +366,7 @@ pub type TreePage: shareable + send {
 /// not read. A page ends early once it has read `limits.tree.held` bytes of directories.
 pub fn list_tree_page(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     root: Digest,
     after_path: Option[String],
     limit: u64,
@@ -321,7 +376,7 @@ pub fn list_tree_page(
 /// Where two trees differ, in the byte order of the paths. Folders that are equal are not read.
 pub fn diff_roots(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     left_root: Digest,
     right_root: Digest,
     limits: Limits,
@@ -646,7 +701,7 @@ pub fn open_change(mut tx: store.Tx, schema: Schema, request: OpenChange) -> Res
 
 pub fn read_change(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     project: String,
     change: String,
 ) -> Result[Change, Error]
@@ -714,13 +769,13 @@ pub fn resolve_conflict(
 
 pub fn read_proposal(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     proposal: ProposalId,
 ) -> Result[Proposal, Error]
 
 pub fn read_conflict(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     conflict: ConflictId,
 ) -> Result[Conflict, Error]
 
@@ -811,7 +866,7 @@ pub type ReceiptPage: shareable + send {
 /// records, including the lookahead. ZeroLimit rejects a zero page size.
 pub fn list_receipts_page(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     edition: EditionId,
     after: Option[ReceiptId],
     limit: u64,
@@ -822,7 +877,7 @@ pub fn list_receipts_page(
 /// taking it for `start_edition`'s.
 pub fn latest_good_receipt(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     start_edition: EditionId,
     job: BuildJob,
     limit: u64,
@@ -832,7 +887,7 @@ pub fn latest_good_receipt(
 /// also if the receipt's edition has the same root.
 pub fn verify_receipt_matches(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     receipt: ReceiptId,
     inputs: ReceiptInputs,
 ) -> Result[Receipt, Error]
@@ -918,7 +973,7 @@ pub fn decode_reply(frame: Bytes) -> Result[Reply, Error]
 /// whose reply would not fit in a frame before it reads any file.
 pub fn serve_request(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     request: Request,
     limits: Limits,
 ) -> Result[Option[Reply], Error]

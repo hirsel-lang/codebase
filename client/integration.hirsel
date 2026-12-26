@@ -57,7 +57,7 @@ pub fn path_conflict(clash: codebase.Clash) -> String {
 
 fn combine_file(
     tx: store.Tx,
-    s: codebase.Schema,
+    s: codebase.Reads,
     clash: codebase.Clash,
     limits: codebase.Limits,
     mut input: MergeInput,
@@ -137,7 +137,7 @@ fn file_json(mut out: String, path: String, data: Option[Bytes]) -> Result[(), c
 
 fn source_bytes(
     tx: store.Tx,
-    s: codebase.Schema,
+    s: codebase.Reads,
     path: String,
     entry: source_tree.directory.Entry,
     limits: codebase.Limits,
@@ -153,7 +153,7 @@ fn source_bytes(
 
 fn snapshots(
     tx: store.Tx,
-    s: codebase.Schema,
+    s: codebase.Reads,
     candidate: Candidate,
 ) -> Result[MergeInput, codebase.Error] {
     let draft = view candidate.draft
@@ -302,7 +302,7 @@ pub fn preview(
     let input = codebase.inspect(
         pin,
         steps,
-        scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[MergeInput, codebase.Error] {
+        scoped fn(tx: store.Tx, schema: codebase.Reads) -> Result[MergeInput, codebase.Error] {
             snapshots(tx, schema, candidate)
         },
     )?
@@ -403,11 +403,12 @@ pub fn finish_merge(
     let candidate = view staged.candidate
     let req = view candidate.request
     let limits = candidate.limits
-    let target = codebase.resolve_target(tx, schema, req.project, req.target)?
+    let access = codebase.reads(schema)
+    let target = codebase.resolve_target(tx, access, req.project, req.target)?
     if target != candidate.draft.head {
         return Error(StaleRef(current: target))
     }
-    let tip = codebase.read_change(tx, schema, req.project, req.change)?.tip
+    let tip = codebase.read_change(tx, access, req.project, req.change)?.tip
     if tip != req.expected {
         return Error(StaleRef(current: tip))
     }

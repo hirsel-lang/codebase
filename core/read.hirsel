@@ -1,14 +1,14 @@
 /// Where a target stands.
 pub fn resolve_target(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     project: String,
     target: String,
 ) -> Result[Ref, Error] {
     Ok(target_row(tx, schema, project, target)?.head)
 }
 
-pub fn read_edition(tx: store.Tx, schema: Schema, edition_id: EditionId) -> Result[Edition, Error] {
+pub fn read_edition(tx: store.Tx, schema: Reads, edition_id: EditionId) -> Result[Edition, Error] {
     let Some(take row) = store.fetch(tx, schema.editions, edition_id) ?=> Store else {
         return Error(NoEdition(edition_id))
     }
@@ -44,7 +44,7 @@ pub fn read_edition(tx: store.Tx, schema: Schema, edition_id: EditionId) -> Resu
 /// on.
 pub fn walk_history(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     start_edition: EditionId,
     limit: u64,
 ) -> Result[List[Edition], Error] {
@@ -64,7 +64,7 @@ pub fn walk_history(
 }
 
 /// The encoding of a directory as stored, unchecked.
-pub fn read_directory_bytes(tx: store.Tx, schema: Schema, dir_id: Digest) -> Result[Bytes, Error] {
+pub fn read_directory_bytes(tx: store.Tx, schema: Reads, dir_id: Digest) -> Result[Bytes, Error] {
     let Some(take data) = store.fetch(tx, schema.directories, dir_id) ?=> Store else {
         return Error(NoDirectory(dir_id))
     }
@@ -74,7 +74,7 @@ pub fn read_directory_bytes(tx: store.Tx, schema: Schema, dir_id: Digest) -> Res
 /// A directory, checked against its ID.
 pub fn read_directory(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     dir_id: Digest,
     limits: Limits,
 ) -> Result[source_tree.directory.Directory, Error] {
@@ -82,7 +82,7 @@ pub fn read_directory(
     decoded(dir_id, take data, limits)
 }
 
-pub fn read_blob_size(tx: store.Tx, schema: Schema, blob_id: Digest) -> Result[u64, Error] {
+pub fn read_blob_size(tx: store.Tx, schema: Reads, blob_id: Digest) -> Result[u64, Error] {
     Ok(content_info(tx, schema, blob_id)?.size)
 }
 
@@ -90,7 +90,7 @@ pub fn read_blob_size(tx: store.Tx, schema: Schema, blob_id: Digest) -> Result[u
 /// executable or a link is said by the directory entry.
 pub fn read_blob_bytes(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     blob_id: Digest,
     limits: Limits,
 ) -> Result[Bytes, Error] {
@@ -112,7 +112,7 @@ pub fn read_blob_bytes(
 /// The entry at a path below a root, or None. Reads one directory for each name in the path.
 pub fn read_path(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     root: Digest,
     path: String,
     limits: Limits,
@@ -151,7 +151,7 @@ pub type TreePage: shareable + send {
 /// not read. A page ends early once it has read `limits.tree.held` bytes of directories.
 pub fn list_tree_page(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     root: Digest,
     after_path: Option[String],
     limit: u64,
@@ -208,7 +208,7 @@ pub fn list_tree_page(
 /// Where two trees differ, in the byte order of the paths. Folders that are equal are not read.
 pub fn diff_roots(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     left_root: Digest,
     right_root: Digest,
     limits: Limits,
@@ -246,7 +246,7 @@ type Listing: send {
 
 fn listing(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     start: String,
     id: Digest,
     limits: Limits,
@@ -324,7 +324,7 @@ const LOAD_BATCH: u64 = 16
 // Reads the directories in small batches and stops before they exceed `held` in all.
 fn load(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     ids: List[Digest],
     limits: Limits,
     mut held: u64,
@@ -350,7 +350,7 @@ fn load(
     Ok(take nodes)
 }
 
-fn content_info(tx: store.Tx, schema: Schema, id: Digest) -> Result[store.BlobInfo, Error] {
+fn content_info(tx: store.Tx, schema: Reads, id: Digest) -> Result[store.BlobInfo, Error] {
     let Some(take info) = store.blob_stat(tx, schema.contents, id) ?=> Store else {
         return Error(NoContent(id))
     }
@@ -359,7 +359,7 @@ fn content_info(tx: store.Tx, schema: Schema, id: Digest) -> Result[store.BlobIn
 
 fn target_row(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     project: String,
     target: String,
 ) -> Result[TargetRow, Error] {
@@ -370,7 +370,7 @@ fn target_row(
     Error(NoTarget(clone(target)))
 }
 
-fn check_project(tx: store.Tx, schema: Schema, project: String) -> Result[(), Error] {
+fn check_project(tx: store.Tx, schema: Reads, project: String) -> Result[(), Error] {
     if store.contains(tx, schema.projects, project) ?=> Store {
         return Ok(())
     }
@@ -408,7 +408,7 @@ const HISTORY_LIMIT: u64 = 1000000
 // edition is an ancestor of itself.
 fn common_ancestor(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     left: EditionId,
     right: EditionId,
 ) -> Result[Option[EditionId], Error] {

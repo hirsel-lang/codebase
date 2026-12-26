@@ -11,7 +11,7 @@ fn plan(mut db: store.Db, o: Options) -> Result[client.Candidate, codebase.Error
                 project: clone(o.project),
                 change: clone(o.arg),
                 target: value(o, "--target", "main"),
-                expected: expected(tx, schema, o)?,
+                expected: expected(tx, codebase.reads(schema), o)?,
                 author: value(o, "--author", "local"),
                 message: value(o, "--message", "integrate"),
                 request_key: None,

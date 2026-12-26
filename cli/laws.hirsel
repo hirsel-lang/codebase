@@ -92,7 +92,7 @@ fn save_draft(
                 ),
             )?
             assert(tip.edition == head.edition)
-            let old = codebase.read_path(tx, s, head.root, path, limits)?
+            let old = codebase.read_path(tx, codebase.reads(s), head.root, path, limits)?
             let req = codebase.EditChange(
                 project: "p",
                 change: "draft",
@@ -161,8 +161,43 @@ fn compile_tree(
     client.communicate(pin, READ_STEPS, codebase.default_limits(), build, launch_tree(x, build)?)
 }
 
-fn pinned_head(tx: store.Tx, s: codebase.Schema) -> Result[codebase.Ref, codebase.Error] {
+fn pinned_head(tx: store.Tx, s: codebase.Reads) -> Result[codebase.Ref, codebase.Error] {
     codebase.resolve_target(tx, s, "p", "main")
+}
+
+type HostTables {
+    writer: codebase.Schema,
+    oldest: store.Table[u64, u64],
+}
+
+fn declare_host(mut d: store.Declare) -> Result[HostTables, store.Error] {
+    let writer = codebase.declare_schema(mut d)?
+    let own: store.TableDecl[u64, u64] = store.declare_table(mut d, "consumer.oldest")?
+    Ok(HostTables(writer: take writer, oldest: store.finish(mut d, take own)?))
+}
+
+fn index_oldest(
+    mut tx: store.Tx,
+    access: codebase.Reads,
+    own: store.Table[u64, u64],
+    id: codebase.EditionId,
+) -> Result[(), codebase.Error] {
+    let edition = codebase.read_edition(tx, access, id)?
+    let mut after: Option[codebase.ReceiptId] = None
+    loop {
+        let page = codebase.list_receipts_page(tx, access, edition.id, after, 17)?
+        after = page.next_cursor
+        if after == None {
+            let count = list.len(page.receipts)
+            if count > 0 {
+                let row = view page.receipts[count - 1]
+                assert(row.edition == edition.id && row.root == edition.root)
+                store.put(mut tx, own, edition.id, row.id) ?=> Store
+            }
+            break
+        }
+    }
+    Ok(())
 }
 
 @test
@@ -174,7 +209,11 @@ fn receipt_pages_cross_sixty_four_without_crossing_editions(
 ) -> Result[(), codebase.Error] waits {
     let dir = temp(d)
     let mut db = writer(dir, c, r, tasks)?
-    let (s, first) = start(mut db)?
+    let tables = store.bind_declaration(mut db, Migrate, declare_host) ?=> Store
+    let s = view tables.writer
+    let own = view tables.oldest
+    let first = initialize(mut db, s, parse(["init", "db", "p"])?)?
+    let access = codebase.reads(s)
     let other = save_draft(mut db, s, first, "other", b"x")?
     let request = codebase.RecordReceipt(
         edition: first.edition,
@@ -196,7 +235,10 @@ fn receipt_pages_cross_sixty_four_without_crossing_editions(
     codebase.commit(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[(), codebase.Error] {
-            assert(codebase.list_receipts_page(tx, s, first.edition, None, 1)?.next_cursor == None)
+            assert(
+                codebase.list_receipts_page(tx, access, first.edition, None, 1)?.next_cursor
+                    == None,
+            )
             let mut row = clone(request.job)
             for i in 0u64 .. 144 {
                 let head = if i % 2 == 0 {
@@ -225,10 +267,48 @@ fn receipt_pages_cross_sixty_four_without_crossing_editions(
             Ok(())
         },
     )?
+    let Error(
+        Failed(reason),
+    ) = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[(), codebase.Error] {
+            index_oldest(mut tx, access, own, first.edition)?
+            let found = store.fetch(tx, own, first.edition) ?=> Store
+            assert(found == Some(1))
+            Error(Failed("abort index"))
+        },
+    ) else {
+        fail("expected consumer rollback")
+    }
+    assert(reason == "abort index")
+    codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[(), codebase.Error] {
+            let found = store.fetch(tx, own, first.edition) ?=> Store
+            assert(found == None)
+            index_oldest(mut tx, access, own, first.edition)
+        },
+    )?
     store.close(take db) ?=> Store
-    let pin = codebase.pinned(dir, c, PIN_BYTES)?
-    let _ = save_receipt(dir, c, r, tasks, request)?
-    let current = codebase.pinned(dir, c, PIN_BYTES)?
+    let mut again = writer(dir, c, r, tasks)?
+    let bound = store.bind_declaration(mut again, Open, declare_host) ?=> Store
+    let inputs = codebase.reads(bound.writer)
+    let pin = codebase.pin_snapshot(store.reader(again) ?=> Store, store.snapshot(again), inputs)
+    let late = codebase.commit(
+        mut again,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.ReceiptId, codebase.Error] {
+            let found = store.fetch(tx, bound.oldest, first.edition) ?=> Store
+            assert(found == Some(1))
+            assert(pinned_head(tx, inputs)? == first)
+            codebase.record_receipt(mut tx, bound.writer, request)
+        },
+    )?
+    assert(late == 145)
+    let current = codebase.pin_snapshot(
+        store.reader(again) ?=> Store,
+        store.snapshot(again),
+        inputs,
+    )
     for limit in [1u64, 8u64, 17u64, 64u64, 72u64, 73u64] {
         let mut after: Option[u64] = None
         let mut remaining = 72u64
@@ -243,7 +323,7 @@ fn receipt_pages_cross_sixty_four_without_crossing_editions(
                 READ_STEPS,
                 scoped fn(
                     tx: store.Tx,
-                    schema: codebase.Schema,
+                    schema: codebase.Reads,
                 ) -> Result[codebase.ReceiptPage, codebase.Error] {
                     codebase.list_receipts_page(tx, schema, first.edition, after, limit)
                 },
@@ -266,7 +346,7 @@ fn receipt_pages_cross_sixty_four_without_crossing_editions(
     codebase.inspect(
         current,
         READ_STEPS,
-        scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[(), codebase.Error] {
+        scoped fn(tx: store.Tx, schema: codebase.Reads) -> Result[(), codebase.Error] {
             let text = string.lossy_utf8(read_command(tx, schema, opts)?)
             assert(string.starts_with(text, "receipt=141 ") && string.ends_with(text, "next=139\n"))
             let Error(ZeroLimit) = codebase.list_receipts_page(tx, schema, 1, None, 0) else {
@@ -274,7 +354,9 @@ fn receipt_pages_cross_sixty_four_without_crossing_editions(
             }
             Ok(())
         },
-    )
+    )?
+    store.close(take again) ?=> Store
+    Ok(())
 }
 
 @test
@@ -342,7 +424,7 @@ fn pinned_reads_keep_one_view_across_writes(
     ) = codebase.inspect(
         pin,
         READ_STEPS,
-        scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[codebase.Edition, codebase.Error] {
+        scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[codebase.Edition, codebase.Error] {
             codebase.read_edition(tx, s, after.edition)
         },
     ) else {
@@ -368,7 +450,7 @@ fn pinned_reads_keep_one_view_across_writes(
         codebase.inspect(
             view_pin,
             READ_STEPS,
-            scoped fn(tx: store.Tx, s: codebase.Schema) -> Result[(), codebase.Error] {
+            scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[(), codebase.Error] {
                 let limits = codebase.default_limits()
                 let ed = codebase.read_edition(tx, s, head.edition)?
                 let file = codebase.read_path(tx, s, ed.root, "src/file", limits)?
@@ -422,6 +504,7 @@ fn host_finishes_a_checked_merge_only_on_the_original_refs(
 ) -> Result[(), codebase.Error] waits {
     let mut db = writer(temp(d), c, r, tasks)?
     let (s, first) = start(mut db)?
+    let access = codebase.reads(s)
     let base = import_program(
         mut db,
         s,
@@ -458,7 +541,7 @@ fn host_finishes_a_checked_merge_only_on_the_original_refs(
             )
         },
     )?
-    let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db))?
+    let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db), access)
     let mut preview = client.preview(pin, READ_STEPS, take plan)?
     assert(client.needs_analysis(preview))
     let server = exec.spawn(
@@ -509,16 +592,16 @@ fn host_finishes_a_checked_merge_only_on_the_original_refs(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
             let tip = client.finish_merge(mut tx, s, staged)?
-            assert(codebase.read_change(tx, s, "p", "draft")?.tip == tip)
-            assert(codebase.resolve_target(tx, s, "p", "main")? == target)
+            assert(codebase.read_change(tx, access, "p", "draft")?.tip == tip)
+            assert(codebase.resolve_target(tx, access, "p", "main")? == target)
             let limits = codebase.default_limits()
             let Some(
                 Leaf(id: id, ..),
-            ) = codebase.read_path(tx, s, tip.root, "src/main.hirsel", limits)? else {
+            ) = codebase.read_path(tx, access, tip.root, "src/main.hirsel", limits)? else {
                 fail("lost file")
             }
             assert(
-                codebase.read_blob_bytes(tx, s, id, limits)?
+                codebase.read_blob_bytes(tx, access, id, limits)?
                     == string.as_bytes("fn a() -> u64 { 3 }\n\nfn b() -> u64 { 4 }\n\(SOURCE)"),
             )
             Ok(tip)
@@ -550,6 +633,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     let dir = temp(d)
     let mut db = writer(dir, c, r, tasks)?
     let (s, first) = start(mut db)?
+    let access = codebase.reads(s)
     let good = import_program(mut db, s, first, SOURCE)?
     let cache = "compiler-\(host.mono_ns(c))"
     let args: List[
@@ -576,7 +660,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     assert(result.is_err(parse(["build", "db", "p", "-o", "a", "-o", "b"])))
     assert(result.is_err(parse(["check", "db", "p", "--grant", "Stdout"])))
     let o = parse(args)?
-    let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db))?
+    let pin = codebase.pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db), access)
     let build = prepare(pin, o)?
     let child = launch_tree(x, build)?
     let schema = view s
@@ -608,7 +692,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     let payload = codebase.inspect(
         pin,
         READ_STEPS,
-        scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[u64, codebase.Error] {
+        scoped fn(tx: store.Tx, schema: codebase.Reads) -> Result[u64, codebase.Error] {
             let Some(
                 Folder(id: src, ..),
             ) = codebase.read_path(tx, schema, good.root, "src", codebase.default_limits())? else {
@@ -652,12 +736,15 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     let id = codebase.commit(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[u64, codebase.Error] {
-            assert(codebase.resolve_target(tx, s, "p", "main")? == moved)
+            assert(codebase.resolve_target(tx, access, "p", "main")? == moved)
             let id = codebase.record_receipt(mut tx, s, record)?
             assert(list.is_empty(
-                codebase.list_receipts_page(tx, s, moved.edition, None, 1)?.receipts,
+                codebase.list_receipts_page(tx, access, moved.edition, None, 1)?.receipts,
             ))
-            assert(codebase.list_receipts_page(tx, s, good.edition, None, 1)?.receipts[0].id == id)
+            assert(
+                codebase.list_receipts_page(tx, access, good.edition, None, 1)?.receipts[0].id
+                    == id,
+            )
             Ok(id)
         },
     )?
@@ -700,7 +787,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     codebase.inspect(
         final_pin,
         READ_STEPS,
-        scoped fn(tx: store.Tx, schema: codebase.Schema) -> Result[(), codebase.Error] {
+        scoped fn(tx: store.Tx, schema: codebase.Reads) -> Result[(), codebase.Error] {
             let results = codebase.list_receipts_page(tx, schema, draft.edition, None, 10)?.receipts
             assert(list.len(results) == 1 && !results[0].passed && results[0].root == draft.root)
             let previous = option.unwrap(
@@ -809,7 +896,7 @@ type Folder {
 
 fn audit_tree(
     tx: store.Tx,
-    s: codebase.Schema,
+    s: codebase.Reads,
     head: codebase.Ref,
     edited: bool,
 ) -> Result[Map[String, codebase.Digest], codebase.Error] {
@@ -917,7 +1004,7 @@ fn one_byte_changes_three_of_904_directories(
     assert(directory_count(db)? == count + 3)
     store.close(take db) ?=> Store
     let mut again = writer(dir, c, r, tasks)?
-    let s = codebase.open_schema(mut again)?
+    let s = codebase.reads(codebase.open_schema(mut again)?)
     assert(directory_count(again)? == count + 3)
     codebase.look(
         again,

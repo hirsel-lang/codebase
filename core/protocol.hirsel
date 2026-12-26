@@ -190,7 +190,7 @@ pub fn decode_reply(frame: Bytes) -> Result[Reply, Error] {
 /// whose reply would not fit in a frame before it reads any file.
 pub fn serve_request(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     request: Request,
     limits: Limits,
 ) -> Result[Option[Reply], Error] {

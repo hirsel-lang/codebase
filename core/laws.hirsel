@@ -272,7 +272,7 @@ fn main_head(db: store.Db, s: Schema) -> Result[Ref, Error] waits {
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[Ref, Error] {
-            resolve_target(tx, s, "p", "main")
+            resolve_target(tx, s.access, "p", "main")
         },
     )
 }
@@ -281,7 +281,7 @@ fn tip_of(db: store.Db, s: Schema, change: String) -> Result[Ref, Error] waits {
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[Ref, Error] {
-            Ok(read_change(tx, s, "p", change)?.tip)
+            Ok(read_change(tx, s.access, "p", change)?.tip)
         },
     )
 }
@@ -290,13 +290,13 @@ fn conflict_at(db: store.Db, s: Schema, id: ConflictId) -> Result[Conflict, Erro
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[Conflict, Error] {
-            read_conflict(tx, s, id)
+            read_conflict(tx, s.access, id)
         },
     )
 }
 
 // All pages of a tree, two files a page.
-fn lines(tx: store.Tx, s: Schema, root: Digest) -> Result[List[String], Error] {
+fn lines(tx: store.Tx, s: Reads, root: Digest) -> Result[List[String], Error] {
     let mut found: List[String] = []
     let mut after: Option[String] = None
     loop {
@@ -325,7 +325,7 @@ fn tree(db: store.Db, s: Schema, root: Digest) -> Result[List[String], Error] wa
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[List[String], Error] {
-            lines(tx, s, root)
+            lines(tx, s.access, root)
         },
     )
 }
@@ -377,7 +377,7 @@ fn test_the_same_bytes_are_a_file_a_program_and_a_link(
     let changed = look(
         db,
         scoped fn(tx: store.Tx) -> Result[List[source_tree.tree.Difference], Error] {
-            diff_roots(tx, s, first.root, second.root, default_limits())
+            diff_roots(tx, s.access, first.root, second.root, default_limits())
         },
     )?
     assert(list.len(changed) == 1 && changed[0].path == raw("file"))
@@ -413,9 +413,9 @@ fn test_long_content_is_kept_once_and_whole(c: Clock, r: Random) -> Result[(), E
         let first = look(
             db,
             scoped fn(tx: store.Tx) -> Result[u64, Error] {
-                assert(read_blob_bytes(tx, s, content.id, default_limits())? == data)
-                assert(read_blob_size(tx, s, content.id)? == size)
-                Ok(content_info(tx, s, content.id)?.upload)
+                assert(read_blob_bytes(tx, s.access, content.id, default_limits())? == data)
+                assert(read_blob_size(tx, s.access, content.id)? == size)
+                Ok(content_info(tx, s.access, content.id)?.upload)
             },
         )?
         assert(stage_blob(mut db, s, data, default_limits())? == content)
@@ -423,7 +423,7 @@ fn test_long_content_is_kept_once_and_whole(c: Clock, r: Random) -> Result[(), E
             mut db,
             scoped fn(mut tx: store.Tx) -> Result[u64, Error] {
                 assert(put_blob(mut tx, s, data, default_limits())? == content)
-                Ok(content_info(tx, s, content.id)?.upload)
+                Ok(content_info(tx, s.access, content.id)?.upload)
             },
         )?
         assert(again == first)
@@ -436,8 +436,8 @@ fn test_long_content_is_kept_once_and_whole(c: Clock, r: Random) -> Result[(), E
     let _ = commit(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[(), Error] {
-            let upload = store.blob_begin(mut tx, s.contents) ?=> Store
-            let _ = store.blob_append(mut tx, s.contents, upload, raw("half")) ?=> Store
+            let upload = store.blob_begin(mut tx, s.access.contents) ?=> Store
+            let _ = store.blob_append(mut tx, s.access.contents, upload, raw("half")) ?=> Store
             Ok(())
         },
     )?
@@ -544,8 +544,8 @@ fn test_a_closed_store_reopens_with_all_that_was_saved(
     look(
         again,
         scoped fn(tx: store.Tx) -> Result[(), Error] {
-            assert(read_blob_bytes(tx, s, content.id, default_limits())? == long)
-            let edition = read_edition(tx, s, saved.edition)?
+            assert(read_blob_bytes(tx, s.access, content.id, default_limits())? == long)
+            let edition = read_edition(tx, s.access, saved.edition)?
             assert(edition.parents == [head.edition] && edition.root == saved.root)
             assert(edition.change == Some("c") && edition.base == Some(head.edition))
             // empty, src/lib/a, src/link and src/run
@@ -578,8 +578,8 @@ fn test_a_pinned_reader_keeps_its_revision(c: Clock, r: Random) -> Result[(), Er
         pinned,
         None,
         scoped fn(tx: store.Tx) -> Result[(Ref, List[String]), Error] {
-            let head = resolve_target(tx, s, "p", "main")?
-            Ok((head, lines(tx, s, head.root)?))
+            let head = resolve_target(tx, s.access, "p", "main")?
+            Ok((head, lines(tx, s.access, head.root)?))
         },
     )
         ?=> Store
@@ -631,7 +631,14 @@ fn test_pages_and_paths_follow_whole_paths(c: Clock, r: Random) -> Result[(), Er
             ]
             for (after, first) in cursors {
                 for limit in 1u64 .. 7 {
-                    let page = list_tree_page(tx, s, tip.root, after, limit, default_limits())?
+                    let page = list_tree_page(
+                        tx,
+                        s.access,
+                        tip.root,
+                        after,
+                        limit,
+                        default_limits(),
+                    )?
                     let last = order.min(first + limit, 5)
                     assert(list.len(page.entries) == last - first)
                     for i in first .. last {
@@ -648,13 +655,13 @@ fn test_pages_and_paths_follow_whole_paths(c: Clock, r: Random) -> Result[(), Er
                 }
             }
             let one = Some(entry(file("1")))
-            assert(read_path(tx, s, tip.root, "a/y/z", default_limits())? == one)
-            assert(read_path(tx, s, tip.root, "a/y/z/w", default_limits())? == None)
-            assert(read_path(tx, s, tip.root, "c/d", default_limits())? == None)
+            assert(read_path(tx, s.access, tip.root, "a/y/z", default_limits())? == one)
+            assert(read_path(tx, s.access, tip.root, "a/y/z/w", default_limits())? == None)
+            assert(read_path(tx, s.access, tip.root, "c/d", default_limits())? == None)
             for path in ["", "/a", "a/", "a//x", "a/../b", "./a"] {
                 let Error(
                     InvalidPath(_),
-                ) = read_path(tx, s, tip.root, path, default_limits()) else {
+                ) = read_path(tx, s.access, tip.root, path, default_limits()) else {
                     fail("a bad path was looked up")
                 }
             }
@@ -680,7 +687,7 @@ fn test_moves_and_drafts_that_do_not_build_are_saved(
     let folder = look(
         db,
         scoped fn(tx: store.Tx) -> Result[Option[source_tree.directory.Entry], Error] {
-            read_path(tx, s, first.root, "src", default_limits())
+            read_path(tx, s.access, first.root, "src", default_limits())
         },
     )?
     let second = save_edits(
@@ -880,17 +887,19 @@ fn test_two_changes_of_other_files_both_land(c: Clock, r: Random) -> Result[(), 
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[(), Error] {
-            let kept = read_proposal(tx, s, proposal)?
+            let kept = read_proposal(tx, s.access, proposal)?
             assert(list.len(kept.reviews) == 1 && kept.reviews[0].reviewer == "cam")
             assert(kept.edition == right.edition && kept.observed == base)
-            assert(read_edition(tx, s, head.edition)?.parents == [left.edition, right.edition])
+            assert(
+                read_edition(tx, s.access, head.edition)?.parents == [left.edition, right.edition],
+            )
             // The two sides share `first` and `start`, which come once each, after both.
             let mut ids: List[EditionId] = []
-            for edition in walk_history(tx, s, head.edition, 100)? {
+            for edition in walk_history(tx, s.access, head.edition, 100)? {
                 list.push(mut ids, edition.id)
             }
             assert(ids == [head.edition, right.edition, left.edition, first.edition, start.edition])
-            assert(list.len(walk_history(tx, s, head.edition, 2)?) == 2)
+            assert(list.len(walk_history(tx, s.access, head.edition, 2)?) == 2)
             Ok(())
         },
     )
@@ -1126,15 +1135,15 @@ fn test_a_receipt_speaks_for_its_own_edition_only(c: Clock, r: Random) -> Result
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[(), Error] {
-            let receipts = list_receipts_page(tx, s, broken.edition, None, 10)?.receipts
+            let receipts = list_receipts_page(tx, s.access, broken.edition, None, 10)?.receipts
             assert(list.len(receipts) == 1 && receipts[0].id == failed)
             assert(!receipts[0].passed && receipts[0].diagnostics == "f:1: no")
-            let last = latest_good_receipt(tx, s, broken.edition, job("build"), 10)?
+            let last = latest_good_receipt(tx, s.access, broken.edition, job("build"), 10)?
             let Some(take receipt) = take last else {
                 fail("a failed draft hid the last good receipt")
             }
             assert(receipt.id == passed && receipt.edition == good.edition)
-            let none = latest_good_receipt(tx, s, broken.edition, job("test"), 10)?
+            let none = latest_good_receipt(tx, s.access, broken.edition, job("test"), 10)?
             assert(option.is_none(none))
             let mut inputs = ReceiptInputs(
                 edition: good.edition,
@@ -1143,19 +1152,25 @@ fn test_a_receipt_speaks_for_its_own_edition_only(c: Clock, r: Random) -> Result
                 lock: Some(std.sha256.hash(raw("lock"))),
                 toolchain: "hirsel 0.6.0",
             )
-            assert(verify_receipt_matches(tx, s, passed, inputs)?.passed)
+            assert(verify_receipt_matches(tx, s.access, passed, inputs)?.passed)
             inputs.toolchain = "hirsel 0.6.1"
-            let Error(ReceiptMismatch(_)) = verify_receipt_matches(tx, s, passed, inputs) else {
+            let Error(
+                ReceiptMismatch(_),
+            ) = verify_receipt_matches(tx, s.access, passed, inputs) else {
                 fail("a receipt of another toolchain matched")
             }
             inputs.toolchain = "hirsel 0.6.0"
             inputs.lock = None
-            let Error(ReceiptMismatch(_)) = verify_receipt_matches(tx, s, passed, inputs) else {
+            let Error(
+                ReceiptMismatch(_),
+            ) = verify_receipt_matches(tx, s.access, passed, inputs) else {
                 fail("a receipt of another lock matched")
             }
             inputs.lock = Some(std.sha256.hash(raw("lock")))
             inputs.edition = fixed.edition
-            let Error(ReceiptMismatch(_)) = verify_receipt_matches(tx, s, passed, inputs) else {
+            let Error(
+                ReceiptMismatch(_),
+            ) = verify_receipt_matches(tx, s.access, passed, inputs) else {
                 fail("a receipt of another edition matched")
             }
             Ok(())
@@ -1342,7 +1357,7 @@ fn test_a_compiler_gets_what_it_asks_for(c: Clock, r: Random) -> Result[(), Erro
             let six = std.sha256.hash(raw("123456"))
             let none = std.sha256.hash([])
             let asked = NeedFiles([six, absent, five, none, five])
-            let Some(Files(items)) = serve_request(tx, s, asked, limits)? else {
+            let Some(Files(items)) = serve_request(tx, s.access, asked, limits)? else {
                 fail("no files")
             }
             assert(
@@ -1351,7 +1366,7 @@ fn test_a_compiler_gets_what_it_asks_for(c: Clock, r: Random) -> Result[(), Erro
             )
             let Some(
                 Dirs(items),
-            ) = serve_request(tx, s, NeedDirs([absent, tip.root]), default_limits())? else {
+            ) = serve_request(tx, s.access, NeedDirs([absent, tip.root]), default_limits())? else {
                 fail("no directories")
             }
             assert(list.len(items) == 2 && items[0] == Missing)
@@ -1360,16 +1375,18 @@ fn test_a_compiler_gets_what_it_asks_for(c: Clock, r: Random) -> Result[(), Erro
             }
             let node = decoded(tip.root, clone(data), default_limits())?
             assert(option.is_some(source_tree.directory.find(node, raw("none"))))
-            let Some(Dirs(small)) = serve_request(tx, s, NeedDirs([tip.root]), limits)? else {
+            let Some(
+                Dirs(small),
+            ) = serve_request(tx, s.access, NeedDirs([tip.root]), limits)? else {
                 fail("no directories")
             }
             assert(small == [TooLarge(list.len(data))])
             // 64 of them and their framing fit in 65 MiB, and 65 don't.
             let mut many: List[Digest] = []
             list.fill(mut many, 65, mebibyte.id)
-            let refused = serve_request(tx, s, NeedFiles(take many), default_limits())
+            let refused = serve_request(tx, s.access, NeedFiles(take many), default_limits())
             assert(refusal(take refused) == Oversize(4 + 65 * (5 + 1048576)))
-            let end = serve_request(tx, s, Finished(exit_code: 0, output: []), limits)?
+            let end = serve_request(tx, s.access, Finished(exit_code: 0, output: []), limits)?
             assert(option.is_none(end))
             Ok(())
         },

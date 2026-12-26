@@ -64,10 +64,11 @@ fn import_dir(
     } else {
         std.dir.narrow(d, o.arg) ?=> |_| Failed("cannot open source directory '\(o.arg)'")
     }
+    let access = codebase.reads(s)
     let head = codebase.look(
         db,
         scoped fn(tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
-            selected(tx, s, o)
+            selected(tx, access, o)
         },
     )?
     let mut walk = std.dir.walk(source, None)
@@ -118,8 +119,8 @@ fn import_dir(
                 ) = codebase.look(
                     db,
                     scoped fn(tx: store.Tx) -> Result[(codebase.Ref, bool), codebase.Error] {
-                        let current = edition(tx, s, o.project, cursor.edition)?
-                        let parent = edition(tx, s, o.project, current.parents[0])?
+                        let current = edition(tx, access, o.project, cursor.edition)?
+                        let parent = edition(tx, access, o.project, current.parents[0])?
                         Ok((
                             codebase.Ref(
                                 edition: parent.id,

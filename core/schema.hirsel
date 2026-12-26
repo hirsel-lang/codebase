@@ -108,8 +108,8 @@ pub type Bounded: codec + key + shareable + send =
     | Reviews
     | History
 
-/// The handles of the library's collections in one Store.
-pub opaque type Schema: shareable + send {
+/// Read access to all Codebase projects in one Store.
+pub opaque type Reads: shareable + send {
     directories: store.Table[Digest, Bytes],
     contents: store.Blobs[Digest],
     projects: store.Table[String, ProjectRow],
@@ -120,12 +120,22 @@ pub opaque type Schema: shareable + send {
     proposals: store.Table[ProposalId, Proposal],
     conflicts: store.Table[ConflictId, ConflictRow],
     receipts: store.Table[(EditionId, ReceiptId), Receipt],
+}
+
+/// Full Codebase access, including the writer's request log and ID counters.
+pub opaque type Schema: shareable + send {
+    access: Reads,
     // By project and request key.
     requests: store.Table[(String, String), RequestRow],
     last_edition: store.Cell[u64],
     last_proposal: store.Cell[u64],
     last_conflict: store.Cell[u64],
     last_receipt: store.Cell[u64],
+}
+
+/// Lend read access without handing out the ability to write through Codebase.
+pub fn reads(schema: Schema) -> Reads {
+    clone(schema.access)
 }
 
 type ProjectRow: codec + shareable + send {
@@ -220,7 +230,7 @@ pub fn declare_schema(mut d: store.Declare) -> Result[Schema, store.Error] {
         (String, String),
         RequestRow,
     ] = store.declare_table(mut d, "codebase.requests")?
-    Ok(Schema(
+    let access = Reads(
         directories: store.finish(mut d, take directories)?,
         contents: store.declare_blobs(
             mut d,
@@ -235,6 +245,9 @@ pub fn declare_schema(mut d: store.Declare) -> Result[Schema, store.Error] {
         proposals: store.finish(mut d, take proposals)?,
         conflicts: store.finish(mut d, take conflicts)?,
         receipts: store.finish(mut d, take receipts)?,
+    )
+    Ok(Schema(
+        access,
         requests: store.finish(mut d, take requests)?,
         last_edition: store.declare_cell(mut d, "codebase.last_edition", std.codec.of())?,
         last_proposal: store.declare_cell(mut d, "codebase.last_proposal", std.codec.of())?,
@@ -271,16 +284,16 @@ pub fn look[R](
 pub opaque type Pin {
     reader: store.Reader,
     snapshot: store.Snapshot,
-    schema: Schema,
+    access: Reads,
 }
 
-/// Borrow the caller's existing Store through its reader and snapshot.
+/// Pin an existing Store with read access from the host's full declaration.
 pub fn pin_snapshot(
     take reader: store.Reader,
     take snapshot: store.Snapshot,
-) -> Result[Pin, Error] {
-    let schema = store.bind_snapshot(snapshot, declare_schema) ?=> Store
-    Ok(Pin(reader: take reader, snapshot: take snapshot, schema))
+    access: Reads,
+) -> Pin {
+    Pin(reader: take reader, snapshot: take snapshot, access: clone(access))
 }
 
 /// Open one read-only view of a Codebase directory. The reader can pin up to
@@ -291,22 +304,22 @@ pub fn pinned(d: Dir, c: Clock, pin_bytes: u64) -> Result[Pin, Error] waits {
     Ok(Pin(
         reader: store.read_only_reader(ro, pin_bytes) ?=> Store,
         snapshot: store.read_only_snapshot(ro),
-        schema: store.bind_read_only(ro, declare_schema) ?=> Store,
+        access: reads(store.bind_read_only(ro, declare_schema) ?=> Store),
     ))
 }
 
-/// Give each call a bounded transaction on the same snapshot and its bound schema.
+/// Give each call a bounded transaction on the same snapshot and its read access.
 pub fn inspect[R](
     pin: Pin,
     steps: u64,
-    body: scoped[view] fn(store.Tx, Schema) -> Result[R, Error],
+    body: scoped[view] fn(store.Tx, Reads) -> Result[R, Error],
 ) -> Result[R, Error] waits {
     look_at(
         pin.reader,
         pin.snapshot,
         steps,
         scoped fn(tx: store.Tx) -> Result[R, Error] {
-            body(tx, pin.schema)
+            body(tx, pin.access)
         },
     )?
 }

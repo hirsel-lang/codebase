@@ -274,7 +274,7 @@ pub fn create_project(
     }
     check_name(request.project)?
     check_name(request.target)?
-    if store.contains(tx, schema.projects, request.project) ?=> Store {
+    if store.contains(tx, schema.access.projects, request.project) ?=> Store {
         return Error(Exists(clone(request.project)))
     }
     let empty = source_tree.directory.empty()
@@ -293,11 +293,16 @@ pub fn create_project(
     )?
     let head = Ref(edition, root, generation: 1)
     let created_ms = store.info(mut tx).at
-    store.put(mut tx, schema.projects, request.project, ProjectRow(first: edition, created_ms))
+    store.put(
+        mut tx,
+        schema.access.projects,
+        request.project,
+        ProjectRow(first: edition, created_ms),
+    )
         ?=> Store
     store.put(
         mut tx,
-        schema.targets,
+        schema.access.targets,
         (clone(request.project), clone(request.target)),
         TargetRow(head, reverted: 0),
     )
@@ -349,9 +354,9 @@ pub fn import_tree(
             if let Some(answer) = call.answer {
                 return moved(answer)
             }
-            let target = target_row(tx, schema, request.project, request.target)?
+            let target = target_row(tx, schema.access, request.project, request.target)?
             check_ref(request.expected, target.head)?
-            check_contents(tx, schema, edits)?
+            check_contents(tx, schema.access, edits)?
             // An empty import has no delta, and its root may be new to the Store.
             keep_directory(mut tx, schema, have[0])?
             let edition = add_edition(
@@ -393,19 +398,19 @@ pub fn open_change(mut tx: store.Tx, schema: Schema, request: OpenChange) -> Res
     if let Some(answer) = call.answer {
         return moved(answer)
     }
-    check_project(tx, schema, request.project)?
+    check_project(tx, schema.access, request.project)?
     check_name(request.change)?
     check_text(request.author)?
     let key = (clone(request.project), clone(request.change))
-    if store.contains(tx, schema.changes, key) ?=> Store {
+    if store.contains(tx, schema.access.changes, key) ?=> Store {
         return Error(Exists(clone(request.change)))
     }
     let (edition, root) = match request.from {
         Target(target) => {
-            let head = resolve_target(tx, schema, request.project, target)?
+            let head = resolve_target(tx, schema.access, request.project, target)?
             (head.edition, head.root)
         },
-        At(edition) => (edition, edition_in(tx, schema, request.project, edition)?.root),
+        At(edition) => (edition, edition_in(tx, schema.access, request.project, edition)?.root),
     }
     let tip = Ref(edition, root, generation: 1)
     let change = Change(
@@ -416,14 +421,14 @@ pub fn open_change(mut tx: store.Tx, schema: Schema, request: OpenChange) -> Res
         author: clone(request.author),
         created_ms: store.info(mut tx).at,
     )
-    store.put(mut tx, schema.changes, key, change) ?=> Store
+    store.put(mut tx, schema.access.changes, key, change) ?=> Store
     end_call(mut tx, schema, call, Moved(tip))?
     Ok(tip)
 }
 
 pub fn read_change(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     project: String,
     change: String,
 ) -> Result[Change, Error] {
@@ -459,16 +464,16 @@ pub fn edit_change(
             Numbered(_) => fail("a kept answer is of another operation"),
         }
     }
-    let change = read_change(tx, schema, request.project, request.change)?
+    let change = read_change(tx, schema.access, request.project, request.change)?
     let tip = change.tip
-    if edition_in(tx, schema, request.project, request.expected.edition)?.root
+    if edition_in(tx, schema.access, request.project, request.expected.edition)?.root
         != request.expected.root {
         return Error(StaleRef(current: tip))
     }
-    check_contents(tx, schema, request.edits)?
+    check_contents(tx, schema.access, request.edits)?
     let mut held = 0u64
     let expected = request.expected.root
-    match applied(tx, schema, expected, clone(request.edits), limits, mut held) {
+    match applied(tx, schema.access, expected, clone(request.edits), limits, mut held) {
         Ok(take made) => {
             keep_links(mut tx, schema, request.edits)?
             keep_directories(mut tx, schema, made.delta)?
@@ -490,7 +495,7 @@ pub fn edit_change(
                 end_call(mut tx, schema, call, Moved(next))?
                 return Ok(Saved(next))
             }
-            let joined = merged(tx, schema, expected, tip.root, made.root, limits, mut held)?
+            let joined = merged(tx, schema.access, expected, tip.root, made.root, limits, mut held)?
             keep_directories(mut tx, schema, joined.delta)?
             let id = add_stale(
                 mut tx,
@@ -537,10 +542,10 @@ pub fn propose_change(
     }
     check_text(request.author)?
     check_text(request.message)?
-    let change = read_change(tx, schema, request.project, request.change)?
+    let change = read_change(tx, schema.access, request.project, request.change)?
     check_ref(request.expected, change.tip)?
-    let observed = resolve_target(tx, schema, request.project, request.target)?
-    if common_ancestor(tx, schema, observed.edition, change.tip.edition)?
+    let observed = resolve_target(tx, schema.access, request.project, request.target)?
+    if common_ancestor(tx, schema.access, observed.edition, change.tip.edition)?
         == Some(change.tip.edition) {
         return Error(NothingToLand(change.tip.edition))
     }
@@ -560,7 +565,7 @@ pub fn propose_change(
         reviews: [],
         conflict: None,
     )
-    store.put(mut tx, schema.proposals, id, proposal) ?=> Store
+    store.put(mut tx, schema.access.proposals, id, proposal) ?=> Store
     end_call(mut tx, schema, call, Numbered(id))?
     Ok(id)
 }
@@ -592,9 +597,9 @@ pub fn review_proposal(
     }
     check_text(request.reviewer)?
     check_text(request.note)?
-    let mut proposal = open_proposal(tx, schema, request.project, request.proposal)?
+    let mut proposal = open_proposal(tx, schema.access, request.project, request.proposal)?
     if proposal.edition != request.edition {
-        let change = read_change(tx, schema, proposal.project, proposal.change)?
+        let change = read_change(tx, schema.access, proposal.project, proposal.change)?
         return Error(StaleRef(current: change.tip))
     }
     let count = list.len(proposal.reviews) + 1
@@ -608,7 +613,7 @@ pub fn review_proposal(
             at_ms: store.info(mut tx).at,
         ),
     )
-    store.put(mut tx, schema.proposals, proposal.id, proposal) ?=> Store
+    store.put(mut tx, schema.access.proposals, proposal.id, proposal) ?=> Store
     end_call(mut tx, schema, call, Numbered(count))?
     Ok(count)
 }
@@ -640,8 +645,8 @@ pub fn land_proposal(
             Numbered(_) => fail("a kept answer is of another operation"),
         }
     }
-    let mut proposal = open_proposal(tx, schema, request.project, request.proposal)?
-    let target = target_row(tx, schema, request.project, proposal.target)?
+    let mut proposal = open_proposal(tx, schema.access, request.project, request.proposal)?
+    let target = target_row(tx, schema.access, request.project, proposal.target)?
     let head = target.head
     if let Some(expected) = request.expected {
         check_ref(expected, head)?
@@ -649,7 +654,7 @@ pub fn land_proposal(
     if proposal.observed.generation < target.reverted {
         return Error(ObsoleteProposal(proposal.id))
     }
-    let base = shared_base(tx, schema, head.edition, proposal.edition)?
+    let base = shared_base(tx, schema.access, head.edition, proposal.edition)?
     if base == proposal.edition {
         return Error(NothingToLand(proposal.edition))
     }
@@ -657,15 +662,23 @@ pub fn land_proposal(
         (proposal.edition, proposal.root)
     } else {
         if let Some(id) = proposal.conflict {
-            let known = conflict_row(tx, schema, request.project, id)?
+            let known = conflict_row(tx, schema.access, request.project, id)?
             if known.ours == head && option.is_none(known.resolved) {
                 end_call(mut tx, schema, call, Clashed(id))?
                 return Ok(Conflicted(id))
             }
         }
         let mut held = 0u64
-        let base_root = read_edition(tx, schema, base)?.root
-        let joined = merged(tx, schema, base_root, head.root, proposal.root, limits, mut held)?
+        let base_root = read_edition(tx, schema.access, base)?.root
+        let joined = merged(
+            tx,
+            schema.access,
+            base_root,
+            head.root,
+            proposal.root,
+            limits,
+            mut held,
+        )?
         keep_directories(mut tx, schema, joined.delta)?
         if !list.is_empty(joined.conflicts) {
             let id = add_conflict(
@@ -690,7 +703,7 @@ pub fn land_proposal(
                 ),
             )?
             proposal.conflict = Some(id)
-            store.put(mut tx, schema.proposals, proposal.id, proposal) ?=> Store
+            store.put(mut tx, schema.access.proposals, proposal.id, proposal) ?=> Store
             end_call(mut tx, schema, call, Clashed(id))?
             return Ok(Conflicted(id))
         }
@@ -710,7 +723,7 @@ pub fn land_proposal(
     let next = Ref(edition, root, generation: head.generation + 1)
     put_target(mut tx, schema, request.project, proposal.target, next, target.reverted)?
     proposal.state = Landed(next)
-    store.put(mut tx, schema.proposals, proposal.id, proposal) ?=> Store
+    store.put(mut tx, schema.access.proposals, proposal.id, proposal) ?=> Store
     end_call(mut tx, schema, call, Moved(next))?
     Ok(Landed(next))
 }
@@ -747,7 +760,7 @@ pub fn rebase_change(
     let next = if draft.base == head.edition {
         tip
     } else {
-        let change = read_change(tx, schema, request.project, request.change)?
+        let change = read_change(tx, schema.access, request.project, request.change)?
         if draft.base == tip.edition {
             let advanced = Ref(
                 edition: head.edition,
@@ -788,11 +801,11 @@ pub fn stage_rebase(
     request: RebaseChange,
     limits: Limits,
 ) -> Result[RebaseDraft, Error] {
-    let change = read_change(tx, schema, request.project, request.change)?
+    let change = read_change(tx, schema.access, request.project, request.change)?
     let tip = change.tip
     check_ref(request.expected, tip)?
-    let head = resolve_target(tx, schema, request.project, request.target)?
-    let base = shared_base(tx, schema, head.edition, tip.edition)?
+    let head = resolve_target(tx, schema.access, request.project, request.target)?
+    let base = shared_base(tx, schema.access, head.edition, tip.edition)?
     if base == head.edition || base == tip.edition {
         let root = if base == head.edition {
             tip.root
@@ -802,8 +815,8 @@ pub fn stage_rebase(
         return Ok(RebaseDraft(base, head, root, conflict: None))
     }
     let mut held = 0u64
-    let base_root = read_edition(tx, schema, base)?.root
-    let joined = merged(tx, schema, base_root, head.root, tip.root, limits, mut held)?
+    let base_root = read_edition(tx, schema.access, base)?.root
+    let joined = merged(tx, schema.access, base_root, head.root, tip.root, limits, mut held)?
     keep_directories(mut tx, schema, joined.delta)?
     if !list.is_empty(joined.conflicts) {
         let id = add_conflict(
@@ -862,22 +875,22 @@ pub fn resolve_conflict(
     if let Some(answer) = call.answer {
         return moved(answer)
     }
-    let mut conflict = conflict_row(tx, schema, request.project, request.conflict)?
+    let mut conflict = conflict_row(tx, schema.access, request.project, request.conflict)?
     if option.is_some(conflict.resolved) {
         return Error(ConflictClosed(request.conflict))
     }
-    let change = read_change(tx, schema, request.project, conflict.change)?
+    let change = read_change(tx, schema.access, request.project, conflict.change)?
     let side = option.unwrap_or(conflict.theirs_edition, conflict.ours.edition)
     if change.tip.edition != side {
         return Error(StaleRef(current: change.tip))
     }
-    let mut edits = settled(tx, schema, conflict, request.choices, limits)?
+    let mut edits = settled(tx, schema.access, conflict, request.choices, limits)?
     for edit in request.edits {
         list.push(mut edits, clone(edit))
     }
-    check_contents(tx, schema, edits)?
+    check_contents(tx, schema.access, edits)?
     let mut held = 0u64
-    let made = applied(tx, schema, conflict.draft_root, clone(edits), limits, mut held)?
+    let made = applied(tx, schema.access, conflict.draft_root, clone(edits), limits, mut held)?
     keep_links(mut tx, schema, edits)?
     keep_directories(mut tx, schema, made.delta)?
     let mut parents: List[EditionId] = [conflict.ours.edition]
@@ -897,34 +910,26 @@ pub fn resolve_conflict(
         request.message,
     )?
     conflict.resolved = Some(next.edition)
-    store.put(mut tx, schema.conflicts, request.conflict, conflict) ?=> Store
+    store.put(mut tx, schema.access.conflicts, request.conflict, conflict) ?=> Store
     if let Some(id) = conflict.proposal {
-        let mut proposal = proposal_in(tx, schema, request.project, id)?
+        let mut proposal = proposal_in(tx, schema.access, request.project, id)?
         if let Open = proposal.state {
             proposal.state = Superseded(next.edition)
-            store.put(mut tx, schema.proposals, id, proposal) ?=> Store
+            store.put(mut tx, schema.access.proposals, id, proposal) ?=> Store
         }
     }
     end_call(mut tx, schema, call, Moved(next))?
     Ok(next)
 }
 
-pub fn read_proposal(
-    tx: store.Tx,
-    schema: Schema,
-    proposal: ProposalId,
-) -> Result[Proposal, Error] {
+pub fn read_proposal(tx: store.Tx, schema: Reads, proposal: ProposalId) -> Result[Proposal, Error] {
     let Some(take found) = store.fetch(tx, schema.proposals, proposal) ?=> Store else {
         return Error(NoProposal(proposal))
     }
     Ok(take found)
 }
 
-pub fn read_conflict(
-    tx: store.Tx,
-    schema: Schema,
-    conflict: ConflictId,
-) -> Result[Conflict, Error] {
+pub fn read_conflict(tx: store.Tx, schema: Reads, conflict: ConflictId) -> Result[Conflict, Error] {
     let Some(take row) = store.fetch(tx, schema.conflicts, conflict) ?=> Store else {
         return Error(NoConflict(conflict))
     }
@@ -979,10 +984,10 @@ pub fn revert_target(
     if let Some(answer) = call.answer {
         return moved(answer)
     }
-    let head = target_row(tx, schema, request.project, request.target)?.head
+    let head = target_row(tx, schema.access, request.project, request.target)?.head
     check_ref(request.expected, head)?
-    let root = edition_in(tx, schema, request.project, request.to)?.root
-    if common_ancestor(tx, schema, head.edition, request.to)? != Some(request.to) {
+    let root = edition_in(tx, schema.access, request.project, request.to)?.root
+    if common_ancestor(tx, schema.access, head.edition, request.to)? != Some(request.to) {
         return Error(NotInHistory(request.to))
     }
     let edition = add_edition(
@@ -1015,7 +1020,7 @@ type Joined: send {
 
 fn applied(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     root: Digest,
     take edits: List[source_tree.tree.Change],
     limits: Limits,
@@ -1037,7 +1042,7 @@ fn applied(
 
 fn merged(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     base: Digest,
     ours: Digest,
     theirs: Digest,
@@ -1078,7 +1083,7 @@ fn wrong_guards(
     for edit in edits {
         match edit {
             Write(path: path, old: old, next: next) => {
-                let found = read_path(tx, schema, root, text_of(path), limits)?
+                let found = read_path(tx, schema.access, root, text_of(path), limits)?
                 if holds(old, found) {
                     list.push(mut sound, clone(edit))
                 } else {
@@ -1087,8 +1092,8 @@ fn wrong_guards(
                 list.push(mut all, Write(path: clone(path), old: leaf_of(found), next: clone(next)))
             },
             Move(from: from, entry: entry, to: to, old: old) => {
-                let source = read_path(tx, schema, root, text_of(from), limits)?
-                let found = read_path(tx, schema, root, text_of(to), limits)?
+                let source = read_path(tx, schema.access, root, text_of(from), limits)?
+                let found = read_path(tx, schema.access, root, text_of(to), limits)?
                 if source == Some(entry) && holds(old, found) {
                     list.push(mut sound, clone(edit))
                     list.push(mut all, clone(edit))
@@ -1120,7 +1125,7 @@ fn tree_of(
     limits: Limits,
 ) -> Result[Digest, Error] {
     let mut held = 0u64
-    match applied(tx, schema, root, take edits, limits, mut held) {
+    match applied(tx, schema.access, root, take edits, limits, mut held) {
         Ok(take made) => {
             keep_directories(mut tx, schema, made.delta)?
             Ok(made.root)
@@ -1170,7 +1175,7 @@ fn placed(next: source_tree.tree.Next) -> Option[source_tree.directory.Entry] {
 // The edits that turn a conflict's draft into what the choices say.
 fn settled(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     conflict: ConflictRow,
     choices: List[Choice],
     limits: Limits,
@@ -1228,7 +1233,7 @@ fn settled(
 // Removes the files of a folder that makes way. Those with a choice of their own follow that.
 fn clear_place(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     path: String,
     found: Option[source_tree.directory.Entry],
     chosen: Map[String, bool],
@@ -1253,7 +1258,7 @@ fn clear_place(
 // Writes the entry, a folder file by file.
 fn fill_place(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     path: String,
     found: Option[source_tree.directory.Entry],
     entry: Option[source_tree.directory.Entry],
@@ -1290,7 +1295,7 @@ fn fill_place(
 
 fn files_below(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     folder: Digest,
     limits: Limits,
 ) -> Result[List[(String, source_tree.directory.Entry)], Error] {
@@ -1306,7 +1311,7 @@ fn files_below(
 
 fn next_of(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     entry: source_tree.directory.Entry,
     limits: Limits,
 ) -> Result[source_tree.tree.Next, Error] {
@@ -1322,7 +1327,7 @@ fn next_of(
 // Every file that an edit writes must be in the Store with the size it names. Links bring theirs.
 fn check_contents(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     edits: List[source_tree.tree.Change],
 ) -> Result[(), Error] {
     for edit in edits {
@@ -1354,8 +1359,9 @@ fn keep_directory(
     node: source_tree.directory.Directory,
 ) -> Result[(), Error] {
     let id = source_tree.directory.id(node)
-    if !(store.contains(tx, schema.directories, id) ?=> Store) {
-        store.put(mut tx, schema.directories, id, source_tree.directory.encoding(node)) ?=> Store
+    if !(store.contains(tx, schema.access.directories, id) ?=> Store) {
+        store.put(mut tx, schema.access.directories, id, source_tree.directory.encoding(node))
+            ?=> Store
     }
     Ok(())
 }
@@ -1433,7 +1439,7 @@ fn add_edition(
 ) -> Result[EditionId, Error] {
     check_text(author)?
     check_text(message)?
-    let data = read_directory_bytes(tx, schema, root)?
+    let data = read_directory_bytes(tx, schema.access, root)?
     let node = decoded(root, take data, default_limits())?
     let summary = source_tree.directory.summary(node)
     let id = next_number(mut tx, schema.last_edition)?
@@ -1450,7 +1456,7 @@ fn add_edition(
         message: clone(message),
         created_ms: store.info(mut tx).at,
     )
-    store.put(mut tx, schema.editions, id, row) ?=> Store
+    store.put(mut tx, schema.access.editions, id, row) ?=> Store
     Ok(id)
 }
 
@@ -1492,7 +1498,7 @@ fn put_tip(
     next.tip = tip
     next.base = base
     let key = (clone(change.project), clone(change.name))
-    Ok(store.put(mut tx, schema.changes, key, next) ?=> Store)
+    Ok(store.put(mut tx, schema.access.changes, key, next) ?=> Store)
 }
 
 fn put_target(
@@ -1504,7 +1510,7 @@ fn put_target(
     reverted: u64,
 ) -> Result[(), Error] {
     let key = (clone(project), clone(target))
-    Ok(store.put(mut tx, schema.targets, key, TargetRow(head, reverted)) ?=> Store)
+    Ok(store.put(mut tx, schema.access.targets, key, TargetRow(head, reverted)) ?=> Store)
 }
 
 fn add_conflict(mut tx: store.Tx, schema: Schema, take row: ConflictRow) -> Result[u64, Error] {
@@ -1512,7 +1518,7 @@ fn add_conflict(mut tx: store.Tx, schema: Schema, take row: ConflictRow) -> Resu
     check_text(row.message)?
     let id = next_number(mut tx, schema.last_conflict)?
     row.created_ms = store.info(mut tx).at
-    store.put(mut tx, schema.conflicts, id, row) ?=> Store
+    store.put(mut tx, schema.access.conflicts, id, row) ?=> Store
     Ok(id)
 }
 
@@ -1550,7 +1556,7 @@ fn add_stale(
 
 fn edition_in(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     project: String,
     id: EditionId,
 ) -> Result[Edition, Error] {
@@ -1563,7 +1569,7 @@ fn edition_in(
 
 fn proposal_in(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     project: String,
     id: ProposalId,
 ) -> Result[Proposal, Error] {
@@ -1576,7 +1582,7 @@ fn proposal_in(
 
 fn open_proposal(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     project: String,
     id: ProposalId,
 ) -> Result[Proposal, Error] {
@@ -1590,7 +1596,7 @@ fn open_proposal(
 
 fn conflict_row(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     project: String,
     id: ConflictId,
 ) -> Result[ConflictRow, Error] {
@@ -1612,7 +1618,7 @@ fn check_ref(expected: Ref, current: Ref) -> Result[(), Error] {
 // All editions of a project descend from its first.
 fn shared_base(
     tx: store.Tx,
-    schema: Schema,
+    schema: Reads,
     left: EditionId,
     right: EditionId,
 ) -> Result[EditionId, Error] {

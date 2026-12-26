@@ -54,7 +54,7 @@ fn raw(text: String) -> Bytes {
 
 pub fn prepare(
     tx: store.Tx,
-    s: codebase.Schema,
+    s: codebase.Reads,
     project: String,
     head: codebase.Ref,
     o: Options,
@@ -250,7 +250,7 @@ fn serve(
             steps,
             scoped fn(
                 tx: store.Tx,
-                schema: codebase.Schema,
+                schema: codebase.Reads,
             ) -> Result[Option[codebase.Reply], codebase.Error] {
                 codebase.serve_request(tx, schema, request, limits)
             },

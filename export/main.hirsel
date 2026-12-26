@@ -141,7 +141,7 @@ pub fn main(
         },
     }
     let schema = match store.bind_read_only(ro, codebase.declare_schema) {
-        Ok(take s) => take s,
+        Ok(take s) => codebase.reads(s),
         Error(_) => {
             let _ = stderr.write_line(err, "error: store does not contain codebase schema")
             return Error(Exit(status: 1))

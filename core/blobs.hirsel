@@ -50,7 +50,7 @@ pub fn sweep_uploads(
     stale_before_ms: u64,
     limit: u64,
 ) -> Result[u64, Error] {
-    Ok(store.blob_sweep(mut tx, schema.contents, stale_before_ms, limit) ?=> Store)
+    Ok(store.blob_sweep(mut tx, schema.access.contents, stale_before_ms, limit) ?=> Store)
 }
 
 fn check_link(target: Bytes, limits: Limits) -> Result[(), Error] {
@@ -81,10 +81,10 @@ fn stage(mut db: store.Db, schema: Schema, data: Bytes) -> Result[Content, Error
     ) = transact(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[Option[store.BlobUpload], Error] {
-            if has_content(tx, schema, content)? {
+            if has_content(tx, schema.access, content)? {
                 return Ok(None)
             }
-            Ok(Some(store.blob_begin(mut tx, schema.contents) ?=> Store))
+            Ok(Some(store.blob_begin(mut tx, schema.access.contents) ?=> Store))
         },
     )?
     let Some(upload) = begun else {
@@ -96,7 +96,7 @@ fn stage(mut db: store.Db, schema: Schema, data: Bytes) -> Result[Content, Error
         let _ = transact(
             mut db,
             scoped fn(mut tx: store.Tx) -> Result[bool, Error] {
-                Ok(store.blob_abort(mut tx, schema.contents, upload) ?=> Store)
+                Ok(store.blob_abort(mut tx, schema.access.contents, upload) ?=> Store)
             },
         )
     }
@@ -119,7 +119,7 @@ fn finish_upload(
             scoped fn(mut tx: store.Tx) -> Result[(), Error] {
                 let _ = store.blob_append(
                     mut tx,
-                    schema.contents,
+                    schema.access.contents,
                     upload,
                     list.slice(data, from, to),
                 )
@@ -133,10 +133,11 @@ fn finish_upload(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[(), Error] {
             // An attach would replace what another upload of the same bytes attached meanwhile.
-            if has_content(tx, schema, content)? {
-                let _ = store.blob_abort(mut tx, schema.contents, upload) ?=> Store
+            if has_content(tx, schema.access, content)? {
+                let _ = store.blob_abort(mut tx, schema.access.contents, upload) ?=> Store
             } else {
-                let _ = store.blob_attach(mut tx, schema.contents, content.id, upload) ?=> Store
+                let _ = store.blob_attach(mut tx, schema.access.contents, content.id, upload)
+                    ?=> Store
             }
             Ok(())
         },
@@ -151,23 +152,28 @@ fn put_content(mut tx: store.Tx, schema: Schema, data: Bytes) -> Result[Content,
 }
 
 fn attach(mut tx: store.Tx, schema: Schema, content: Content, data: Bytes) -> Result[(), Error] {
-    if has_content(tx, schema, content)? {
+    if has_content(tx, schema.access, content)? {
         return Ok(())
     }
-    let upload = store.blob_begin(mut tx, schema.contents) ?=> Store
+    let upload = store.blob_begin(mut tx, schema.access.contents) ?=> Store
     let mut from = 0u64
     while from < content.size {
         let to = order.min(from + int.widen(CHUNK), content.size)
-        let _ = store.blob_append(mut tx, schema.contents, upload, list.slice(data, from, to))
+        let _ = store.blob_append(
+            mut tx,
+            schema.access.contents,
+            upload,
+            list.slice(data, from, to),
+        )
             ?=> Store
         from = to
     }
-    let _ = store.blob_attach(mut tx, schema.contents, content.id, upload) ?=> Store
+    let _ = store.blob_attach(mut tx, schema.access.contents, content.id, upload) ?=> Store
     Ok(())
 }
 
 // Whether the Store has this content, which must then have the size given.
-fn has_content(tx: store.Tx, schema: Schema, content: Content) -> Result[bool, Error] {
+fn has_content(tx: store.Tx, schema: Reads, content: Content) -> Result[bool, Error] {
     let Some(info) = store.blob_stat(tx, schema.contents, content.id) ?=> Store else {
         return Ok(false)
     }
