@@ -727,6 +727,9 @@ fn error_text(why: codebase.Error) -> String {
         Unresolved(path: path) => "missing or duplicate choice for \(path)",
         Tree(_) => "tree refused the edits or exceeded a limit",
         Store(_) => "Store operation failed",
+        Protocol(
+            OutsideTree(id),
+        ) => "compiler requested \(std.digest.to_hex(id)) outside the selected source tree",
         Protocol(_) => "invalid compiler frame",
         ZeroLimit => "--limit must be positive",
         ObsoleteProposal(id) => "proposal \(id) predates a revert",

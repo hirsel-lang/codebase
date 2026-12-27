@@ -216,9 +216,11 @@ fn serve(
     pin: codebase.Pin,
     steps: u64,
     limits: codebase.Limits,
+    root: codebase.Digest,
     mut input: WriteHalf,
     mut output: ReadHalf,
 ) -> Result[Response, codebase.Error] waits {
+    let mut tree = codebase.compiler_tree(root)
     let mut demand = Demand(dirs: 0, files: 0, bytes: 0)
     loop {
         let mut frame: Bytes = []
@@ -243,18 +245,7 @@ fn serve(
                 demand.files += list.len(ids)
             },
         }
-        let Some(
-            reply,
-        ) = codebase.inspect(
-            pin,
-            steps,
-            scoped fn(
-                tx: store.Tx,
-                schema: codebase.Reads,
-            ) -> Result[Option[codebase.Reply], codebase.Error] {
-                codebase.serve_request(tx, schema, request, limits)
-            },
-        )? else {
+        let Some(reply) = codebase.serve_request(pin, steps, mut tree, request, limits)? else {
             return Error(Failed("compiler did not request content"))
         }
         let items = match reply {
@@ -284,7 +275,7 @@ pub fn communicate(
     let mut process = take proc
     let mut input = take stdin
     let mut output = take stdout
-    let result = serve(pin, steps, limits, mut input, mut output)
+    let result = serve(pin, steps, limits, build.head.root, mut input, mut output)
     drop(take input)
     drop(take output)
     let terminated = exec.wait(mut process, Never)

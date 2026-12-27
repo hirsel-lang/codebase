@@ -1454,55 +1454,196 @@ fn test_bad_frames_are_refused() {
 fn test_a_compiler_gets_what_it_asks_for(c: Clock, r: Random) -> Result[(), Error] waits {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
-    stage_texts(mut db, s, ["", "12345", "123456"])?
-    let tip = branch_with(mut db, s, "c", [add("d/five", file("12345")), add("none", file(""))])?
-    let mebibyte = stage_blob(mut db, s, long_content(1048576), default_limits())?
-    let mut limits = default_limits()
-    limits.tree.file = 5
-    // One row more than an empty directory's single byte.
-    limits.tree.directory = 1
-    look(
-        db,
-        scoped fn(tx: store.Tx) -> Result[(), Error] {
-            let absent = of_byte(1)
-            let five = std.sha256.hash(raw("12345"))
-            let six = std.sha256.hash(raw("123456"))
-            let none = std.sha256.hash([])
-            let asked = NeedFiles([six, absent, five, none, five])
-            let Some(Files(items)) = serve_request(tx, s.access, asked, limits)? else {
-                fail("no files")
-            }
-            assert(
-                items
-                    == [TooLarge(6), Missing, Found(raw("12345")), Found([]), Found(raw("12345"))],
+    let normal = default_limits()
+    stage_texts(mut db, s, ["", "12345", "123456", "other"])?
+    let mebibyte = stage_blob(mut db, s, long_content(1048576), normal)?
+    let tip = branch_with(
+        mut db,
+        s,
+        "c",
+        [
+            add("d/five", file("12345")),
+            add("none", file("")),
+            add("six", program("123456")),
+            add("large", File(id: mebibyte.id, size: 1048576, executable: false)),
+        ],
+    )?
+    let start = commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
+            create_project(
+                mut tx,
+                s,
+                CreateProject(
+                    project: "q",
+                    target: "main",
+                    author: "ann",
+                    message: "start",
+                    request_key: None,
+                ),
             )
+        },
+    )?
+    let other = import_tree(
+        mut db,
+        s,
+        ImportTree(
+            project: "q",
+            target: "main",
+            expected: start,
+            files: [ImportFile(path: "d/other", next: file("other"))],
+            author: "ann",
+            message: "import",
+            request_key: None,
+        ),
+        normal,
+    )?
+    let absent = of_byte(1)
+    let broken = result
+        .unwrap(source_tree.directory.splice(
+        source_tree.directory.empty(),
+        [
+            source_tree.directory.Edit(
+                name: raw("missing"),
+                next: Some(Leaf(kind: Regular, id: absent, size: 1)),
+            ),
+        ],
+        normal.tree,
+    ))
+    commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[(), Error] {
+            keep_directory(mut tx, s, broken)
+        },
+    )?
+    let pin = pin_snapshot(store.reader(db) ?=> Store, store.snapshot(db), s.access)
+    let (
+        own,
+        other_dir,
+    ) = inspect(
+        pin,
+        STEPS,
+        scoped fn(tx: store.Tx, access: Reads) -> Result[(Digest, Digest), Error] {
+            let Some(Folder(id: own, ..)) = read_path(tx, access, tip.root, "d", normal)? else {
+                fail("missing d")
+            }
             let Some(
-                Dirs(items),
-            ) = serve_request(tx, s.access, NeedDirs([absent, tip.root]), default_limits())? else {
-                fail("no directories")
+                Folder(id: other_dir, ..),
+            ) = read_path(tx, access, other.root, "d", normal)? else {
+                fail("missing other d")
             }
-            assert(list.len(items) == 2 && items[0] == Missing)
-            let Found(data) = view items[1] else {
-                fail("no root")
+            Ok((own, other_dir))
+        },
+    )?
+    let five = std.sha256.hash(raw("12345"))
+    let six = std.sha256.hash(raw("123456"))
+    let none = std.sha256.hash([])
+    let outside = std.sha256.hash(raw("other"))
+    for warm in [false, true] {
+        let mut tree = compiler_tree(tip.root)
+        if warm {
+            let Some(
+                Files(first),
+            ) = serve_request(pin, STEPS, mut tree, NeedFiles([five]), normal)? else {
+                fail("no warm file")
             }
-            let node = decoded(tip.root, clone(data), default_limits())?
-            assert(option.is_some(source_tree.directory.find(node, raw("none"))))
+            assert(first == [Found(raw("12345"))])
+        }
+        let dirs = if warm {
+            [own, tip.root]
+        } else {
+            [tip.root, own]
+        }
+        for id in dirs {
+            let Some(
+                Dirs(rows),
+            ) = serve_request(pin, STEPS, mut tree, NeedDirs([id]), normal)? else {
+                fail("no directory")
+            }
+            let Found(data) = view rows[0] else {
+                fail("not found")
+            }
+            let _ = decoded(id, clone(data), normal)?
+            let mut limits = default_limits()
+            limits.tree.directory = 1
             let Some(
                 Dirs(small),
-            ) = serve_request(tx, s.access, NeedDirs([tip.root]), limits)? else {
+            ) = serve_request(pin, STEPS, mut tree, NeedDirs([id]), limits)? else {
                 fail("no directories")
             }
             assert(small == [TooLarge(list.len(data))])
-            // 64 of them and their framing fit in 65 MiB, and 65 don't.
-            let mut many: List[Digest] = []
-            list.fill(mut many, 65, mebibyte.id)
-            let refused = serve_request(tx, s.access, NeedFiles(take many), default_limits())
-            assert(refusal(take refused) == Oversize(4 + 65 * (5 + 1048576)))
-            let end = serve_request(tx, s.access, Finished(exit_code: 0, output: []), limits)?
-            assert(option.is_none(end))
-            Ok(())
-        },
-    )
+        }
+        let asked = NeedFiles([six, five, none, five, mebibyte.id])
+        let Some(Files(all)) = serve_request(pin, STEPS, mut tree, asked, normal)? else {
+            fail("no files")
+        }
+        assert(
+            all
+                == [
+                    Found(raw("123456")),
+                    Found(raw("12345")),
+                    Found([]),
+                    Found(raw("12345")),
+                    Found(long_content(1048576)),
+                ],
+        )
+        let mut limits = default_limits()
+        limits.tree.file = 5
+        let Some(Files(items)) = serve_request(pin, STEPS, mut tree, asked, limits)? else {
+            fail("no files")
+        }
+        assert(
+            items
+                == [
+                    TooLarge(6),
+                    Found(raw("12345")),
+                    Found([]),
+                    Found(raw("12345")),
+                    TooLarge(1048576),
+                ],
+        )
+        for id in [other.root, other_dir, five, absent] {
+            assert(
+                refusal(serve_request(pin, STEPS, mut tree, NeedDirs([tip.root, id]), normal))
+                    == OutsideTree(id),
+            )
+        }
+        for id in [outside, tip.root, own, absent] {
+            assert(
+                refusal(serve_request(pin, STEPS, mut tree, NeedFiles([five, id]), normal))
+                    == OutsideTree(id),
+            )
+        }
+        let mut many: List[Digest] = []
+        list.fill(mut many, 65, mebibyte.id)
+        let refused = serve_request(pin, STEPS, mut tree, NeedFiles(take many), normal)
+        assert(refusal(take refused) == Oversize(4 + 65 * (5 + 1048576)))
+        let end = serve_request(pin, STEPS, mut tree, Finished(exit_code: 0, output: []), normal)?
+        assert(option.is_none(end))
+    }
+    let mut cached = compiler_tree(tip.root)
+    let Some(Dirs(nested)) = serve_request(pin, STEPS, mut cached, NeedDirs([own]), normal)? else {
+        fail("no warm directory")
+    }
+    let Found(data) = view nested[0] else {
+        fail("missing warm directory")
+    }
+    let _ = decoded(own, clone(data), normal)?
+    let mut missing = compiler_tree(absent)
+    let Some(
+        Dirs(rows),
+    ) = serve_request(pin, STEPS, mut missing, NeedDirs([absent]), normal)? else {
+        fail("no directory status")
+    }
+    assert(rows == [Missing])
+    let mut dangling = compiler_tree(source_tree.directory.id(broken))
+    let Some(
+        Files(rows),
+    ) = serve_request(pin, STEPS, mut dangling, NeedFiles([absent]), normal)? else {
+        fail("no file status")
+    }
+    assert(rows == [Missing])
+    Ok(())
 }
 
 type Gate = core.Client[core.Client[()]]

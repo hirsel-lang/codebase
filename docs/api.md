@@ -296,6 +296,10 @@ must keep `Reads` and return only the selected data. Other authority stays
 with its holder, including a writer schema, a database or the ability to
 bind declarations, raw Store handles and directory access.
 
+The host keeps `Reads`. The compiler child receives only protocol replies
+for objects reachable from the selected root, even when the host can read
+other projects or supplies a base edition for cache reuse.
+
 Writes that take a `mut tx` belong inside `commit`. When one returns an error, the transaction must be given up, which `commit` does if its body returns that error. An application that runs its own transactions must wait for the ticket before it reports success.
 
 A transaction writes at most about 16 MiB. `stage_blob` and `import_tree` use several. Any other operation that would write more fails with `Store(Full(_))` or another Store error and changes nothing.
@@ -954,6 +958,14 @@ Diagnostics have at most 4 MiB. A failed receipt never replaces a passing one.
 
 ## Compiler Demand Protocol
 
+Start one `compiler_tree(build.head.root)` per run and pass it with the same
+pin to every `serve_request`. Each verified directory adds its children by
+kind. A compiler can cache any subset of the parents. On an unfamiliar ID,
+the host searches the remaining directories in batches and remembers the
+results. A run with no demands reads no directories. A request outside the
+tree or for the wrong kind fails the whole batch with `Protocol(OutsideTree(id))`.
+Only a reachable ID absent from the Store gets a `Missing` item.
+
 A frame is a tag byte, the payload's length as a little-endian `u32`, and the payload. A payload has at most `MAX_FRAME_PAYLOAD` bytes (65 MiB).
 
 | Tag | Frame | Payload |
@@ -989,6 +1001,8 @@ pub type ProtocolError: codec + key + shareable + send =
     | Oversize(u64)
     /// A request names nothing.
     | NoItems
+    /// The requested kind and digest are not reachable from this run's root.
+    | OutsideTree(Digest)
 
 pub type FrameHeader: plain {
     tag: u8,
@@ -1025,13 +1039,15 @@ pub fn encode_reply(reply: Reply) -> Result[Bytes, Error]
 /// Reads one whole frame sent to a compiler.
 pub fn decode_reply(frame: Bytes) -> Result[Reply, Error]
 
-/// Answers a compiler from a pinned view, or returns None for its result. Files over
-/// `limits.tree.file` and directories over `limits.tree.directory` are `TooLarge`. Refuses a request
-/// whose reply would not fit in a frame before it reads any file.
+pub fn compiler_tree(root: Digest) -> CompilerTree
+
+/// Answers only for the selected tree. Missing denotes a reachable object absent
+/// from the Store. File payloads are sized before any file is read.
 pub fn serve_request(
-    tx: store.Tx,
-    schema: Reads,
+    pin: Pin,
+    steps: u64,
+    mut tree: CompilerTree,
     request: Request,
     limits: Limits,
-) -> Result[Option[Reply], Error]
+) -> Result[Option[Reply], Error] waits
 ```

@@ -14,7 +14,9 @@ The native workflow needs no Git repository. Files and directories use the share
 Hosts can keep a writer `Schema` and pass `codebase.reads(schema)` to a
 consumer that updates its own tables in the same transaction. This gives
 the consumer [read access to every project in the Store](docs/api.md#sharing-read-access-in-a-write-transaction),
-including drafts and receipts.
+including drafts and receipts. The host keeps this access. The compiler
+protocol serves only directories and files reachable from the selected
+edition, even when the compiler has cached their parents.
 
 ## Build
 

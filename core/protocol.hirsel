@@ -28,6 +28,8 @@ pub type ProtocolError: codec + key + shareable + send =
     | Oversize(u64)
     /// A request names nothing.
     | NoItems
+    /// The requested kind and digest are not reachable from this run's root.
+    | OutsideTree(Digest)
 
 pub type FrameHeader: plain {
     tag: u8,
@@ -185,63 +187,170 @@ pub fn decode_reply(frame: Bytes) -> Result[Reply, Error] {
     }
 }
 
-/// Answers a compiler from a pinned view, or returns None for its result. Files over
-/// `limits.tree.file` and directories over `limits.tree.directory` are `TooLarge`. Refuses a request
-/// whose reply would not fit in a frame before it reads any file.
+/// Reachability learned for one compiler run on a single pin.
+pub opaque type CompilerTree {
+    directories: Map[Digest, bool],
+    files: Map[Digest, ()],
+    pending: List[Digest],
+}
+
+pub fn compiler_tree(root: Digest) -> CompilerTree {
+    let mut directories: Map[Digest, bool] = map.new()
+    map.insert(mut directories, root, false)
+    CompilerTree(directories: take directories, files: map.new(), pending: [root])
+}
+
+fn learn(
+    mut tree: CompilerTree,
+    id: Digest,
+    take data: Bytes,
+    limits: Limits,
+) -> Result[(), Error] {
+    if map.get(tree.directories, id) == Some(true) {
+        return Ok(())
+    }
+    let mut bounds = clone(limits)
+    bounds.tree.file = order.max(bounds.tree.file, CONTENT_LIMIT)
+    let node = decoded(id, take data, bounds)?
+    map.insert(mut tree.directories, id, true)
+    for (_, entry) in source_tree.directory.entries(node) {
+        match entry {
+            Leaf(id: file, ..) => map.insert(mut tree.files, file, ()),
+            Folder(id: folder, ..) => {
+                if map.get(tree.directories, folder) == None {
+                    map.insert(mut tree.directories, folder, false)
+                    list.push(mut tree.pending, folder)
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+// The compiler can have any subset of the ancestors in its own cache.
+fn authorize(
+    pin: Pin,
+    steps: u64,
+    mut tree: CompilerTree,
+    ids: List[Digest],
+    folders: bool,
+    limits: Limits,
+) -> Result[(), Error] waits {
+    if list.is_empty(ids) {
+        return Error(Protocol(NoItems))
+    }
+    for id in ids {
+        while (
+            if folders {
+                map.get(tree.directories, id) == None
+            } else {
+                map.get(tree.files, id) == None
+            }
+        ) {
+            let mut batch: List[Digest] = []
+            while list.len(batch) < LOAD_BATCH {
+                let Some(next) = list.pop(mut tree.pending) else {
+                    break
+                }
+                if map.get(tree.directories, next) == Some(false) {
+                    list.push(mut batch, next)
+                }
+            }
+            if list.is_empty(batch) {
+                return Error(Protocol(OutsideTree(id)))
+            }
+            let rows = inspect(
+                pin,
+                steps,
+                scoped fn(tx: store.Tx, s: Reads) -> Result[List[Option[Bytes]], Error] {
+                    Ok(store.fetch_many(tx, s.directories, batch) ?=> Store)
+                },
+            )?
+            let mut at = 0u64
+            for take row in take rows {
+                if let Some(take data) = take row {
+                    learn(mut tree, batch[at], take data, limits)?
+                }
+                at += 1
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Answers only for the selected tree. Missing denotes a reachable object absent
+/// from the Store. File payloads are sized before any file is read.
 pub fn serve_request(
-    tx: store.Tx,
-    schema: Reads,
+    pin: Pin,
+    steps: u64,
+    mut tree: CompilerTree,
     request: Request,
     limits: Limits,
-) -> Result[Option[Reply], Error] {
-    let mut items: List[Item] = []
-    let mut size = 4u64
+) -> Result[Option[Reply], Error] waits {
     match request {
         Finished(..) => Ok(None),
         NeedDirs(ids) => {
-            if list.is_empty(ids) {
-                return Error(Protocol(NoItems))
-            }
-            for id in ids {
-                let item = match store.fetch(tx, schema.directories, id) ?=> Store {
-                    None => Missing,
-                    Some(take data) => if list.len(data) > limits.tree.directory {
-                        TooLarge(list.len(data))
-                    } else {
-                        Found(take data)
-                    },
+            authorize(pin, steps, mut tree, ids, true, limits)?
+            let items = inspect(
+                pin,
+                steps,
+                scoped fn(tx: store.Tx, schema: Reads) -> Result[List[Item], Error] {
+                    let mut items: List[Item] = []
+                    let mut size = 4u64
+                    for id in ids {
+                        let item = match store.fetch(tx, schema.directories, id) ?=> Store {
+                            None => Missing,
+                            Some(take data) => if list.len(data) > limits.tree.directory {
+                                TooLarge(list.len(data))
+                            } else {
+                                Found(take data)
+                            },
+                        }
+                        size += item_size(item)
+                        check_payload(size)?
+                        list.push(mut items, take item)
+                    }
+                    Ok(take items)
+                },
+            )?
+            for i in 0u64 .. list.len(ids) {
+                if let Found(data) = view items[i] {
+                    learn(mut tree, ids[i], clone(data), limits)?
                 }
-                size += item_size(item)
-                check_payload(size)?
-                list.push(mut items, take item)
             }
             Ok(Some(Dirs(take items)))
         },
         NeedFiles(ids) => {
-            if list.is_empty(ids) {
-                return Error(Protocol(NoItems))
-            }
-            for id in ids {
-                size += match store.blob_stat(tx, schema.contents, id) ?=> Store {
-                    None => 1,
-                    Some(info) => if info.size > limits.tree.file {
-                        9
-                    } else {
-                        5 + info.size
-                    },
-                }
-                check_payload(size)?
-            }
-            for id in ids {
-                let item = match read_blob_bytes(tx, schema, id, limits) {
-                    Ok(take data) => Found(take data),
-                    Error(NoContent(_)) => Missing,
-                    Error(TooLarge(size: actual, ..)) => TooLarge(actual),
-                    Error(take why) => return Error(take why),
-                }
-                list.push(mut items, take item)
-            }
-            Ok(Some(Files(take items)))
+            authorize(pin, steps, mut tree, ids, false, limits)?
+            inspect(
+                pin,
+                steps,
+                scoped fn(tx: store.Tx, schema: Reads) -> Result[Option[Reply], Error] {
+                    let mut items: List[Item] = []
+                    let mut size = 4u64
+                    for id in ids {
+                        size += match store.blob_stat(tx, schema.contents, id) ?=> Store {
+                            None => 1,
+                            Some(info) => if info.size > limits.tree.file {
+                                9
+                            } else {
+                                5 + info.size
+                            },
+                        }
+                        check_payload(size)?
+                    }
+                    for id in ids {
+                        let item = match read_blob_bytes(tx, schema, id, limits) {
+                            Ok(take data) => Found(take data),
+                            Error(NoContent(_)) => Missing,
+                            Error(TooLarge(size: actual, ..)) => TooLarge(actual),
+                            Error(take why) => return Error(take why),
+                        }
+                        list.push(mut items, take item)
+                    }
+                    Ok(Some(Files(take items)))
+                },
+            )
         },
     }
 }
