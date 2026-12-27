@@ -43,7 +43,10 @@ pub fn prepare_file(
             old = source_tree.directory.find(node, part)
             folder = match old {
                 Some(Folder(id: child, ..)) => Some(child),
-                _ => None,
+                None
+                    | Some(
+                        source_tree.directory.Leaf(..) | source_tree.directory.Folder(..),
+                    ) => None,
             }
         } else {
             list.push(mut before, None)

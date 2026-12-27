@@ -342,9 +342,13 @@ pub fn serve_request(
                     for id in ids {
                         let item = match read_blob_bytes(tx, schema, id, limits) {
                             Ok(take data) => Found(take data),
-                            Error(NoContent(_)) => Missing,
-                            Error(TooLarge(size: actual, ..)) => TooLarge(actual),
-                            Error(take why) => return Error(take why),
+                            Error(take why) => if let NoContent(_) = view why {
+                                Missing
+                            } else if let TooLarge(size: actual, ..) = view why {
+                                TooLarge(actual)
+                            } else {
+                                return Error(take why)
+                            },
                         }
                         list.push(mut items, take item)
                     }

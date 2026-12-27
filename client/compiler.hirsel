@@ -190,7 +190,18 @@ type Response {
 fn read_error(take why: NetError) -> codebase.Error {
     match why {
         TimedOut => OutOfTime,
-        _ => Failed("cannot read compiler output"),
+        Denied
+            | Refused
+            | Unreachable
+            | InUse
+            | Reset
+            | Aborted
+            | Other(..)
+            | Tls(..)
+            | BoundNotListening(..)
+            | Oversize(..)
+            | Exhausted
+            | NoSpace => Failed("cannot read compiler output"),
     }
 }
 
@@ -216,7 +227,22 @@ fn send_bytes(
             match why.cause {
                 Network(TimedOut) => OutOfTime,
                 ShortWrite => Failed("compiler closed its input"),
-                _ => Failed("cannot send compiler reply"),
+                std.net.Network(
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | Reset
+                        | TimedOut
+                        | Aborted
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | Exhausted
+                        | NoSpace,
+                )
+                    | std.net.ShortWrite => Failed("cannot send compiler reply"),
             },
         )
     }
@@ -318,7 +344,10 @@ fn run_child(
             }
         },
         Error(TimedOut) => return Error(OutOfTime),
-        _ => return Error(Failed("compiler terminated unexpectedly")),
+        Ok(Exited(..) | Signalled(..))
+            | Error(
+                Denied | TimedOut | Aborted | Other(..),
+            ) => return Error(Failed("compiler terminated unexpectedly")),
     }
     let Running(proc: take proc, ..) = take child
     drop(take proc)
@@ -361,7 +390,8 @@ fn collect(take job: Option[Task[Diagnostics]], c: Clock) -> Diagnostics waits {
     }
     match std.task.settle_until(take worker, cleanup_limit(c)) {
         Finished(Ok(take read)) => take read,
-        _ => Diagnostics(capture: take empty, error: Some(Aborted)),
+        std.task.Finished(Ok(..) | Error(..))
+            | std.task.Expired(..) => Diagnostics(capture: take empty, error: Some(Aborted)),
     }
 }
 

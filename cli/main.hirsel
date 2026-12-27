@@ -686,7 +686,41 @@ pub fn main(
             let _ = stderr.write_line(err, why)
             return Error(Exit(status: 2))
         },
-        Error(_) => return Error(Exit(status: 2)),
+        Error(
+            codebase.Store(..)
+                | codebase.OutOfTime
+                | codebase.Tree(..)
+                | codebase.Directory(..)
+                | codebase.NoProject(..)
+                | codebase.NoTarget(..)
+                | codebase.NoEdition(..)
+                | codebase.NoChange(..)
+                | codebase.NoProposal(..)
+                | codebase.NoConflict(..)
+                | codebase.NoDirectory(..)
+                | codebase.NoContent(..)
+                | codebase.Exists(..)
+                | codebase.InvalidName(..)
+                | codebase.InvalidPath(..)
+                | codebase.InvalidLink(..)
+                | codebase.WrongContent(..)
+                | codebase.WrongSize(..)
+                | codebase.TooLarge(..)
+                | codebase.ZeroLimit
+                | codebase.Foreign(..)
+                | codebase.StaleRef(..)
+                | codebase.ObsoleteProposal(..)
+                | codebase.ProposalClosed(..)
+                | codebase.NothingToLand(..)
+                | codebase.NotInHistory(..)
+                | codebase.ConflictClosed(..)
+                | codebase.Unresolved(..)
+                | codebase.NoClash(..)
+                | codebase.WrongRoot(..)
+                | codebase.ReceiptMismatch(..)
+                | codebase.KeyReused(..)
+                | codebase.Protocol(..),
+        ) => return Error(Exit(status: 2)),
     }
     match run(o, d, c, r, tasks, h, out) {
         Ok(0) => Ok(()),
@@ -698,7 +732,41 @@ pub fn main(
                     StaleRef(
                         current: head,
                     ) => "{\"status\":\"stale\",\"current\":\(ref_json(head))}",
-                    _ => "{\"status\":\"refused\",\"reason\":\(std.json.quote(detail))}",
+                    codebase.Store(..)
+                        | codebase.Failed(..)
+                        | codebase.OutOfTime
+                        | codebase.Tree(..)
+                        | codebase.Directory(..)
+                        | codebase.NoProject(..)
+                        | codebase.NoTarget(..)
+                        | codebase.NoEdition(..)
+                        | codebase.NoChange(..)
+                        | codebase.NoProposal(..)
+                        | codebase.NoConflict(..)
+                        | codebase.NoDirectory(..)
+                        | codebase.NoContent(..)
+                        | codebase.Exists(..)
+                        | codebase.InvalidName(..)
+                        | codebase.InvalidPath(..)
+                        | codebase.InvalidLink(..)
+                        | codebase.WrongContent(..)
+                        | codebase.WrongSize(..)
+                        | codebase.TooLarge(..)
+                        | codebase.ZeroLimit
+                        | codebase.Foreign(..)
+                        | codebase.ObsoleteProposal(..)
+                        | codebase.ProposalClosed(..)
+                        | codebase.NothingToLand(..)
+                        | codebase.NotInHistory(..)
+                        | codebase.ConflictClosed(..)
+                        | codebase.Unresolved(..)
+                        | codebase.NoClash(..)
+                        | codebase.WrongRoot(..)
+                        | codebase.ReceiptMismatch(..)
+                        | codebase.KeyReused(..)
+                        | codebase.Protocol(
+                            ..,
+                        ) => "{\"status\":\"refused\",\"reason\":\(std.json.quote(detail))}",
                 }
                 let _ = stdout.write_line(out, result)
             } else {
@@ -730,7 +798,14 @@ fn error_text(why: codebase.Error) -> String {
         Protocol(
             OutsideTree(id),
         ) => "compiler requested \(std.digest.to_hex(id)) outside the selected source tree",
-        Protocol(_) => "invalid compiler frame",
+        Protocol(
+            codebase.Truncated
+                | codebase.TrailingBytes
+                | codebase.UnknownTag(..)
+                | codebase.UnknownStatus(..)
+                | codebase.Oversize(..)
+                | codebase.NoItems,
+        ) => "invalid compiler frame",
         ZeroLimit => "--limit must be positive",
         ObsoleteProposal(id) => "proposal \(id) predates a revert",
         ProposalClosed(id) => "proposal \(id) is closed",
@@ -740,6 +815,15 @@ fn error_text(why: codebase.Error) -> String {
         TooLarge(size: size, limit: limit, ..) => "size \(size) exceeds limit \(limit)",
         InvalidLink(_) => "invalid link target",
         OutOfTime => "transaction timed out",
-        _ => "request refused",
+        Directory(id: id, ..) => "directory \(std.digest.to_hex(id)) is damaged or exceeds a limit",
+        NoDirectory(id) => "missing directory \(std.digest.to_hex(id))",
+        NoContent(id) => "missing content \(std.digest.to_hex(id))",
+        WrongContent(id) => "the bytes stored under \(std.digest.to_hex(id)) are not its content",
+        WrongSize(id: id, stored: stored, named: named) => {
+            "content \(std.digest.to_hex(id)) has size \(stored), the request says \(named)"
+        },
+        NoClash(path: path) => "no conflict at \(path)",
+        WrongRoot(edition: id, ..) => "the receipt is for another root than edition \(id) has",
+        ReceiptMismatch(id) => "receipt \(id) is for another edition, root, job, lock or toolchain",
     }
 }

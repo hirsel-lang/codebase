@@ -108,7 +108,11 @@ fn import_dir(
         request_key: optional(o, "--key"),
     )
     match codebase.import_tree(mut db, s, request, limits) {
-        Error(KeyReused(key)) => {
+        Ok(take done) => Ok(take done),
+        Error(take why) => {
+            let KeyReused(key) = view why else {
+                return Error(take why)
+            }
             // The core includes the pre-import head in the retry fingerprint. Only a
             // previously used key permits replay against an earlier target generation.
             let mut cursor = head
@@ -139,14 +143,17 @@ fn import_dir(
                 if candidate {
                     request.expected = prior
                     match codebase.import_tree(mut db, s, request, limits) {
-                        Error(KeyReused(_)) => {},
-                        take answer => return take answer,
+                        Ok(take done) => return Ok(take done),
+                        Error(take again) => {
+                            let KeyReused(_) = view again else {
+                                return Error(take again)
+                            }
+                        },
                     }
                 }
                 cursor = prior
             }
             Error(KeyReused(clone(key)))
         },
-        take answer => take answer,
     }
 }

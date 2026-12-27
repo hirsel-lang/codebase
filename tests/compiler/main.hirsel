@@ -13,7 +13,7 @@ pub fn main(d: Dir, c: Clock, out: Stdout, err: Stderr, argv: Args) -> Result[()
             let text = match why.error {
                 Closed => "closed",
                 Other(n) => "errno \(n)",
-                _ => "failed",
+                NotFound | Denied | Exists | NoSpace => "failed",
             }
             let mut frame: Bytes = [3]
             let size: u32 = int.narrow(1 + string.byte_len(text))

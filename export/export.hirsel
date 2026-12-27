@@ -248,10 +248,13 @@ fn no_sign(_: Bytes) -> Result[Option[String], String] waits {
 }
 
 fn read_error(take why: codebase.Error) -> Error {
-    match take why {
-        Store(take err) => Store(take err),
-        take other => Codebase(take other),
+    if let Store(_) = view why {
+        let Store(take err) = take why else {
+            fail("a Store error changed its kind")
+        }
+        return Store(take err)
     }
+    Codebase(take why)
 }
 
 fn resolve_ref_name(target: String, custom: Option[String]) -> Result[String, Error] {
@@ -701,7 +704,10 @@ fn read_existing_ref(
     }
     match git.repository.object_kind(mut repo, clone(id)) ?=> Git {
         Some(Commit) => Ok(Some(take id)),
-        _ => Error(NonCommitRef(ref_name: clone(ref_name), id: take id)),
+        None
+            | Some(
+                git.object.Blob | git.object.Tree | git.object.Commit | git.object.Tag,
+            ) => Error(NonCommitRef(ref_name: clone(ref_name), id: take id)),
     }
 }
 

@@ -589,7 +589,10 @@ fn save_edit(
             end_call(mut tx, schema, call, Clashed(id))?
             Ok(Stale(id))
         },
-        Error(Tree(Stale(..))) => {
+        Error(take why) => {
+            let Tree(Stale(..)) = view why else {
+                return Error(take why)
+            }
             keep_links(mut tx, schema, request.edits)?
             let (
                 theirs,
@@ -610,7 +613,6 @@ fn save_edit(
             end_call(mut tx, schema, call, Clashed(id))?
             Ok(Stale(id))
         },
-        Error(take why) => Error(take why),
     }
 }
 
@@ -2030,9 +2032,19 @@ fn tree_of_cached(
             keep_directories(mut tx, schema, made.delta)?
             Ok(made.root)
         },
-        Error(Tree(TooLarge(limit))) => Error(Tree(TooLarge(limit))),
-        Error(Tree(_)) => Ok(root),
-        Error(take why) => Error(take why),
+        Error(take why) => if let Tree(refused) = view why {
+            match refused {
+                TooLarge(_) => Error(take why),
+                At(..)
+                    | Overlap(..)
+                    | IntoItself(..)
+                    | Stale(..)
+                    | Taken(..)
+                    | WrongSummary(..) => Ok(root),
+            }
+        } else {
+            Error(take why)
+        },
     }
 }
 
@@ -2168,7 +2180,7 @@ fn holds(
 fn leaf_of(entry: Option[source_tree.directory.Entry]) -> Option[source_tree.directory.Entry] {
     match entry {
         Some(Leaf(..)) => entry,
-        _ => None,
+        None | Some(source_tree.directory.Leaf(..) | source_tree.directory.Folder(..)) => None,
     }
 }
 
@@ -2345,9 +2357,10 @@ fn next_of(
     limits: Limits,
 ) -> Result[source_tree.tree.Next, Error] {
     match entry {
-        Leaf(kind: Link, id: id, ..) => Ok(Link(target: read_blob_bytes(tx, schema, id, limits)?)),
-        Leaf(kind: kind, id: id, size: size) => {
-            Ok(File(id, size, executable: kind == Executable))
+        Leaf(kind: kind, id: id, size: size) => match kind {
+            Link => Ok(Link(target: read_blob_bytes(tx, schema, id, limits)?)),
+            Regular => Ok(File(id, size, executable: false)),
+            Executable => Ok(File(id, size, executable: true)),
         },
         Folder(id: id, ..) => Error(NoContent(id)),
     }
@@ -2641,7 +2654,7 @@ fn open_proposal(
     let proposal = proposal_in(tx, schema, project, id)?
     match proposal.state {
         Open => {},
-        _ => return Error(ProposalClosed(id)),
+        codebase.Landed(..) | codebase.Superseded(..) => return Error(ProposalClosed(id)),
     }
     Ok(take proposal)
 }
@@ -2816,14 +2829,15 @@ fn end_call(mut tx: store.Tx, schema: Schema, call: Call, answer: Answer) -> Res
 fn moved(answer: Answer) -> Result[Ref, Error] {
     match answer {
         Moved(at) => Ok(at),
-        _ => fail("a kept answer is of another operation"),
+        codebase.Numbered(..)
+            | codebase.Clashed(..) => fail("a kept answer is of another operation"),
     }
 }
 
 fn numbered(answer: Answer) -> Result[u64, Error] {
     match answer {
         Numbered(number) => Ok(number),
-        _ => fail("a kept answer is of another operation"),
+        codebase.Moved(..) | codebase.Clashed(..) => fail("a kept answer is of another operation"),
     }
 }
 

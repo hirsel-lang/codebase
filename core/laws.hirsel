@@ -1425,7 +1425,43 @@ fn test_frames_are_as_the_compiler_has_them() -> Result[(), Error] {
 fn refusal[T](take result: Result[T, Error]) -> ProtocolError {
     match result {
         Error(Protocol(why)) => why,
-        _ => fail("a bad frame was read"),
+        Ok(..)
+            | Error(
+                codebase.Store(..)
+                    | codebase.Failed(..)
+                    | codebase.OutOfTime
+                    | codebase.Tree(..)
+                    | codebase.Directory(..)
+                    | codebase.NoProject(..)
+                    | codebase.NoTarget(..)
+                    | codebase.NoEdition(..)
+                    | codebase.NoChange(..)
+                    | codebase.NoProposal(..)
+                    | codebase.NoConflict(..)
+                    | codebase.NoDirectory(..)
+                    | codebase.NoContent(..)
+                    | codebase.Exists(..)
+                    | codebase.InvalidName(..)
+                    | codebase.InvalidPath(..)
+                    | codebase.InvalidLink(..)
+                    | codebase.WrongContent(..)
+                    | codebase.WrongSize(..)
+                    | codebase.TooLarge(..)
+                    | codebase.ZeroLimit
+                    | codebase.Foreign(..)
+                    | codebase.StaleRef(..)
+                    | codebase.ObsoleteProposal(..)
+                    | codebase.ProposalClosed(..)
+                    | codebase.NothingToLand(..)
+                    | codebase.NotInHistory(..)
+                    | codebase.ConflictClosed(..)
+                    | codebase.Unresolved(..)
+                    | codebase.NoClash(..)
+                    | codebase.WrongRoot(..)
+                    | codebase.ReceiptMismatch(..)
+                    | codebase.KeyReused(..)
+                    | codebase.Protocol(..),
+            ) => fail("a bad frame was read"),
     }
 }
 

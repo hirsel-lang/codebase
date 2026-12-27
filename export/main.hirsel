@@ -59,18 +59,50 @@ fn ensure_dir(base: Dir, path: String) -> Result[Dir, String] waits {
                 ?=> |_| "cannot create output directory '\(path)'"
             Ok(host.open_dir(base, clone(path)) ?=> |_| "cannot open output directory '\(path)'")
         },
-        Error(_) => Error("cannot open output directory '\(path)'"),
+        Error(
+            Denied | Exists | Closed | Other(..) | NoSpace,
+        ) => Error("cannot open output directory '\(path)'"),
     }
 }
 
 fn format_error(err: codebase_export.Error) -> String {
     match err {
+        Codebase(Failed(why)) => "codebase read error: \(why)",
         Codebase(NoProject(p)) => "no such project: \(p)",
         Codebase(NoTarget(t)) => "no such target: \(t)",
         Codebase(NoEdition(id)) => "missing edition: \(id)",
         Codebase(NoDirectory(_)) => "missing directory in store",
         Codebase(NoContent(_)) => "missing blob content in store",
-        Codebase(_) => "codebase read error",
+        Codebase(
+            codebase.Store(..)
+                | codebase.OutOfTime
+                | codebase.Tree(..)
+                | codebase.Directory(..)
+                | codebase.NoChange(..)
+                | codebase.NoProposal(..)
+                | codebase.NoConflict(..)
+                | codebase.Exists(..)
+                | codebase.InvalidName(..)
+                | codebase.InvalidPath(..)
+                | codebase.InvalidLink(..)
+                | codebase.WrongContent(..)
+                | codebase.WrongSize(..)
+                | codebase.TooLarge(..)
+                | codebase.ZeroLimit
+                | codebase.Foreign(..)
+                | codebase.StaleRef(..)
+                | codebase.ObsoleteProposal(..)
+                | codebase.ProposalClosed(..)
+                | codebase.NothingToLand(..)
+                | codebase.NotInHistory(..)
+                | codebase.ConflictClosed(..)
+                | codebase.Unresolved(..)
+                | codebase.NoClash(..)
+                | codebase.WrongRoot(..)
+                | codebase.ReceiptMismatch(..)
+                | codebase.KeyReused(..)
+                | codebase.Protocol(..),
+        ) => "codebase read error",
         Store(_) => "store error",
         InvalidRefName(name) => "invalid git ref name: \(name)",
         InvalidPageSize => "history page size must be greater than zero",

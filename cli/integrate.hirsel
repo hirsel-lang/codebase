@@ -58,8 +58,13 @@ fn integrate(
 fn merge_unit(take job: MergeJob) -> Result[u8, MergeFailure] waits {
     match merge_once(job) {
         Ok(status) => Ok(status),
-        Error(StaleRef(current: now)) => Error(Changed(now)),
-        Error(why) => Error(Refused(error_text(why))),
+        Error(why) => Error(
+            if let StaleRef(current: now) = why {
+                Changed(now)
+            } else {
+                Refused(error_text(why))
+            },
+        ),
     }
 }
 

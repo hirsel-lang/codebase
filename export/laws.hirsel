@@ -384,7 +384,16 @@ fn test_export_topology_modes_determinism_advance_and_diverged_ref(
             match collect_target(tx, access, "demo", "main", clone(cfg)) {
                 Ok(take snap) => Ok(take snap),
                 Error(Codebase(take e)) => Error(take e),
-                Error(_) => Error(Failed("collect_target failed")),
+                Error(
+                    codebase_export.Store(..)
+                        | codebase_export.InvalidRefName(..)
+                        | codebase_export.InvalidPageSize
+                        | codebase_export.SymbolicRef(..)
+                        | codebase_export.NonCommitRef(..)
+                        | codebase_export.DivergedRef(..)
+                        | codebase_export.HistoryCycle(..)
+                        | codebase_export.Git(..),
+                ) => Error(Failed("collect_target failed")),
             }
         },
     )
@@ -564,7 +573,18 @@ fn test_export_topology_modes_determinism_advance_and_diverged_ref(
             assert(existing == diverged_commit)
             assert(exported == res_adv.tip_commit)
         },
-        _ => fail("expected DivergedRef"),
+        Ok(..)
+            | Error(
+                codebase_export.Codebase(..)
+                    | codebase_export.Store(..)
+                    | codebase_export.InvalidRefName(..)
+                    | codebase_export.InvalidPageSize
+                    | codebase_export.SymbolicRef(..)
+                    | codebase_export.NonCommitRef(..)
+                    | codebase_export.DivergedRef(..)
+                    | codebase_export.HistoryCycle(..)
+                    | codebase_export.Git(..),
+            ) => fail("expected DivergedRef"),
     }
     // Verify the Git ref is still at diverged_commit and Codebase target is untouched.
     let check_ref = git.repository.direct(git_repo_2, "refs/heads/main") ?=> Git
@@ -614,7 +634,18 @@ fn test_failed_export_rejects_invalid_inputs_without_mutating_target(
     assert(
         match err_ref {
             Error(InvalidRefName(_)) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    codebase_export.Codebase(..)
+                        | codebase_export.Store(..)
+                        | codebase_export.InvalidRefName(..)
+                        | codebase_export.InvalidPageSize
+                        | codebase_export.SymbolicRef(..)
+                        | codebase_export.NonCommitRef(..)
+                        | codebase_export.DivergedRef(..)
+                        | codebase_export.HistoryCycle(..)
+                        | codebase_export.Git(..),
+                ) => false,
         },
     )
 
@@ -624,7 +655,18 @@ fn test_failed_export_rejects_invalid_inputs_without_mutating_target(
     assert(
         match err_page {
             Error(InvalidPageSize) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    codebase_export.Codebase(..)
+                        | codebase_export.Store(..)
+                        | codebase_export.InvalidRefName(..)
+                        | codebase_export.InvalidPageSize
+                        | codebase_export.SymbolicRef(..)
+                        | codebase_export.NonCommitRef(..)
+                        | codebase_export.DivergedRef(..)
+                        | codebase_export.HistoryCycle(..)
+                        | codebase_export.Git(..),
+                ) => false,
         },
     )
 
@@ -632,7 +674,53 @@ fn test_failed_export_rejects_invalid_inputs_without_mutating_target(
     assert(
         match err_missing {
             Error(Codebase(NoTarget(_))) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    codebase_export.Codebase(
+                        codebase.Store(..)
+                            | codebase.Failed(..)
+                            | codebase.OutOfTime
+                            | codebase.Tree(..)
+                            | codebase.Directory(..)
+                            | codebase.NoProject(..)
+                            | codebase.NoTarget(..)
+                            | codebase.NoEdition(..)
+                            | codebase.NoChange(..)
+                            | codebase.NoProposal(..)
+                            | codebase.NoConflict(..)
+                            | codebase.NoDirectory(..)
+                            | codebase.NoContent(..)
+                            | codebase.Exists(..)
+                            | codebase.InvalidName(..)
+                            | codebase.InvalidPath(..)
+                            | codebase.InvalidLink(..)
+                            | codebase.WrongContent(..)
+                            | codebase.WrongSize(..)
+                            | codebase.TooLarge(..)
+                            | codebase.ZeroLimit
+                            | codebase.Foreign(..)
+                            | codebase.StaleRef(..)
+                            | codebase.ObsoleteProposal(..)
+                            | codebase.ProposalClosed(..)
+                            | codebase.NothingToLand(..)
+                            | codebase.NotInHistory(..)
+                            | codebase.ConflictClosed(..)
+                            | codebase.Unresolved(..)
+                            | codebase.NoClash(..)
+                            | codebase.WrongRoot(..)
+                            | codebase.ReceiptMismatch(..)
+                            | codebase.KeyReused(..)
+                            | codebase.Protocol(..),
+                    )
+                        | codebase_export.Store(..)
+                        | codebase_export.InvalidRefName(..)
+                        | codebase_export.InvalidPageSize
+                        | codebase_export.SymbolicRef(..)
+                        | codebase_export.NonCommitRef(..)
+                        | codebase_export.DivergedRef(..)
+                        | codebase_export.HistoryCycle(..)
+                        | codebase_export.Git(..),
+                ) => false,
         },
     )
 
@@ -783,7 +871,18 @@ fn test_shared_bytes_modes_custom_ref_sha256_symbolic_ref_and_pinned_snapshot(
     assert(
         match sym_res {
             Error(SymbolicRef(name)) => name == "refs/heads/sym",
-            _ => false,
+            Ok(..)
+                | Error(
+                    codebase_export.Codebase(..)
+                        | codebase_export.Store(..)
+                        | codebase_export.InvalidRefName(..)
+                        | codebase_export.InvalidPageSize
+                        | codebase_export.SymbolicRef(..)
+                        | codebase_export.NonCommitRef(..)
+                        | codebase_export.DivergedRef(..)
+                        | codebase_export.HistoryCycle(..)
+                        | codebase_export.Git(..),
+                ) => false,
         },
     )
     Ok(())
@@ -891,7 +990,52 @@ fn topo_actual(graph: List[(codebase.EditionId, List[codebase.EditionId])]) -> T
         },
         Error(Codebase(NoEdition(id))) => Missing(id),
         Error(HistoryCycle(id)) => Cycle(id),
-        Error(_) => fail("unexpected topo error"),
+        Error(
+            codebase_export.Codebase(
+                codebase.Store(..)
+                    | codebase.Failed(..)
+                    | codebase.OutOfTime
+                    | codebase.Tree(..)
+                    | codebase.Directory(..)
+                    | codebase.NoProject(..)
+                    | codebase.NoTarget(..)
+                    | codebase.NoEdition(..)
+                    | codebase.NoChange(..)
+                    | codebase.NoProposal(..)
+                    | codebase.NoConflict(..)
+                    | codebase.NoDirectory(..)
+                    | codebase.NoContent(..)
+                    | codebase.Exists(..)
+                    | codebase.InvalidName(..)
+                    | codebase.InvalidPath(..)
+                    | codebase.InvalidLink(..)
+                    | codebase.WrongContent(..)
+                    | codebase.WrongSize(..)
+                    | codebase.TooLarge(..)
+                    | codebase.ZeroLimit
+                    | codebase.Foreign(..)
+                    | codebase.StaleRef(..)
+                    | codebase.ObsoleteProposal(..)
+                    | codebase.ProposalClosed(..)
+                    | codebase.NothingToLand(..)
+                    | codebase.NotInHistory(..)
+                    | codebase.ConflictClosed(..)
+                    | codebase.Unresolved(..)
+                    | codebase.NoClash(..)
+                    | codebase.WrongRoot(..)
+                    | codebase.ReceiptMismatch(..)
+                    | codebase.KeyReused(..)
+                    | codebase.Protocol(..),
+            )
+                | codebase_export.Store(..)
+                | codebase_export.InvalidRefName(..)
+                | codebase_export.InvalidPageSize
+                | codebase_export.SymbolicRef(..)
+                | codebase_export.NonCommitRef(..)
+                | codebase_export.DivergedRef(..)
+                | codebase_export.HistoryCycle(..)
+                | codebase_export.Git(..),
+        ) => fail("unexpected topo error"),
     }
 }
 
