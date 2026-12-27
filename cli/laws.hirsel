@@ -154,11 +154,25 @@ fn launch_tree(x: Exec, build: client.Build) -> Result[Spawned, codebase.Error] 
 }
 
 fn compile_tree(
+    tasks: Tasks,
+    c: Clock,
     x: Exec,
     pin: codebase.Pin,
     build: client.Build,
 ) -> Result[client.Completed, codebase.Error] waits {
-    client.communicate(pin, READ_STEPS, codebase.default_limits(), build, launch_tree(x, build)?)
+    Ok(
+        client.communicate(
+            pin,
+            READ_STEPS,
+            codebase.default_limits(),
+            build,
+            launch_tree(x, build)?,
+            tasks,
+            c,
+            None,
+        )
+            ?=> compiler_cause,
+    )
 }
 
 fn pinned_head(tx: store.Tx, s: codebase.Reads) -> Result[codebase.Ref, codebase.Error] {
@@ -684,7 +698,17 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
         },
     )?
     assert(moved.root != good.root)
-    let done = client.communicate(pin, READ_STEPS, codebase.default_limits(), build, take child)?
+    let done = client.communicate(
+        pin,
+        READ_STEPS,
+        codebase.default_limits(),
+        build,
+        take child,
+        tasks,
+        c,
+        None,
+    )
+        ?=> compiler_cause
     if done.status != 0 {
         fail(result.unwrap(string.from_utf8(clone(done.output))))
     }
@@ -749,7 +773,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
         },
     )?
     store.close(take db) ?=> Store
-    let warm = compile_tree(x, pin, build)?
+    let warm = compile_tree(tasks, c, x, pin, build)?
     assert(
         warm.status == 0
             && warm.demand.dirs == 0
@@ -771,9 +795,13 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
         codebase.default_limits(),
         bad,
         launch_tree(x, build)?,
-    )?
+        tasks,
+        c,
+        None,
+    )
+        ?=> compiler_cause
     assert(result.is_err(wrong.receipt))
-    let failed = compile_tree(x, newer, bad)?
+    let failed = compile_tree(tasks, c, x, newer, bad)?
     assert(failed.status != 0 && failed.demand.dirs == 2 && failed.demand.files == 1)
     let client.Completed(receipt: take rejected, ..) = take failed
     let mut refused = rejected?
@@ -819,7 +847,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
         }
         let options = parse(words)?
         let plan = prepare(final_pin, options)?
-        let answer = compile_tree(x, final_pin, plan)?
+        let answer = compile_tree(tasks, c, x, final_pin, plan)?
         let Ok(run) = answer.receipt else {
             fail("missing checked receipt")
         }

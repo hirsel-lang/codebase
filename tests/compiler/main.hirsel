@@ -1,0 +1,40 @@
+pub fn main(d: Dir, c: Clock, out: Stdout, err: Stderr, argv: Args) -> Result[(), Exit] waits {
+    let mode = option.unwrap(args.get(argv, 0))
+    let name = option.unwrap(args.get(argv, 1))
+    let file = std.file.open(d, name, Append) ?=> |_| Exit(status: 2)
+    let guard = std.file.try_lock(take file) ?=> |_| Exit(status: 3)
+    if mode == "probe" {
+        return Ok(())
+    }
+    if mode == "noisy" {
+        let mut data: Bytes = b"start"
+        list.fill(mut data, 196608, b'x')
+        if let Error(why) = stderr.write_bytes(err, data) {
+            let text = match why.error {
+                Closed => "closed",
+                Other(n) => "errno \(n)",
+                _ => "failed",
+            }
+            let mut frame: Bytes = [3]
+            let size: u32 = int.narrow(1 + string.byte_len(text))
+            list.put_word_le(mut frame, size)
+            list.push(mut frame, 1)
+            list.append(mut frame, string.as_bytes(text))
+            let _ = stdout.write_bytes(out, frame)
+            return Error(Exit(status: 1))
+        }
+        stdout.write_bytes(out, [3, 3, 0, 0, 0, 0, b'o', b'k']) ?=> |_| Exit(status: 4)
+    } else {
+        let _ = stderr.write(err, "before failure")
+        if mode == "tail" {
+            stdout.write_bytes(out, [3, 1, 0, 0, 0, 0]) ?=> |_| Exit(status: 4)
+        } else if mode == "ready" {
+            stdout.write_bytes(out, b"r") ?=> |_| Exit(status: 4)
+        } else if mode == "bad" {
+            stdout.write_bytes(out, [4, 0, 0, 0, 0]) ?=> |_| Exit(status: 4)
+        }
+        let _ = host.wait_until(c, host.mono_ns(c) + 5000000000)
+    }
+    drop(take guard)
+    Ok(())
+}

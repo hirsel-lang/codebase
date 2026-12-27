@@ -4,7 +4,8 @@
 name `client` alongside `codebase`, `store` and `std`. Use the same Codebase
 root as the client package. The [CLI manifest](../cli/hirsel.hdata) shows
 the dependency authorities. The pipe operations reach `Net` and waiting
-for a child reaches `Exec`. The host chooses how to launch the children.
+for a child reaches `Exec`. Supply `tasks: Tasks` and `c: Clock` for concurrent
+stderr reads and child cleanup. The host chooses how to launch the children.
 The library needs neither a Codebase executable nor a Store directory.
 
 ## Check and record one edition
@@ -17,8 +18,10 @@ for root, profile, exit and demand validation. The plain output mode used
 by the CLI has no structured compiler identity or root to verify.
 
 This example uses an existing `db`, bound `schema` and an `Exec` profile
-named `hirsel`. The pin supplies `codebase.Reads` to `prepare`. The host keeps
-its `codebase.Schema` to record the receipt alongside its own rows.
+named `hirsel`. The host sets `deadline_ns` to an absolute monotonic time
+in nanoseconds, or passes `None` to allow a compile of any duration.
+The pin supplies `codebase.Reads` to `prepare`. The host keeps its
+`codebase.Schema` to record the receipt alongside its own rows.
 
 ```hirsel
 let access = codebase.reads(schema)
@@ -33,9 +36,15 @@ let build = codebase.inspect(
 )?
 let child = exec.spawn(x, Launch(
     program: "hirsel", args: clone(build.argv), env: [], dir: "work", path: "",
-    io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
 )) ?=> |_| Failed("cannot launch compiler")
-let done = client.communicate(pin, steps, limits, build, take child)?
+let done = match client.communicate(pin, steps, limits, build, take child, tasks, c, deadline_ns) {
+    Ok(take completed) => take completed,
+    Error(client.CompilerError(cause: take why, stderr: take diagnostics)) => {
+        let _ = stderr.write_bytes(err, diagnostics.data)
+        return Error(take why)
+    },
+}
 let client.Completed(receipt: take checked, ..) = take done
 let receipt = checked?
 let id = codebase.commit(
@@ -46,10 +55,22 @@ let id = codebase.commit(
 )?
 ```
 
-`communicate` reads each request against the pin, closes both pipes and
-waits for the child outside Store transactions. It returns stdout, status,
-demand counts and a separate receipt result. A failed check can yield a
-valid negative receipt. A mismatched compiler reply yields an error in
+`communicate` serves only `build.head.root` and its descendants. Protocol
+I/O and the exit wait share the supplied deadline. Expiry returns
+`CompilerError` with `cause: OutOfTime`. On failure or cancellation the
+client sends SIGKILL to the process group and waits up to five seconds
+for the direct child to exit. The runtime reaps it on release. The original
+protocol or Store error remains in `cause` if cleanup also fails.
+
+With `stderr: Piped`, a concurrent task keeps the first 65,536 bytes, then
+drains the rest. Both `Completed.stderr` and `CompilerError.stderr` are
+`std.exec.Capture` values with `data` and `truncated`. Unpiped stderr
+yields an empty capture. The example forwards failure diagnostics to
+`err: Stderr`. Waits for the compiler happen outside Store transactions.
+
+`Completed` also returns stdout, status, demand counts and a separate receipt
+result. A failed check can yield a valid negative receipt. A mismatched
+compiler reply yields an error in
 `receipt`. If the target advances, the receipt still names the original
 edition. A host updating another target-specific row can compare the current
 ref with `build.head` inside the same transaction before that update.

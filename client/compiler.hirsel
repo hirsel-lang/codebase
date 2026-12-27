@@ -162,7 +162,13 @@ pub fn prepare(
     ))
 }
 
+pub type CompilerError {
+    cause: codebase.Error,
+    stderr: std.exec.Capture,
+}
+
 pub type Completed {
+    stderr: std.exec.Capture,
     status: u8,
     output: Bytes,
     demand: Demand,
@@ -181,33 +187,38 @@ type Response {
     demand: Demand,
 }
 
-fn receive(mut pipe: ReadHalf, mut data: Bytes, end: u64) -> Result[(), codebase.Error] waits {
-    list.reserve(mut data, end - list.len(data))
-    while list.len(data) < end {
-        let remaining = end - list.len(data)
-        let n = host.recv_bounded(mut pipe, mut data, remaining, Never)
-            ?=> |_| Failed("cannot read compiler output")
-        if n == 0 {
-            return Error(Protocol(Truncated))
-        }
+fn read_error(take why: NetError) -> codebase.Error {
+    match why {
+        TimedOut => OutOfTime,
+        _ => Failed("cannot read compiler output"),
+    }
+}
+
+fn receive(
+    mut pipe: ReadHalf,
+    mut data: Bytes,
+    end: u64,
+    until: Until,
+) -> Result[(), codebase.Error] waits {
+    let Complete = std.net.read_exact_to(mut pipe, mut data, end, until) ?=> read_error else {
+        return Error(Protocol(Truncated))
     }
     Ok(())
 }
 
-fn send_bytes(mut input: WriteHalf, response: Bytes) -> Result[(), codebase.Error] waits {
-    let mut sent = 0u64
-    while sent < list.len(response) {
-        let n = host.send_pair(
-            mut input,
-            list.slice(response, sent, list.len(response)),
-            b"",
-            Never,
+fn send_bytes(
+    mut input: WriteHalf,
+    response: Bytes,
+    until: Until,
+) -> Result[(), codebase.Error] waits {
+    if let Error(why) = std.net.send_all(mut input, response, b"", until) {
+        return Error(
+            match why.cause {
+                Network(TimedOut) => OutOfTime,
+                ShortWrite => Failed("compiler closed its input"),
+                _ => Failed("cannot send compiler reply"),
+            },
         )
-            ?=> |_| Failed("cannot send compiler reply")
-        if n == 0 {
-            return Error(Failed("compiler closed its input"))
-        }
-        sent += n
     }
     Ok(())
 }
@@ -219,20 +230,25 @@ fn serve(
     root: codebase.Digest,
     mut input: WriteHalf,
     mut output: ReadHalf,
+    until: Until,
 ) -> Result[Response, codebase.Error] waits {
     let mut tree = codebase.compiler_tree(root)
     let mut demand = Demand(dirs: 0, files: 0, bytes: 0)
     loop {
+        if let At(c, deadline) = until {
+            if host.mono_ns(c) >= deadline {
+                return Error(OutOfTime)
+            }
+        }
         let mut frame: Bytes = []
-        receive(mut output, mut frame, codebase.FRAME_HEADER)?
+        receive(mut output, mut frame, codebase.FRAME_HEADER, until)?
         let header = codebase.decode_header(frame)?
-        receive(mut output, mut frame, codebase.FRAME_HEADER + header.payload)?
+        receive(mut output, mut frame, codebase.FRAME_HEADER + header.payload, until)?
         let request = codebase.decode_request(frame)?
         match request {
             Finished(exit_code: status, output: take data) => {
                 let mut tail: Bytes = list.with_capacity(1)
-                let n = host.recv_bounded(mut output, mut tail, 1, Never)
-                    ?=> |_| Failed("cannot finish compiler output")
+                let n = host.recv_bounded(mut output, mut tail, 1, until) ?=> read_error
                 if n != 0 {
                     return Error(Protocol(TrailingBytes))
                 }
@@ -258,37 +274,146 @@ fn serve(
             }
         }
         let response = codebase.encode_reply(reply)?
-        send_bytes(mut input, response)?
+        send_bytes(mut input, response, until)?
     }
 }
 
+const STDERR_LIMIT: u64 = 65536
+
+const SCRATCH: u64 = 4096
+
+fn cleanup_limit(c: Clock) -> Until {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+}
+
+resource type Running {
+    proc: Proc,
+    clock: Clock,
+} drop(child) {
+    let _ = std.process.kill(mut child.proc)
+    let _ = exec.wait(mut child.proc, cleanup_limit(child.clock))
+}
+
+fn run_child(
+    pin: codebase.Pin,
+    steps: u64,
+    limits: codebase.Limits,
+    root: codebase.Digest,
+    take guard: Running,
+    take stdin: Option[WriteHalf],
+    take stdout: Option[ReadHalf],
+    until: Until,
+) -> Result[Response, codebase.Error] waits {
+    let mut child = take guard
+    let (Some(take mut input), Some(take mut output)) = (take stdin, take stdout) else {
+        return Error(Failed("compiler requires stdin and stdout pipes"))
+    }
+    let done = serve(pin, steps, limits, root, mut input, mut output, until)?
+    drop(take input)
+    drop(take output)
+    match exec.wait(mut child.proc, until) {
+        Ok(Exited(status)) => {
+            if status != done.status {
+                return Error(Failed("compiler exit status differs from terminal frame"))
+            }
+        },
+        Error(TimedOut) => return Error(OutOfTime),
+        _ => return Error(Failed("compiler terminated unexpectedly")),
+    }
+    let Running(proc: take proc, ..) = take child
+    drop(take proc)
+    Ok(take done)
+}
+
+type Diagnostics: send {
+    capture: std.exec.Capture,
+    error: Option[NetError],
+}
+
+fn drain(take half: ReadHalf, take until: Until) -> Diagnostics waits {
+    let mut pipe = take half
+    let mut data: Bytes = list.with_capacity(STDERR_LIMIT)
+    let mut scratch: Bytes = list.with_capacity(SCRATCH)
+    let mut truncated = false
+    let mut error: Option[NetError] = None
+    loop {
+        match host.recv_bounded(mut pipe, mut scratch, SCRATCH, until) {
+            Ok(0) => break,
+            Ok(n) => {
+                let keep = order.min(n, STDERR_LIMIT - list.len(data))
+                list.append(mut data, list.slice(scratch, 0, keep))
+                truncated = truncated || keep < n
+                list.clear(mut scratch)
+            },
+            Error(why) => {
+                error = Some(why)
+                break
+            },
+        }
+    }
+    Diagnostics(capture: std.exec.Capture(data: take data, truncated), error)
+}
+
+fn collect(take job: Option[Task[Diagnostics]], c: Clock) -> Diagnostics waits {
+    let empty = std.exec.Capture(data: [], truncated: false)
+    let Some(take worker) = take job else {
+        return Diagnostics(capture: take empty, error: None)
+    }
+    match std.task.settle_until(take worker, cleanup_limit(c)) {
+        Finished(Ok(take read)) => take read,
+        _ => Diagnostics(capture: take empty, error: Some(Aborted)),
+    }
+}
+
+/// One absolute monotonic deadline for the whole exchange. None allows an
+/// unbounded compile. A piped stderr is drained with a 64 KiB prefix retained.
 pub fn communicate(
     pin: codebase.Pin,
     steps: u64,
     limits: codebase.Limits,
     build: Build,
     take child: Spawned,
-) -> Result[Completed, codebase.Error] waits {
-    let Spawned(take proc, Some(take stdin), Some(take stdout), _) = take child else {
-        return Error(Failed("compiler requires stdin and stdout pipes"))
+    tasks: Tasks,
+    c: Clock,
+    deadline_ns: Option[u64],
+) -> Result[Completed, CompilerError] waits {
+    let Spawned(take proc, take stdin, take stdout, take err) = take child
+    let guard = Running(proc: take proc, clock: c)
+        ?=> |_| CompilerError(
+            cause: Failed("cannot supervise compiler"),
+            stderr: std.exec.Capture(data: [], truncated: false),
+        )
+    let until = match deadline_ns {
+        Some(ns) => At(c, ns),
+        None => Never,
     }
-    let mut process = take proc
-    let mut input = take stdin
-    let mut output = take stdout
-    let result = serve(pin, steps, limits, build.head.root, mut input, mut output)
-    drop(take input)
-    drop(take output)
-    let terminated = exec.wait(mut process, Never)
-    let done = result?
-    let Ok(Exited(status)) = terminated else {
-        return Error(Failed("compiler terminated unexpectedly"))
+    let job = match take err {
+        Some(
+            take pipe,
+        ) => Some(task.spawn(tasks, bytes STDERR_LIMIT + SCRATCH, take pipe, until, drain)),
+        None => None,
     }
-    if status != done.status {
-        return Error(Failed("compiler exit status differs from terminal frame"))
+    let result = run_child(
+        pin,
+        steps,
+        limits,
+        build.head.root,
+        take guard,
+        take stdin,
+        take stdout,
+        until,
+    )
+    let Diagnostics(capture: take stderr, error) = collect(take job, c)
+    let done = match take result {
+        Error(take cause) => return Error(CompilerError(cause: take cause, stderr: take stderr)),
+        Ok(take response) => take response,
+    }
+    if let Some(why) = error {
+        return Error(CompilerError(cause: read_error(why), stderr: take stderr))
     }
     let record = receipt(build, done)
-    let Response(output: take data, demand: demand, ..) = take done
-    Ok(Completed(status, demand, output: take data, receipt: take record))
+    let Response(status, output: take data, demand, ..) = take done
+    Ok(Completed(status, demand, output: take data, stderr: take stderr, receipt: take record))
 }
 
 fn field(doc: std.json.Json, name: String) -> Result[String, codebase.Error] {

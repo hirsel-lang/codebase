@@ -84,6 +84,11 @@ fn start_compiler(
     Ok(started ?=> |_| Failed("cannot start '\(bin)'"))
 }
 
+fn compiler_cause(take why: client.CompilerError) -> codebase.Error {
+    let client.CompilerError(cause: take cause, ..) = take why
+    take cause
+}
+
 fn compile(
     dir: Dir,
     c: Clock,
@@ -96,7 +101,17 @@ fn compile(
     let pin = codebase.pinned(dir, c, PIN_BYTES)?
     let build = prepare(pin, o)?
     let child = start_compiler(h, build.binary, clone(build.argv))?
-    let done = client.communicate(pin, READ_STEPS, codebase.default_limits(), build, take child)?
+    let done = client.communicate(
+        pin,
+        READ_STEPS,
+        codebase.default_limits(),
+        build,
+        take child,
+        tasks,
+        c,
+        None,
+    )
+        ?=> compiler_cause
     stdout.write_bytes(out, done.output) ?=> |_| Failed("cannot write compiler output")
     let client.Completed(status: status, receipt: take checked, ..) = take done
     let record = match take checked {

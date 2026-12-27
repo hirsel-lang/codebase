@@ -212,8 +212,8 @@ fn send_lsp(mut input: WriteHalf, text: String) -> Result[(), codebase.Error] wa
     if size > 67108864 {
         return Error(Failed("merge exceeds the 64 MiB LSP limit"))
     }
-    send_bytes(mut input, raw("Content-Length: \(size)\r\n\r\n"))?
-    send_bytes(mut input, string.as_bytes(text))
+    send_bytes(mut input, raw("Content-Length: \(size)\r\n\r\n"), Never)?
+    send_bytes(mut input, string.as_bytes(text), Never)
 }
 
 fn receive_lsp_chunk(

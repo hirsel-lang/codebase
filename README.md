@@ -120,7 +120,7 @@ against a pinned archive and compares the result with a direct edit.
 ./codebase test data demo --change docs --exact local/tool@1/main/example --report-phases
 ```
 
-The CLI pins a read-only snapshot, starts Hirsel and serves requested directories and blobs over pipes. A writer can advance the target during compilation. After the child exits, the CLI opens a writer to append a receipt to the selected edition. Failed drafts retain their own diagnostics and leave earlier passing receipts intact.
+The CLI pins a read-only snapshot, starts Hirsel and serves requested directories and blobs over pipes. The CLI inherits compiler stderr and sets no time limit. Hosts using the [compiler client](client/README.md) can set an absolute deadline and capture piped stderr. A writer can advance the target during compilation. After the child exits, the CLI opens a writer to append a receipt to the selected edition. Failed drafts retain their own diagnostics and leave earlier passing receipts intact.
 
 `receipts --edition N` returns the newest 16 receipts by default. Choose a
 positive `--limit` and, if the last line says `next=ID`, pass `--after ID`
@@ -137,6 +137,29 @@ Replace the example test selector with the full definition path from your packag
 ```sh
 hirsel test core --all --local --grant Clock --grant Random --grant Tasks --grant Fs
 hirsel fmt --check cli
+```
+
+The client laws run a real child that can flood stderr, stall or send a bad frame. From the workspace root, run
+
+```sh
+(
+  set -eu
+  root=$PWD
+  h=$(realpath "$(command -v hirsel)")
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  "$h" build tests/compiler -o "$work/compiler"
+  cd "$work"
+  chmod a-w compiler
+  cat > compiler.hdata <<EOF
+exec_v1.Policy(profiles: [
+  ("fixture", Profile(image: "$work/compiler", argv0: "compiler", args: [[Rest]],
+    env: [], dirs: [("work", "$work")])),
+])
+EOF
+  "$h" test "$root/client" --all --local --grant 'Exec=compiler.hdata fixture' \
+    --grant Clock --grant Random --grant Tasks
+)
 ```
 
 The CLI laws launch Codebase, Hirsel and its language server through named test profiles. Run this from the workspace root after building `codebase`. Use a read-only installed compiler with snapshot merge support. The temporary directory holds the execution policy, import fixture and test outputs.

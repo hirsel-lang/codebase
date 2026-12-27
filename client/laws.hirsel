@@ -1,0 +1,181 @@
+fn fixture(mode: String, name: String) -> Launch {
+    Launch(
+        program: "fixture",
+        args: [raw(mode), raw(name)],
+        env: [],
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
+    )
+}
+
+fn setup(c: Clock, r: Random) -> Result[(codebase.Pin, Build), codebase.Error] waits {
+    let opening = store.writer_opening(Memory, 67108864, store.default_settings())
+    let mut db = store.memory(c, r, opening) ?=> Store
+    let s = codebase.open_schema(mut db)?
+    let build = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Build, codebase.Error] {
+            let head = codebase.create_project(
+                mut tx,
+                s,
+                codebase.CreateProject(
+                    project: "p",
+                    target: "main",
+                    author: "ann",
+                    message: "start",
+                    request_key: None,
+                ),
+            )?
+            let mut options = compiler("check")
+            options.json = false
+            prepare(tx, codebase.reads(s), "p", head, options)
+        },
+    )?
+    let pin = codebase.pin_snapshot(
+        store.reader(db) ?=> Store,
+        store.snapshot(db),
+        codebase.reads(s),
+    )
+    Ok((take pin, take build))
+}
+
+@test
+fn drains_compiler_stderr(c: Clock, r: Random, x: Exec, tasks: Tasks) waits {
+    let (pin, build) = result.unwrap(setup(c, r))
+    let child = result.unwrap(exec.spawn(x, fixture("noisy", "noisy-\(host.mono_ns(c))")))
+    let ran = communicate(
+        pin,
+        10000000,
+        codebase.default_limits(),
+        build,
+        take child,
+        tasks,
+        c,
+        Some(host.mono_ns(c) + 10000000000),
+    )
+    let done = result.unwrap(take ran)
+    if done.status != 0 {
+        fail(result.unwrap(string.from_utf8(clone(done.output))))
+    }
+    assert(done.stderr.truncated && list.len(done.stderr.data) == 65536)
+    assert(list.starts_with(done.stderr.data, b"start") && done.stderr.data[65535] == b'x')
+    assert(done.output == b"ok" && result.is_ok(done.receipt))
+}
+
+@test
+fn stops_after_bad_frame(c: Clock, r: Random, x: Exec, tasks: Tasks) waits {
+    let (pin, build) = result.unwrap(setup(c, r))
+    let name = "bad-\(host.mono_ns(c))"
+    let child = result.unwrap(exec.spawn(x, fixture("bad", name)))
+    let start = host.mono_ns(c)
+    let Error(
+        CompilerError(cause: Protocol(UnknownTag(4)), stderr: take captured),
+    ) = communicate(
+        pin,
+        10000000,
+        codebase.default_limits(),
+        build,
+        take child,
+        tasks,
+        c,
+        Some(host.mono_ns(c) + 10000000000),
+    ) else {
+        fail("lost protocol error")
+    }
+    assert(captured.data == b"before failure" && !captured.truncated)
+    assert(host.mono_ns(c) - start < 3000000000)
+    assert_stopped(tasks, x, c, name)
+}
+
+fn assert_stopped(tasks: Tasks, x: Exec, c: Clock, name: String) waits {
+    let probe = std.exec.output(
+        tasks,
+        x,
+        fixture("probe", name),
+        bytes 0,
+        bytes 0,
+        At(c, host.mono_ns(c) + 5000000000),
+    )
+    let Exited(0) = result.unwrap(take probe).termination else {
+        fail("compiler still holds its lock")
+    }
+}
+
+@test
+fn deadline_covers_frame_and_eof(c: Clock, r: Random, x: Exec, tasks: Tasks) waits {
+    let (pin, build) = result.unwrap(setup(c, r))
+    for mode in ["silent", "tail"] {
+        let name = "\(mode)-\(host.mono_ns(c))"
+        let child = result.unwrap(exec.spawn(x, fixture(mode, name)))
+        let deadline = host.mono_ns(c) + 500000000
+        let Error(
+            CompilerError(cause: OutOfTime, stderr: take captured),
+        ) = communicate(
+            pin,
+            10000000,
+            codebase.default_limits(),
+            build,
+            take child,
+            tasks,
+            c,
+            Some(deadline),
+        ) else {
+            fail("expected compiler deadline")
+        }
+        let now = host.mono_ns(c)
+        assert(now >= deadline && now < deadline + 2000000000)
+        assert(captured.data == b"before failure")
+        assert_stopped(tasks, x, c, name)
+    }
+}
+
+fn cancellable(
+    c: Clock,
+    r: Random,
+    x: Exec,
+    tasks: Tasks,
+    take name: String,
+    take ready: Sender[()],
+) waits {
+    let (pin, build) = result.unwrap(setup(c, r))
+    let Spawned(
+        take proc,
+        take input,
+        Some(take mut output),
+        take err,
+    ) = result.unwrap(exec.spawn(x, fixture("ready", name))) else {
+        fail("missing stdout")
+    }
+    let mut marker: Bytes = []
+    assert(result
+        .unwrap(std.net.read_exact(mut output, mut marker, 1, At(c, host.mono_ns(c) + 3000000000))))
+    assert(marker == b"r")
+    let child = Spawned(take proc, take input, Some(take output), take err)
+    result.unwrap(channel.send(ready, ()))
+    let _ = communicate(pin, 10000000, codebase.default_limits(), build, take child, tasks, c, None)
+}
+
+@test
+fn cancellation_ends_compiler(c: Clock, r: Random, x: Exec, tasks: Tasks) waits {
+    let name = "cancel-\(host.mono_ns(c))"
+    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let worker = task.spawn(
+        tasks,
+        bytes 268435456,
+        c,
+        r,
+        x,
+        tasks,
+        clone(name),
+        take tx,
+        cancellable,
+    )
+    result.unwrap(channel.receive_until(rx, At(c, host.mono_ns(c) + 5000000000)))
+    let Expired(
+        Error(Cancelled(_)),
+    ) = std.task.settle_until(take worker, At(c, host.mono_ns(c) + 100000000)) else {
+        fail("compiler call did not cancel")
+    }
+    assert_stopped(tasks, x, c, name)
+}

@@ -121,6 +121,13 @@ pkg_v1.Lock(
             ),
             edges: ["std@1"],
         )),
+        ("local/codebase_compiler_fixture@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/compiler",
+            ),
+            edges: ["std@1"],
+        )),
         ("local/codebase_hjq@1", LockRow(
             kind: Member(
                 version: "1.0.0",
