@@ -2,17 +2,23 @@
 
 Use `hirsel.ai/codebase_definitions@0` with the Store and schema of
 `hirsel.ai/codebase@0`. Core saves exact bytes. This optional library uses
-the compiler parser to index a pinned edition in memory. Keep one draft
-per open change and reuse it across reads and edits.
+the compiler parser to index an edition in memory. Examples use dependency
+aliases `source` for this package and `codebase` for core. Inside a write
+transaction with a bound Codebase schema you can edit directly.
 
 ```hirsel
-let mut work = definitions.draft(db, schema, "events", "capacity")?
-let item = definitions.get(definitions.current(work), "calendar/store.rsvp")?
-let answer = definitions.edit(mut db, schema, mut work,
-    [definitions.Replace(clone(item.version), b"limit = 10", b"limit = 12")],
+let mut work = source.definitions.draft(tx, codebase.reads(schema), "events", "capacity")?
+let item = source.definitions.get(source.definitions.current(work), "calendar/store.rsvp")?
+let answer = source.definitions.edit(mut tx, schema, mut work,
+    [Replace(clone(item.version), b"limit = 10", b"limit = 12")],
     "Ada", "Raise the limit")?
-let saved = definitions.tip(work)
+let saved = source.definitions.tip(work)
 ```
+
+The host commits the transaction. Only publish the reply or cache the
+updated draft after commit. Discard both if the host rolls back. The
+library rolls back its own writes on refusal, so a handler may return the
+refusal as text while committing other work.
 
 ## Read and search
 
@@ -23,7 +29,7 @@ let saved = definitions.tip(work)
   comments, and `//!` belongs to the module. `module#before:name` and
   `module#end` name intervening text. `pieces(index, entry)` gives the
   ordered partition, including gaps. Whole entries are readable by name.
-- `load(pin, root)` and `index(entries)` also give an index. `problems`
+- `load(tx, access, root)` and `index(entries)` also give an index. `problems`
   locates parse failures. An unsplittable entry stays readable and can be
   repaired with `Set` or `Replace`. `read` accepts multiple requests with
   optional half-open byte ranges. Every digest covers the entire target.
@@ -38,7 +44,7 @@ text)` and `Move(item, anchor, After)` insert with one separating newline.
 Anchors and items are versions. Overlaps and malformed changed sources
 refuse the batch. Syntax errors include entry-relative byte offsets.
 
-`edit` refreshes a moved tip and retries against the latest bytes. An
+`edit` refreshes a moved tip before comparing the target versions. An
 `Outdated` reply carries the current reading. A missing target gives
 `Missing`. Success writes one guarded edition with the original entry
 modes and returns changed versions, removed addresses and renames.
@@ -65,31 +71,58 @@ type annotation sites, so type rename is refused.
 
 ## Register the tools
 
-`definitions.tools()` returns `find`, `read`, `edit` and `affected_tests`.
-Each tool carries its name, model description, generated JSON Schema and
-callable. Store the tool with its registration. Pass the original JSON
-arguments and return the resulting text unchanged. One session owns the
-draft for this change. The author and compiler capabilities stay with the
-host.
+Register `find`, `read` and `edit` without any compiler capabilities.
+Use each tool’s `name`, `description` and generated JSON `input_schema`.
+A call needs only the transaction, the host’s project and change names,
+the author for writes and the original JSON arguments. Return the text
+unchanged. No session survives between calls.
 
 ```hirsel
-let mut session = definitions.Session(
-    schema, draft: take work, author: "Ada",
-    tests: test_host, resolver: new_resolver,
-)
-for take tool in definitions.tools() {
+for take tool in source.definitions.tools() {
     register(take tool)
 }
-// On a call, look up the registered tool by name.
-let answer = tool.call(mut db, mut session, arguments)
 ```
 
-Here `register` is the host's registry. Use `tool.name`, `tool.description`
-and `tool.input_schema` when advertising it. `new_resolver()` supplies the
-`Resolver` above only when a batch requests a rename. `test_host` is the
-[compiler client's TestHost](../client/README.md#affected-tests).
-The schema and the decoder share a single `std.json.interop` format.
-Unknown fields are refused.
+Dispatch on `tool.call` in the matching host handler. For example, in
+a read transaction, including one opened on a snapshot by
+`codebase.inspect`, use the supplied `codebase.Reads`.
+
+```hirsel
+if let Query(run) = view tool.call {
+    return run(tx, access, project, change, arguments)
+}
+```
+
+In a Place transaction handler with the full schema use the write variant.
+
+```hirsel
+if let Write(run) = view tool.call {
+    return run(mut tx, schema, project, change, author, arguments)
+}
+```
+
+Use `source.definitions.tools_with(rename, tests)` for optional operations.
+Both arguments default to `None` in `tools()`. Supply
+`Some(source.definitions.RenameProvider(create: new_resolver))` to include
+`RenameItem` in the edit schema. The factory returns the resolver above
+only when requested and must run without waiting.
+
+For `affected_tests`, supply a callback using the
+[compiler client](../client/README.md#affected-tests) and its `test_host`.
+
+```hirsel
+let tests = source.definitions.TestProvider(
+    query: fn(pin: codebase.Pin, work: codebase.Change) -> Result[(List[String], bool), codebase.Error] {
+        let answer = client.affected_tests(pin, work, test_host)?
+        Ok((clone(answer.tests), answer.complete))
+    },
+)
+let tools = source.definitions.tools_with(None, Some(take tests))
+```
+
+Run `Explain(run)` outside transactions as
+`run(pin, project, change, arguments)`. Supply a `codebase.Pin` from
+`codebase.pin_snapshot` so the change and its compiler inputs agree.
 
 For example, call `read` with
 `{"items":[{"address":"calendar/store.rsvp"}]}`. Copy the address and

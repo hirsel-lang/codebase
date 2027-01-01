@@ -11,34 +11,17 @@ pub fn tip(draft: Draft) -> codebase.Ref {
     draft.change.tip
 }
 
-pub fn load(pin: codebase.Pin, root: codebase.Digest) -> Result[Index, Failure] {
+pub fn load(tx: store.Tx, access: codebase.Reads, root: codebase.Digest) -> Result[Index, Failure] {
     let limits = codebase.default_limits()
     let mut entries: List[Entry] = []
     let mut cursor: Option[String] = None
     loop {
-        let page = codebase.inspect(
-            pin,
-            1099511627776,
-            scoped fn(
-                tx: store.Tx,
-                access: codebase.Reads,
-            ) -> Result[codebase.TreePage, codebase.Error] {
-                codebase.list_tree_page(tx, access, root, cursor, 256, limits)
-            },
-        )
-            ?=> Storage
+        let page = codebase.list_tree_page(tx, access, root, cursor, 256, limits) ?=> Storage
         for (path, leaf) in page.entries {
             let Leaf(kind, id, ..) = leaf else {
                 return Error(Invalid("expected a leaf"))
             }
-            let data = codebase.inspect(
-                pin,
-                1099511627776,
-                scoped fn(tx: store.Tx, access: codebase.Reads) -> Result[Bytes, codebase.Error] {
-                    codebase.read_blob_bytes(tx, access, id, limits)
-                },
-            )
-                ?=> Storage
+            let data = codebase.read_blob_bytes(tx, access, id, limits) ?=> Storage
             list.push(mut entries, Entry(name: clone(path), data: take data, kind))
         }
         cursor = clone(page.next_cursor)
@@ -49,34 +32,14 @@ pub fn load(pin: codebase.Pin, root: codebase.Digest) -> Result[Index, Failure] 
     index(take entries)
 }
 
-fn latest(
-    db: store.Db,
-    schema: codebase.Schema,
-    project: String,
-    change: String,
-) -> Result[codebase.Change, Failure] {
-    let access = codebase.reads(schema)
-    Ok(
-        codebase.look(
-            db,
-            scoped fn(tx: store.Tx) -> Result[codebase.Change, codebase.Error] {
-                codebase.read_change(tx, access, project, change)
-            },
-        )
-            ?=> Storage,
-    )
-}
-
 pub fn draft(
-    db: store.Db,
-    schema: codebase.Schema,
+    tx: store.Tx,
+    access: codebase.Reads,
     project: String,
     change: String,
 ) -> Result[Draft, Failure] {
-    let head = latest(db, schema, project, change)?
-    let reader = store.reader(db) ?=> |why| Storage(Store(take why))
-    let pin = codebase.pin_snapshot(take reader, store.snapshot(db), codebase.reads(schema))
-    let book = load(pin, head.tip.root)?
+    let head = codebase.read_change(tx, access, project, change) ?=> Storage
+    let book = load(tx, access, head.tip.root)?
     Ok(Draft(change: take head, book: take book))
 }
 
@@ -160,7 +123,7 @@ fn writes(before: Index, update: Update) -> Result[Writes, Failure] {
 }
 
 fn save(
-    mut db: store.Db,
+    mut tx: store.Tx,
     schema: codebase.Schema,
     head: codebase.Change,
     take changes: Writes,
@@ -177,51 +140,41 @@ fn save(
         message: take message,
         request_key: None,
     )
-    let plan = codebase.look(
-        db,
-        scoped fn(tx: store.Tx) -> Result[codebase.PreparedEdit, codebase.Error] {
-            codebase.prepare_edit(tx, codebase.reads(schema), request, codebase.default_limits())
-        },
+    let plan = codebase.prepare_edit(
+        tx,
+        codebase.reads(schema),
+        request,
+        codebase.default_limits(),
     )?
-    codebase.commit(
-        mut db,
-        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+    // The host may convert a refusal into a successful text reply and commit
+    // other rows. Roll back just the edit, including its blobs, on any error.
+    store.rollback_writes_on_error(
+        mut tx,
+        scoped fn(mut staged: store.Tx) -> Result[codebase.Ref, codebase.Error] {
             for blob in blobs {
-                let _ = codebase.put_prepared_blob(mut tx, schema, blob)?
+                let _ = codebase.put_prepared_blob(mut staged, schema, blob)?
             }
-            codebase.apply_prepared_edit(mut tx, schema, plan)
+            codebase.apply_prepared_edit(mut staged, schema, plan)
         },
     )
 }
 
 pub fn edit(
-    mut db: store.Db,
+    mut tx: store.Tx,
     schema: codebase.Schema,
     mut state: Draft,
     edits: List[Edit],
     author: String,
     message: String,
 ) -> Result[Report, Failure] {
-    loop {
-        let head = latest(db, schema, state.change.project, state.change.name)?
-        if head.tip != state.change.tip {
-            state = draft(db, schema, head.project, head.name)?
-            continue
-        }
-        let (take update, take renames) = prepare(state.book, edits)?
-        let changes = writes(state.book, update)?
-        let log = recorded(message, renames)?
-        match save(mut db, schema, head, take changes, author, take log) {
-            Error(take why) => {
-                if let StaleRef(..) = view why {
-                    continue
-                }
-                return Error(Storage(take why))
-            },
-            Ok(saved) => {
-                state.change.tip = saved
-                return Ok(publish(mut state.book, take update, take renames))
-            },
-        }
+    let access = codebase.reads(schema)
+    let head = codebase.read_change(tx, access, state.change.project, state.change.name) ?=> Storage
+    if head.tip != state.change.tip {
+        state = draft(tx, access, head.project, head.name)?
     }
+    let (take update, take renames) = prepare(state.book, edits)?
+    let changes = writes(state.book, update)?
+    let log = recorded(message, renames)?
+    state.change.tip = save(mut tx, schema, head, take changes, author, take log) ?=> Storage
+    Ok(publish(mut state.book, take update, take renames))
 }

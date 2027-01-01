@@ -142,6 +142,38 @@ fn arbitrary_edits_preserve_surroundings() -> Result[(), ()] {
     std.prop.check(cfg, std.prop.list_of(std.prop.u64_in(0, 1000000000), 1, 16), locality)
 }
 
+fn read_work(db: store.Db, schema: codebase.Schema) -> Result[Draft, Failure] {
+    codebase.look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[Result[Draft, Failure], codebase.Error] {
+            Ok(draft(tx, codebase.reads(schema), "p", "work"))
+        },
+    )
+        ?=> Storage
+}
+
+fn write_work(
+    mut db: store.Db,
+    schema: codebase.Schema,
+    work: Draft,
+    edits: List[Edit],
+    author: String,
+    message: String,
+) -> Result[Draft, Failure] {
+    codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[Result[Draft, Failure], codebase.Error] {
+            let mut state = clone(work)
+            // Commit the outer transaction even on refusal, like a Place returning a text reply.
+            if let Error(take why) = edit(mut tx, schema, mut state, edits, author, message) {
+                return Ok(Error(take why))
+            }
+            Ok(Ok(take state))
+        },
+    )
+        ?=> Storage
+}
+
 @test
 fn writers_share_a_module_without_losing_edits(c: Clock, r: Random) -> Result[(), Failure] {
     let opening = store.writer_opening(Memory, 536870912, store.default_settings())
@@ -175,31 +207,31 @@ fn writers_share_a_module_without_losing_edits(c: Clock, r: Random) -> Result[()
         },
     )
         ?=> Storage
-    let mut a = draft(db, schema, "p", "work")?
+    let mut a = read_work(db, schema)?
     let mut initial: List[Edit] = []
     for e in fixture(program()) {
         list.push(mut initial, Create(clone(e.name), clone(e.data)))
     }
-    let _ = edit(mut db, schema, mut a, initial, "a", "import")?
-    let mut b = draft(db, schema, "p", "work")?
+    a = write_work(mut db, schema, a, initial, "a", "import")?
+    let mut b = read_work(db, schema)?
     let first = get(current(a), "leaf")?
     let second = get(current(b), "caller")?
     let note = get(current(b), "note")?
-    let _ = edit(mut db, schema, mut a, [Replace(clone(first.version), b"1", b"2")], "a", "first")?
-    let _ = edit(
+    a = write_work(mut db, schema, a, [Replace(clone(first.version), b"1", b"2")], "a", "first")?
+    b = write_work(
         mut db,
         schema,
-        mut b,
+        b,
         [Replace(clone(second.version), b"leaf()", b"leaf() + 1")],
         "b",
         "second",
     )?
     let Error(
         Outdated(now),
-    ) = edit(
+    ) = write_work(
         mut db,
         schema,
-        mut a,
+        a,
         [Delete(clone(note.version)), Set(clone(second.version), b"fn caller() {}")],
         "a",
         "stale",
@@ -207,15 +239,15 @@ fn writers_share_a_module_without_losing_edits(c: Clock, r: Random) -> Result[()
         fail("lost a write")
     }
     assert(now.data == b"fn caller() -> u64 { leaf() + 1 }")
-    let reopened = draft(db, schema, "p", "work")?
+    let reopened = read_work(db, schema)?
     assert(tip(reopened) == tip(b))
     assert(get(current(reopened), "note")? == note)
     let saved = get(current(reopened), "leaf")?
     assert(saved.data == b"// leaf\npub fn leaf() -> u64 { 2 }")
-    let _ = edit(
+    b = write_work(
         mut db,
         schema,
-        mut b,
+        b,
         [Rename(clone(saved.version), "count", Resolver(workspace: workspace))],
         "b",
         "renamed",
