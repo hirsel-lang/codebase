@@ -5,6 +5,7 @@ Codebase keeps a team's source, drafts, reviews and compiler results in Hirsel S
 | Workspace member | Package | Purpose |
 | --- | --- | --- |
 | [core](core/) | `hirsel.ai/codebase` | Store schema, content, guarded updates, history, receipts and the compiler protocol |
+| [definitions](definitions/README.md) | `hirsel.ai/codebase_definitions` | Read, search and edit definitions, gaps and entries by name |
 | [client](client/README.md) | `hirsel.ai/codebase_client` | Optional compiler client and semantic integration for hosts with their own Store |
 | [cli](cli/) | `hirsel.ai/codebase_cli` | Local team workflow and checkout-free `integrate`, `check`, `build` and `test` |
 | [export](export/README.md) | `hirsel.ai/codebase_export` | Optional one-way export of accepted history to a local Git repository |

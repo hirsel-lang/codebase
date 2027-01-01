@@ -1,0 +1,359 @@
+pub type Side: key = Before | After
+
+pub type Edit =
+    Set(Version, Bytes)
+    | Replace(Version, Bytes, Bytes)
+    | Delete(Version)
+    | Create(String, Bytes)
+    | Add(Version, Side, Bytes)
+    | Move(Version, Version, Side)
+    | Rename(Version, String)
+
+type Patch {
+    file: u64,
+    start: u64,
+    end: u64,
+    data: Bytes,
+    rename: Option[(u64, bool)],
+}
+
+type Position: key {
+    entry: String,
+    offset: u64,
+    declaration: bool,
+}
+
+type RenamePlan {
+    from: String,
+    name: String,
+    positions: List[Position],
+}
+
+type Batch {
+    patches: List[Patch],
+    created: List[Entry],
+    deleted: List[u64],
+    renames: List[RenamePlan],
+}
+
+fn target_part(book: Index, v: Version) -> Result[Part, Failure] {
+    let p = resolve(book, v.address)?
+    if p.digest != v.digest {
+        return Error(Outdated(full(book, p)))
+    }
+    Ok(take p)
+}
+
+fn patch(mut batch: Batch, p: Part, data: Bytes) {
+    list.push(
+        mut batch.patches,
+        Patch(file: p.file, start: p.start, end: p.end, data: clone(data), rename: None),
+    )
+}
+
+fn insert(mut batch: Batch, anchor: Part, side: Side, data: Bytes) -> Result[(), Failure] {
+    if anchor.kind == Whole {
+        return Error(Invalid("use a definition or gap as the anchor"))
+    }
+    let at = if side == Before {
+        anchor.start
+    } else {
+        anchor.end
+    }
+    let mut text: Bytes = []
+    if side == After {
+        list.push(mut text, b'\n')
+    }
+    list.append(mut text, data)
+    if side == Before {
+        list.push(mut text, b'\n')
+    }
+    list.push(
+        mut batch.patches,
+        Patch(file: anchor.file, start: at, end: at, data: take text, rename: None),
+    )
+    Ok(())
+}
+
+fn spelling(
+    project: Project,
+    p: Part,
+    file: u64,
+    site: workspace_analysis.workspace.Site,
+    name: String,
+) -> Result[Bytes, Failure] {
+    let u = view project.book.units[file]
+    let plain = clone(string.as_bytes(name))
+    if site.declaration || u.module != project.book.units[p.file].module {
+        return Ok(take plain)
+    }
+    let caller = owner(u, site.selection_start, site.selection_end)
+    let text = contents(project.book, caller)
+    let tokens = source.lex.scan_source(text, source.lex.MAX_SOURCE)
+        ?=> |_| Invalid("cannot inspect caller")
+    let mut previous = source.lex.EOF
+    let mut collision = false
+    for t in tokens {
+        let kind = source.lex.kind_of(t)
+        if kind == source.lex.COMMENT || kind == source.lex.DOC {
+            continue
+        }
+        let span = source.lex.span_of(t)
+        if caller.start + int.widen(span.start) == site.selection_start
+            && previous == source.lex.DOT {
+            return Ok(take plain)
+        }
+        if kind == source.lex.IDENT && source.lex.spelled(text, span, name) {
+            collision = true
+        }
+        previous = kind
+    }
+    if !collision {
+        return Ok(take plain)
+    }
+    let mut path = ""
+    if project.book.directories == [workspace_analysis.workspace.ROOT_MEMBER] {
+        std.string.push_replaced(mut path, u.module, "/", ".")
+    } else {
+        let Some((_, rest)) = string.split_once(u.module, "/") else {
+            return Error(Invalid("unknown module"))
+        }
+        std.string.push_replaced(mut path, rest, "/", ".")
+    }
+    Ok(string.into_bytes("\(path).\(name)"))
+}
+
+fn rename(mut batch: Batch, project: Project, p: Part, name: String) -> Result[(), Failure] {
+    if p.kind != Function && p.kind != Constant {
+        return Error(Invalid("compiler references cover value names only"))
+    }
+    let reasons = gaps(project)
+    if !list.is_empty(reasons) {
+        return Error(Invalid("rename requires complete analysis: \(reasons[0])"))
+    }
+    let refs = sites(project, p, true)
+    if refs.resolution != Resolved {
+        return Error(Invalid("unresolved rename target"))
+    }
+    let id = list.len(batch.renames)
+    let mut declared = false
+    for s in refs.sites {
+        let Some(file) = file_at(project.book, s.path) else {
+            return Error(Invalid("unmapped reference"))
+        }
+        let data = view project.book.units[file].entry.data
+        if s.selection_start >= s.selection_end
+            || s.selection_end > list.len(data)
+            || list.slice(data, s.selection_start, s.selection_end) != string.as_bytes(p.short) {
+            return Error(Invalid("compiler reference does not select the original name"))
+        }
+        if s.declaration {
+            if declared || file != p.file || s.selection_start != p.name_at {
+                return Error(Invalid("ambiguous rename declaration"))
+            }
+            declared = true
+        }
+        list.push(
+            mut batch.patches,
+            Patch(
+                file,
+                start: s.selection_start,
+                end: s.selection_end,
+                data: spelling(project, p, file, s, name)?,
+                rename: Some((id, s.declaration)),
+            ),
+        )
+    }
+    if !declared {
+        return Error(Invalid("missing rename declaration"))
+    }
+    list.push(
+        mut batch.renames,
+        RenamePlan(from: clone(p.address), name: clone(name), positions: []),
+    )
+    Ok(())
+}
+
+fn collect(project: Project, edits: List[Edit]) -> Result[Batch, Failure] {
+    let book = view project.book
+    let mut b = Batch(patches: [], created: [], deleted: [], renames: [])
+    for edit in edits {
+        match edit {
+            Set(v, data) => {
+                patch(mut b, target_part(book, v)?, data)
+            },
+            Replace(v, old, data) => {
+                let p = target_part(book, v)?
+                let text = contents(book, p)
+                if list.is_empty(old) {
+                    return Error(Invalid("empty replacement needle"))
+                }
+                let Some(at) = std.list.find_bytes(text, 0, old) else {
+                    return Error(Outdated(full(book, p)))
+                }
+                if option.is_some(std.list.find_bytes(text, at + 1, old)) {
+                    return Error(Invalid("multiple matches in \(v.address)"))
+                }
+                list.push(
+                    mut b.patches,
+                    Patch(
+                        file: p.file,
+                        start: p.start + at,
+                        end: p.start + at + list.len(old),
+                        data: clone(data),
+                        rename: None,
+                    ),
+                )
+            },
+            Delete(v) => {
+                let p = target_part(book, v)?
+                if p.kind == Whole {
+                    if list.contains(b.deleted, p.file) {
+                        return Error(Invalid("duplicate deletion"))
+                    }
+                    list.push(mut b.deleted, p.file)
+                } else {
+                    patch(mut b, p, [])
+                }
+            },
+            Create(name, data) => {
+                if option.is_some(data_at(book, name)) {
+                    return Error(Invalid("entry already exists"))
+                }
+                list.push(mut b.created, Entry(name: clone(name), data: clone(data), kind: Regular))
+            },
+            Add(v, side, data) => {
+                insert(mut b, target_part(book, v)?, side, data)?
+            },
+            Move(v, dest, side) => {
+                let p = target_part(book, v)?
+                let anchor = target_part(book, dest)?
+                if p.kind == Whole || p.kind == Gap || p.address == anchor.address {
+                    return Error(Invalid("expected a definition and a distinct anchor"))
+                }
+                insert(mut b, anchor, side, contents(book, p))?
+                patch(mut b, p, [])
+            },
+            Rename(v, name) => {
+                rename(mut b, project, target_part(book, v)?, name)?
+            },
+        }
+    }
+    list.sort_stable(
+        mut b.patches,
+        scoped fn(a: Patch, b: Patch) -> Order {
+            if a.file != b.file {
+                return order.compare(a.file, b.file)
+            }
+            if a.start != b.start {
+                return order.compare(a.start, b.start)
+            }
+            order.compare(a.end, b.end)
+        },
+    )
+    Ok(take b)
+}
+
+fn apply(book: Index, mut b: Batch) -> Result[Index, Failure] {
+    let mut entries: List[Entry] = []
+    let mut changed: List[String] = []
+    let mut k = 0u64
+    for i in 0u64 .. list.len(book.units) {
+        let e = view book.units[i].entry
+        if list.contains(b.deleted, i) {
+            if k < list.len(b.patches) && b.patches[k].file == i {
+                return Error(Invalid("edit of deleted entry"))
+            }
+            continue
+        }
+        if k == list.len(b.patches) || b.patches[k].file != i {
+            list.push(mut entries, clone(e))
+            continue
+        }
+        let mut data: Bytes = []
+        let mut at = 0u64
+        while k < list.len(b.patches) && b.patches[k].file == i {
+            let p = view b.patches[k]
+            if p.start < at {
+                return Error(Invalid("overlapping edits in \(e.name)"))
+            }
+            list.append(mut data, list.slice(e.data, at, p.start))
+            if let Some((id, declaration)) = p.rename {
+                let offset = list.len(data) + list.len(p.data) - string.byte_len(b.renames[id].name)
+                list.push(
+                    mut b.renames[id].positions,
+                    Position(entry: clone(e.name), offset, declaration),
+                )
+            }
+            list.append(mut data, p.data)
+            at = p.end
+            k += 1
+        }
+        list.append(mut data, list.slice(e.data, at, list.len(e.data)))
+        list.push(mut changed, clone(e.name))
+        list.push(mut entries, Entry(name: clone(e.name), data: take data, kind: e.kind))
+    }
+    for e in b.created {
+        list.push(mut changed, clone(e.name))
+        list.push(mut entries, clone(e))
+    }
+    let next = index(take entries)?
+    for issue in problems(next) {
+        if list.contains(changed, issue.entry) {
+            return Error(Syntax(clone(issue)))
+        }
+    }
+    Ok(take next)
+}
+
+fn verify_rename(project: Project, plan: RenamePlan) -> Result[String, Failure] {
+    let reasons = gaps(project)
+    if !list.is_empty(reasons) {
+        return Error(Invalid("rename made analysis incomplete: \(reasons[0])"))
+    }
+    for pos in plan.positions {
+        if !pos.declaration {
+            continue
+        }
+        let Some(file) = file_at(project.book, pos.entry) else {
+            return Error(Missing(clone(pos.entry)))
+        }
+        let p = owner(project.book.units[file], pos.offset, pos.offset + string.byte_len(plan.name))
+        if p.short != plan.name || p.name_at != pos.offset {
+            return Error(Invalid("invalid new name"))
+        }
+        let refs = sites(project, p, true)
+        if refs.resolution != Resolved || list.len(refs.sites) != list.len(plan.positions) {
+            return Error(Invalid("rename changes binding"))
+        }
+        for s in refs.sites {
+            let Some(i) = file_at(project.book, s.path) else {
+                return Error(Invalid("unmapped rename site"))
+            }
+            if !list.contains(
+                plan.positions,
+                Position(
+                    entry: clone(project.book.units[i].entry.name),
+                    offset: s.selection_start,
+                    declaration: s.declaration,
+                ),
+            ) {
+                return Error(Invalid("rename captures another binding"))
+            }
+        }
+        return Ok(clone(p.address))
+    }
+    Error(Invalid("lost rename declaration"))
+}
+
+pub fn preview(project: Project, edits: List[Edit]) -> Result[(Project, Report), Failure] {
+    let mut batch = collect(project, edits)?
+    let book = apply(project.book, mut batch)?
+    let mut next = open(take book, clone(project.ws))
+    let mut renames: List[(String, String)] = []
+    for plan in batch.renames {
+        list.push(mut renames, (clone(plan.from), verify_rename(next, plan)?))
+    }
+    let reply = report(project, mut next, take renames)
+    Ok((take next, take reply))
+}

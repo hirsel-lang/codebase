@@ -1,0 +1,332 @@
+fn entry(name: String, data: Bytes) -> Entry {
+    Entry(name: clone(name), data: clone(data), kind: Regular)
+}
+
+fn fixture(data: Bytes) -> List[Entry] {
+    [
+        entry(
+            "hirsel.hdata",
+            b"pkg_v1.Package(name: \"local/calendar\", version: \"1.0.0\", min_hirsel: \"0.7.0\", charge: ChargeV1, sources: [(\"odd.hirsel\", \"book\")], dependencies: [], tests: Some(Tests(sources: [(\"law.hirsel\", \"book\")], grants: [], runs: [])))",
+        ),
+        entry("odd.hirsel", data),
+        entry("law.hirsel", b"@test\nfn check_call() { assert(caller() == 1) }\n"),
+        entry("note", b"keep"),
+    ]
+}
+
+fn project_with(data: Bytes) -> Project {
+    open(result.unwrap(index(fixture(data))), workspace_analysis.workspace.new())
+}
+
+fn program() -> Bytes {
+    b"//! module\n\n// leaf\npub fn leaf() -> u64 { 1 }\n\nfn caller() -> u64 { leaf() }\n"
+}
+
+@test
+fn exact_ranges_and_repair() -> Result[(), Failure] {
+    let source_bytes =
+        b"//! module\r\n\r\n// above\r\n/// note\r\npub fn one() { } // trailing\r\n@test\r\nfn two() { }\r\n"
+    let book = index([
+        entry("a.hirsel", source_bytes),
+        entry("b.hirsel", b"fn one() {}"),
+        entry("logo", [255, 0]),
+    ])?
+    assert(get(book, "a.one")?.data == b"// above\r\n/// note\r\npub fn one() { }")
+    assert(get(book, "a.two")?.data == b"@test\r\nfn two() { }")
+    let Error(Ambiguous(choices)) = get(book, "one") else {
+        fail("ambiguous read")
+    }
+    assert(list.contains(choices, "a.one") && list.contains(choices, "b.one"))
+    let mut rebuilt: Bytes = []
+    for p in pieces(book, "a.hirsel")? {
+        list.append(mut rebuilt, get(book, p.address)?.data)
+    }
+    assert(rebuilt == source_bytes)
+    let page = read(
+        book,
+        [Request(address: "a.two", range: Some((0, 5))), Request(address: "logo", range: None)],
+    )?
+    assert(
+        page[0].data == b"@test"
+            && page[0].version == get(book, "two")?.version
+            && page[1].data == [255, 0],
+    )
+    let broken = project_with(b"// lost\nfn caller( { \"lost\" }")
+    let bad = get(names(broken), "odd.hirsel")?
+    let matches = find(names(broken), Pattern("l.st"))?
+    assert(matches == find(names(broken), Exact(b"lost"))?)
+    assert(matches[0].version == bad.version && matches[0].start == 3 && matches[1].start == 22)
+    let (fixed, _) = preview(broken, [Set(clone(bad.version), program())])?
+    let leaf = get(names(fixed), "book.leaf")?
+    assert(leaf.data == b"// leaf\npub fn leaf() -> u64 { 1 }")
+    let Error(Syntax(why)) = preview(fixed, [Replace(clone(leaf.version), b"1", b"(")]) else {
+        fail("accepted malformed body")
+    }
+    assert(why.entry == "odd.hirsel" && why.start > 0)
+    Ok(())
+}
+
+@test
+fn resolved_rename_and_impact() -> Result[(), Failure] {
+    let project = project_with(program())
+    let leaf = get(names(project), "leaf")?
+    let refs = uses(project, "leaf")?
+    assert(list.is_empty(refs.incomplete))
+    assert(refs.hits[0].version == get(names(project), "caller")?.version)
+    let (next, answer) = preview(project, [Rename(clone(leaf.version), "value")])?
+    assert(list.is_empty(answer.errors) && list.is_empty(answer.incomplete))
+    assert(get(names(next), "caller")?.data == b"fn caller() -> u64 { value() }")
+    assert(get(names(next), "value")?.data == b"// leaf\npub fn value() -> u64 { 1 }")
+    assert(list.contains(answer.tests, get(names(next), "check_call")?.version))
+    let capture = project_with(
+        b"fn leaf() -> u64 { 1 }\nfn caller() -> u64 { let value = fn() -> u64 { 2 }\n leaf() }",
+    )
+    let original = get(names(capture), "leaf")?
+    assert(list.is_empty(uses(capture, "leaf")?.incomplete))
+    let (safe, checked) = preview(capture, [Rename(clone(original.version), "value")])?
+    assert(list.is_empty(checked.incomplete) && list.is_empty(checked.errors))
+    assert(
+        get(names(safe), "caller")?.data
+            == b"fn caller() -> u64 { let value = fn() -> u64 { 2 }\n book.value() }",
+    )
+    Ok(())
+}
+
+@test
+fn new_diagnostics_match_independent_checks() -> Result[(), Failure] {
+    let before = project_with(b"fn caller() -> u64 { missing() }\nfn old() -> u64 { 1 }\n")
+    let old = get(names(before), "old")?
+    let (saved, reply) = preview(before, [Replace(clone(old.version), b"1", b"absent()")])?
+    assert(get(names(saved), "old")?.data == b"fn old() -> u64 { absent() }")
+    assert(!list.is_empty(reply.incomplete))
+    let independent = project_with(
+        b"fn caller() -> u64 { missing() }\nfn old() -> u64 { absent() }\n",
+    )
+    let a = workspace_analysis.workspace.diagnostics(before.ws)
+    let b = workspace_analysis.workspace.diagnostics(independent.ws)
+    let mut expected: List[workspace_analysis.workspace.DiagnosticRow] = []
+    for row in b.members[0].rows {
+        if !list.contains(a.members[0].rows, row) {
+            list.push(mut expected, clone(row))
+        }
+    }
+    assert(!list.is_empty(expected) && expected == reply.errors)
+    Ok(())
+}
+
+fn locality(sequence: List[u64]) -> Result[(), String] {
+    let prefix = b"// head\nfn first() {}\n\n"
+    let suffix = b"\n\n// untouched\nfn last() {}\n"
+    let mut raw = clone(prefix)
+    list.append(mut raw, b"fn middle() -> u64 { 0 }")
+    list.append(mut raw, suffix)
+    let mut book = result.unwrap(index([entry("p.hirsel", raw)]))
+    for n in sequence {
+        let v = result.unwrap(get(book, "middle")).version
+        let text = string.into_bytes("fn middle() -> u64 { \(n) }")
+        let p = Project(evidence: None, book: take book, ws: workspace_analysis.workspace.new())
+        let mut batch = result.unwrap(collect(p, [Set(clone(v), clone(text))]))
+        book = result.unwrap(apply(p.book, mut batch))
+        let mut expected = clone(prefix)
+        list.append(mut expected, text)
+        list.append(mut expected, suffix)
+        if result.unwrap(get(book, "p.hirsel")).data != expected {
+            return Error("outside bytes changed")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn arbitrary_edits_preserve_surroundings() -> Result[(), ()] {
+    let mut cfg = std.prop.config()
+    cfg.case_bytes = 8388608
+    std.prop.check(cfg, std.prop.list_of(std.prop.u64_in(0, 1000000000), 1, 16), locality)
+}
+
+@test
+fn writers_share_a_module_without_losing_edits(c: Clock, r: Random) -> Result[(), Failure] {
+    let opening = store.writer_opening(Memory, 536870912, store.default_settings())
+    let mut db = store.memory(c, r, opening) ?=> |why| Storage(Store(take why))
+    let schema = codebase.open_schema(mut db) ?=> Storage
+    let _ = codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            let _ = codebase.create_project(
+                mut tx,
+                schema,
+                codebase.CreateProject(
+                    project: "p",
+                    target: "main",
+                    author: "a",
+                    message: "start",
+                    request_key: None,
+                ),
+            )?
+            codebase.open_change(
+                mut tx,
+                schema,
+                codebase.OpenChange(
+                    project: "p",
+                    change: "work",
+                    from: Target("main"),
+                    author: "a",
+                    request_key: None,
+                ),
+            )
+        },
+    )
+        ?=> Storage
+    let mut a = draft(db, schema, "p", "work", workspace_analysis.workspace.new())?
+    let mut initial: List[Edit] = []
+    for e in fixture(program()) {
+        list.push(mut initial, Create(clone(e.name), clone(e.data)))
+    }
+    let _ = edit(mut db, schema, mut a, initial, "a", "import")?
+    let mut b = draft(db, schema, "p", "work", workspace_analysis.workspace.new())?
+    let first = get(names(current(a)), "leaf")?
+    let second = get(names(current(b)), "caller")?
+    let note = get(names(current(b)), "note")?
+    let _ = edit(mut db, schema, mut a, [Replace(clone(first.version), b"1", b"2")], "a", "first")?
+    let _ = edit(
+        mut db,
+        schema,
+        mut b,
+        [Replace(clone(second.version), b"leaf()", b"leaf() + 1")],
+        "b",
+        "second",
+    )?
+    let Error(
+        Outdated(now),
+    ) = edit(
+        mut db,
+        schema,
+        mut a,
+        [Delete(clone(note.version)), Set(clone(second.version), b"fn caller() {}")],
+        "a",
+        "stale",
+    ) else {
+        fail("lost a write")
+    }
+    assert(now.data == b"fn caller() -> u64 { leaf() + 1 }")
+    let reopened = draft(db, schema, "p", "work", workspace_analysis.workspace.new())?
+    assert(tip(reopened) == tip(b))
+    assert(get(names(current(reopened)), "note")? == note)
+    let saved = get(names(current(reopened)), "leaf")?
+    assert(saved.data == b"// leaf\npub fn leaf() -> u64 { 2 }")
+    let _ = edit(mut db, schema, mut b, [Rename(clone(saved.version), "count")], "b", "renamed")?
+    let id = tip(b).edition
+    let history = codebase.look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[codebase.Edition, codebase.Error] {
+            codebase.read_edition(tx, codebase.reads(schema), id)
+        },
+    )
+        ?=> Storage
+    assert(renames(history)? == [("book.leaf", "book.count")])
+    Ok(())
+}
+
+@test
+fn structural_batch_and_entry_collision() -> Result[(), Failure] {
+    let source_bytes = b"fn hirsel() {}\n\n// carry\nfn send() {}\n\nfn last() {}\n"
+    let book = index([entry("a.hirsel", source_bytes), entry("b.hirsel", b"fn anchor() {}\n")])?
+    let Error(Ambiguous(choices)) = get(book, "a.hirsel") else {
+        fail("name collision")
+    }
+    assert(get(book, choices[0])?.data == source_bytes)
+    assert(get(book, choices[1])?.data == b"fn hirsel() {}")
+    let mut joined: Bytes = []
+    for v in pieces(book, "a.hirsel")? {
+        list.append(mut joined, get(book, v.address)?.data)
+    }
+    assert(joined == source_bytes)
+    let project = open(take book, workspace_analysis.workspace.new())
+    let a = get(names(project), "send")?
+    let b = get(names(project), "anchor")?
+    let c = get(names(project), "last")?
+    let (
+        next,
+        answer,
+    ) = preview(
+        project,
+        [
+            Move(clone(a.version), clone(b.version), Before),
+            Add(clone(b.version), After, b"fn after() {}"),
+            Delete(clone(c.version)),
+        ],
+    )?
+    assert(!list.is_empty(answer.incomplete))
+    assert(
+        get(names(next), "b.hirsel")?.data
+            == b"// carry\nfn send() {}\nfn anchor() {}\nfn after() {}\n",
+    )
+    assert(get(names(next), "b.send")?.data == a.data)
+    assert(get(names(next), choices[0])?.data == b"fn hirsel() {}\n\n\n\n\n")
+    Ok(())
+}
+
+@test
+fn changes_to_exported_permissions() -> Result[(), Failure] {
+    let before = project_with(b"fn caller() -> u64 { 1 }\npub fn service() {}\n")
+    let v = get(names(before), "service")?
+    let (
+        _,
+        reply,
+    ) = preview(
+        before,
+        [Set(clone(v.version), b"pub fn service(c: Clock) { let _ = host.mono_ns(c) }")],
+    )?
+    assert(list.is_empty(reply.incomplete))
+    let changed = view reply.permissions[0]
+    let Some(was) = view changed.before else {
+        fail("missing previous permissions")
+    }
+    let Some(now) = view changed.after else {
+        fail("missing current permissions")
+    }
+    assert(was != now && string.contains(now.takes, "Clock"))
+    Ok(())
+}
+
+@test
+fn type_uses_name_the_owner_without_inventing_sites() -> Result[(), Failure] {
+    let project = project_with(
+        b"type R { x: u64 }\nfn same(r: R) -> R { r }\nfn caller() -> u64 { 1 }\n",
+    )
+    let refs = uses(project, "book.R")?
+    assert(list.contains(refs.owners, get(names(project), "same")?.version))
+    assert(!list.is_empty(refs.incomplete))
+    Ok(())
+}
+
+@test
+fn rename_reaches_other_members_and_preserves_similar_text() -> Result[(), Failure] {
+    let book = index([
+        entry("hirsel.hdata", b"pkg_v1.Workspace(members: [\"a\", \"b\"])"),
+        entry(
+            "a/hirsel.hdata",
+            b"pkg_v1.Package(name: \"local/calendar\", version: \"1.0.0\", min_hirsel: \"0.7.0\", charge: ChargeV1, sources: [(\"a.hirsel\", \"store\")], dependencies: [])",
+        ),
+        entry("a/a.hirsel", b"pub fn seats() -> u64 { 1 }"),
+        entry(
+            "b/hirsel.hdata",
+            b"pkg_v1.Package(name: \"local/site\", version: \"1.0.0\", min_hirsel: \"0.7.0\", charge: ChargeV1, sources: [(\"b.hirsel\", \"web\")], dependencies: [(\"cal\", Path(package: \"local/calendar\", major: 1, path: \"../a\", authority: []))])",
+        ),
+        entry(
+            "b/b.hirsel",
+            b"// seats\nfn show() -> u64 { let seats = \"seats\"\n cal.store.seats() + cal.store.seats() }",
+        ),
+    ])?
+    let project = open(take book, workspace_analysis.workspace.new())
+    let seats = get(names(project), "calendar/store.seats")?
+    let (next, answer) = preview(project, [Rename(clone(seats.version), "capacity")])?
+    let caller = get(names(next), "site/web.show")?
+    assert(list.is_empty(answer.incomplete))
+    assert(list.contains(answer.callers, caller.version))
+    assert(
+        caller.data
+            == b"// seats\nfn show() -> u64 { let seats = \"seats\"\n cal.store.capacity() + cal.store.capacity() }",
+    )
+    Ok(())
+}

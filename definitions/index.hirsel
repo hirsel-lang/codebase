@@ -1,0 +1,369 @@
+pub type Entry {
+    name: String,
+    data: Bytes,
+    kind: source_tree.directory.Kind,
+}
+
+pub type Version: key {
+    address: String,
+    digest: codebase.Digest,
+}
+
+pub type Reading: key {
+    version: Version,
+    data: Bytes,
+    size: u64,
+}
+
+pub type Problem: key {
+    entry: String,
+    start: u64,
+    end: u64,
+    message: String,
+}
+
+pub type Failure =
+    Missing(String)
+    | Ambiguous(List[String])
+    | Outdated(Reading)
+    | Invalid(String)
+    | Syntax(Problem)
+    | Storage(codebase.Error)
+
+type Kind: key = Whole | Gap | Function | Constant | TypeName
+
+type Part {
+    address: String,
+    short: String,
+    file: u64,
+    start: u64,
+    end: u64,
+    name_at: u64,
+    kind: Kind,
+    test: bool,
+    digest: codebase.Digest,
+}
+
+type Unit {
+    entry: Entry,
+    module: String,
+    listed: bool,
+    parts: List[Part],
+    problem: Option[Problem],
+}
+
+pub opaque type Index {
+    units: List[Unit],
+    directories: List[String],
+    lookup: Map[String, List[(u64, u64)]],
+    files: Map[String, u64],
+}
+
+fn field(
+    doc: source.hdata.Document,
+    at: source.hdata.NodeId,
+    key: String,
+) -> Option[source.hdata.NodeId] {
+    result.ok(source.hdata.field(doc, at, key))?
+}
+
+fn literal(doc: source.hdata.Document, id: source.hdata.NodeId) -> Option[String] {
+    let n = source.hdata.node(doc, id)
+    if n.kind != source.hdata.LITERAL {
+        return None
+    }
+    let token = source.hdata.token(doc, n.token)
+    let mut out: Bytes = []
+    if source.lex.kind_of(token) != source.lex.STRING
+        || !source.lex.decode(doc.source, token, mut out, list.len(doc.source)) {
+        return None
+    }
+    result.ok(string.from_utf8(take out))
+}
+
+fn directories(entries: List[Entry]) -> List[String] {
+    for e in entries {
+        if e.name != "hirsel.hdata" {
+            continue
+        }
+        let Ok(doc) = source.hdata.read(clone(e.data), source.hdata.limits()) else {
+            continue
+        }
+        if let Some(members) = field(doc, source.hdata.root(), "members") {
+            let mut out: List[String] = []
+            for i in 0u32 .. source.hdata.node(doc, members).count {
+                if let Some(take dir) = literal(doc, source.hdata.child(doc, members, i)) {
+                    list.push(mut out, take dir)
+                }
+            }
+            if !list.is_empty(out) {
+                return take out
+            }
+        }
+    }
+    [workspace_analysis.workspace.ROOT_MEMBER]
+}
+
+fn prefix(dir: String) -> String {
+    if dir == workspace_analysis.workspace.ROOT_MEMBER {
+        ""
+    } else {
+        "\(dir)/"
+    }
+}
+
+fn modules(entries: List[Entry], dirs: List[String]) -> Map[String, String] {
+    let mut out: Map[String, String] = map.new()
+    for dir in dirs {
+        let base = prefix(dir)
+        for e in entries {
+            if e.name != "\(base)hirsel.hdata" {
+                continue
+            }
+            let Ok(doc) = source.hdata.read(clone(e.data), source.hdata.limits()) else {
+                continue
+            }
+            let root = source.hdata.root()
+            let mut owners: List[source.hdata.NodeId] = [root]
+            if let Some(
+                tests,
+            ) = field(doc, root, "tests") && source.hdata.node(doc, tests).count == 1 {
+                list.push(mut owners, source.hdata.child(doc, tests, 0))
+            }
+            let mut package = ""
+            if let Some(id) = field(doc, root, "name") && !string.is_empty(base) {
+                let Some(name) = literal(doc, id) else {
+                    continue
+                }
+                package = "\(std.path.name(name))/"
+            }
+            for owner in owners {
+                let Some(rows) = field(doc, owner, "sources") else {
+                    continue
+                }
+                for i in 0u32 .. source.hdata.node(doc, rows).count {
+                    let row = source.hdata.child(doc, rows, i)
+                    if source.hdata.node(doc, row).count == 2 {
+                        let Some(path) = literal(doc, source.hdata.child(doc, row, 0)) else {
+                            continue
+                        }
+                        let Some(name) = literal(doc, source.hdata.child(doc, row, 1)) else {
+                            continue
+                        }
+                        let mut address = clone(package)
+                        std.string.push_replaced(mut address, name, ".", "/")
+                        map.insert(mut out, "\(base)\(path)", take address)
+                    }
+                }
+            }
+        }
+    }
+    take out
+}
+
+fn problem(e: Entry, fault: source.syntax.Fault) -> Problem {
+    let (span, message) = match fault {
+        Lexical(r) => (r.span, source.lex.refusal_text(r.code)),
+        Syntax(code, span) => (span, source.syntax.fault_text_at(e.data, code, span)),
+    }
+    Problem(
+        entry: clone(e.name),
+        start: int.widen(span.start),
+        end: source.lex.end(span),
+        message: take message,
+    )
+}
+
+fn line_start(data: Bytes, at: u64) -> u64 {
+    let mut start = at
+    while start > 0 && (data[start - 1] == b' ' || data[start - 1] == b'\t') {
+        start -= 1
+    }
+    start
+}
+
+fn attached(data: Bytes, tokens: List[source.lex.Token], first: u64) -> u64 {
+    let mut i = first
+    let mut start = line_start(data, int.widen(source.lex.span_of(tokens[i]).start))
+    while i > 0 {
+        i -= 1
+        let t = tokens[i]
+        let k = source.lex.kind_of(t)
+        if k != source.lex.COMMENT && k != source.lex.DOC {
+            break
+        }
+        let span = source.lex.span_of(t)
+        let end = source.lex.end(span)
+        let at: u64 = int.widen(span.start)
+        let line = line_start(data, at)
+        if line > 0 && data[line - 1] != b'\n' {
+            break
+        }
+        if start <= end || (start != end + 1 && !(start == end + 2 && data[end] == b'\r')) {
+            break
+        }
+        if std.string.starts_with(string.lossy_utf8(list.slice(data, at, end)), "//!") {
+            break
+        }
+        start = line
+    }
+    start
+}
+
+fn part(e: Entry, file: u64, start: u64, end: u64, take address: String, kind: Kind) -> Part {
+    Part(
+        address: take address,
+        short: "",
+        file,
+        start,
+        end,
+        name_at: start,
+        kind,
+        test: false,
+        digest: std.sha256.hash(list.slice(e.data, start, end)),
+    )
+}
+
+fn split(e: Entry, file: u64, module: String) -> Result[List[Part], Problem] {
+    let (
+        doc,
+        tokens,
+    ) = source.syntax.read_document_tokens(clone(e.data), source.lex.MAX_SOURCE, Source)
+        ?=> |f| problem(e, f)
+    let mut starts: List[u64] = []
+    for detail in doc.details {
+        if let Item(token: t) = detail {
+            list.push(mut starts, int.widen(t))
+        }
+    }
+    let mut names: Map[u32, (Kind, bool)] = map.new()
+    for f in doc.functions {
+        map.insert(mut names, f.name, (Function, f.test || f.sim))
+    }
+    for c in doc.constants {
+        map.insert(mut names, c.name, (Constant, false))
+    }
+    for r in doc.records {
+        map.insert(mut names, r.name, (TypeName, false))
+    }
+    for s in doc.sums {
+        map.insert(mut names, s.name, (TypeName, false))
+    }
+    if map.len(names) < list.len(starts) {
+        if let Ok(tree) = source.syntax.read(clone(e.data), source.lex.MAX_SOURCE) {
+            for a in tree.aliases {
+                map.insert(mut names, a.name, (TypeName, false))
+            }
+        }
+    }
+    let mut out: List[Part] = []
+    let mut cursor = 0u64
+    let mut raw = 0u64
+    let n = list.len(starts)
+    list.push(mut starts, list.len(doc.tokens) - 1)
+    for i in 0u64 .. n {
+        let first = starts[i]
+        let stop = starts[i + 1]
+        let mut name = first
+        while name < stop && !map.contains(names, int.narrow(name)) {
+            name += 1
+        }
+        if name == stop {
+            continue
+        }
+        let (kind, test) = clone(option.unwrap(map.get(names, int.narrow(name))))
+        let opening = source.lex.span_of(doc.tokens[first])
+        while raw < list.len(tokens) && source.lex.span_of(tokens[raw]).start < opening.start {
+            raw += 1
+        }
+        let start = attached(e.data, tokens, raw)
+        let end = source.lex.end(source.lex.span_of(doc.tokens[stop - 1]))
+        let span = source.lex.span_of(doc.tokens[name])
+        let at: u64 = int.widen(span.start)
+        let short = string.lossy_utf8(list.slice(e.data, at, source.lex.end(span)))
+        if start > cursor {
+            list.push(mut out, part(e, file, cursor, start, "\(module)#before:\(short)", Gap))
+        }
+        let mut item = part(e, file, start, end, "\(module).\(short)", kind)
+        item.short = take short
+        item.name_at = at
+        item.test = test
+        list.push(mut out, take item)
+        cursor = end
+    }
+    if cursor < list.len(e.data) || list.is_empty(out) {
+        list.push(mut out, part(e, file, cursor, list.len(e.data), "\(module)#end", Gap))
+    }
+    Ok(take out)
+}
+
+fn unit(take entry: Entry, file: u64, modules: Map[String, String]) -> Unit {
+    let mut parts: List[
+        Part,
+    ] = [part(entry, file, 0, list.len(entry.data), clone(entry.name), Whole)]
+    let mut module = ""
+    let mut issue: Option[Problem] = None
+    if let Some(stem) = std.string.strip_suffix(entry.name, ".hirsel") && entry.kind != Link {
+        module = match map.get(modules, entry.name) {
+            Some(m) => clone(m),
+            None => clone(stem)
+        }
+        match split(entry, file, module) {
+            Ok(take pieces) => {
+                for take p in pieces {
+                    list.push(mut parts, take p)
+                }
+            },
+            Error(take why) => {
+                issue = Some(take why)
+            },
+        }
+    }
+    let listed = map.contains(modules, entry.name)
+    Unit(entry: take entry, listed, module: take module, parts: take parts, problem: take issue)
+}
+
+fn bind(mut lookup: Map[String, List[(u64, u64)]], name: String, i: u64, j: u64) {
+    let mut group = option.unwrap_or(map.remove(mut lookup, name), [])
+    list.push(mut group, (i, j))
+    map.insert(mut lookup, clone(name), take group)
+}
+
+pub fn index(take entries: List[Entry]) -> Result[Index, Failure] {
+    let dirs = directories(entries)
+    let modules = modules(entries, dirs)
+    let mut units: List[Unit] = []
+    let mut seen: Map[String, u64] = map.new()
+    for take e in entries {
+        if map.contains(seen, e.name) {
+            return Error(Invalid("duplicate entry \(e.name)"))
+        }
+        map.insert(mut seen, clone(e.name), list.len(units))
+        let file = list.len(units)
+        list.push(mut units, unit(take e, file, modules))
+    }
+    let mut lookup: Map[String, List[(u64, u64)]] = map.new()
+    for i in 0u64 .. list.len(units) {
+        for j in 0u64 .. list.len(units[i].parts) {
+            let p = view units[i].parts[j]
+            bind(mut lookup, p.address, i, j)
+            if !string.is_empty(p.short) && p.short != p.address {
+                bind(mut lookup, p.short, i, j)
+            }
+        }
+    }
+    for i in 0u64 .. list.len(units) {
+        for j in 0u64 .. list.len(units[i].parts) {
+            let p = view units[i].parts[j]
+            if list.len(option.unwrap(map.get(lookup, p.address))) > 1 {
+                let mut key = "\(p.address)@\(units[i].entry.name):\(p.start)"
+                while map.contains(lookup, key) {
+                    string.push(mut key, "@")
+                }
+                bind(mut lookup, key, i, j)
+                units[i].parts[j].address = take key
+            }
+        }
+    }
+    Ok(Index(units: take units, directories: take dirs, lookup: take lookup, files: take seen))
+}

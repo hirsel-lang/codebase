@@ -1,0 +1,218 @@
+pub opaque type Draft {
+    change: codebase.Change,
+    project: Project,
+}
+
+pub fn current(draft: Draft) -> View[Project] in draft {
+    view draft.project
+}
+
+pub fn tip(draft: Draft) -> codebase.Ref {
+    draft.change.tip
+}
+
+pub fn load(pin: codebase.Pin, root: codebase.Digest) -> Result[Index, Failure] {
+    let limits = codebase.default_limits()
+    let mut entries: List[Entry] = []
+    let mut cursor: Option[String] = None
+    loop {
+        let page = codebase.inspect(
+            pin,
+            1099511627776,
+            scoped fn(
+                tx: store.Tx,
+                access: codebase.Reads,
+            ) -> Result[codebase.TreePage, codebase.Error] {
+                codebase.list_tree_page(tx, access, root, cursor, 256, limits)
+            },
+        )
+            ?=> Storage
+        for (path, leaf) in page.entries {
+            let Leaf(kind, id, ..) = leaf else {
+                return Error(Invalid("expected a leaf"))
+            }
+            let data = codebase.inspect(
+                pin,
+                1099511627776,
+                scoped fn(tx: store.Tx, access: codebase.Reads) -> Result[Bytes, codebase.Error] {
+                    codebase.read_blob_bytes(tx, access, id, limits)
+                },
+            )
+                ?=> Storage
+            list.push(mut entries, Entry(name: clone(path), data: take data, kind))
+        }
+        cursor = clone(page.next_cursor)
+        if option.is_none(view cursor) {
+            break
+        }
+    }
+    index(take entries)
+}
+
+fn latest(
+    db: store.Db,
+    schema: codebase.Schema,
+    project: String,
+    change: String,
+) -> Result[codebase.Change, Failure] {
+    let access = codebase.reads(schema)
+    Ok(
+        codebase.look(
+            db,
+            scoped fn(tx: store.Tx) -> Result[codebase.Change, codebase.Error] {
+                codebase.read_change(tx, access, project, change)
+            },
+        )
+            ?=> Storage,
+    )
+}
+
+pub fn draft(
+    db: store.Db,
+    schema: codebase.Schema,
+    project: String,
+    change: String,
+    take compiler: workspace_analysis.workspace.Workspace,
+) -> Result[Draft, Failure] {
+    let head = latest(db, schema, project, change)?
+    let reader = store.reader(db) ?=> |why| Storage(Store(take why))
+    let pin = codebase.pin_snapshot(take reader, store.snapshot(db), codebase.reads(schema))
+    let book = load(pin, head.tip.root)?
+    Ok(Draft(change: take head, project: open(take book, take compiler)))
+}
+
+const MARKER: String = "\n\nCodebase-Renames: "
+
+fn recorded(message: String, changes: List[(String, String)]) -> Result[String, Failure] {
+    if string.contains(message, MARKER) {
+        return Error(Invalid("reserved rename trailer"))
+    }
+    if list.is_empty(changes) {
+        return Ok(clone(message))
+    }
+    let mut data: Bytes = []
+    std.codec.encode(std.codec.of(), mut data, changes) ?=> |_| Invalid("rename history too large")
+    Ok("\(message)\(MARKER)\(std.base64.encode_string(data))")
+}
+
+pub fn renames(edition: codebase.Edition) -> Result[List[(String, String)], Failure] {
+    let Some(
+        at,
+    ) = std.list.find_bytes(string.as_bytes(edition.message), 0, string.as_bytes(MARKER)) else {
+        return Ok([])
+    }
+    let text = string.slice(
+        edition.message,
+        at + string.byte_len(MARKER),
+        string.byte_len(edition.message),
+    )
+    let data = std.base64.decode_to_bytes(text) ?=> |_| Invalid("invalid rename trailer")
+    Ok(std.codec.decode(std.codec.of(), data) ?=> |_| Invalid("invalid rename history"))
+}
+
+type Writes {
+    edits: List[source_tree.tree.Change],
+    blobs: List[codebase.PreparedBlob],
+}
+
+fn writes(before: Index, after: Index) -> Result[Writes, Failure] {
+    let mut base: Map[String, source_tree.directory.Entry] = map.new()
+    for u in before.units {
+        map.insert(
+            mut base,
+            clone(u.entry.name),
+            Leaf(kind: u.entry.kind, id: u.parts[0].digest, size: list.len(u.entry.data)),
+        )
+    }
+    let mut out = Writes(edits: [], blobs: [])
+    for u in after.units {
+        let e = view u.entry
+        let old = map.remove(mut base, e.name)
+        if old == Some(Leaf(kind: e.kind, id: u.parts[0].digest, size: list.len(e.data))) {
+            continue
+        }
+        let next: source_tree.tree.Next = if e.kind == Link {
+            Link(target: clone(e.data))
+        } else {
+            let blob = codebase.prepare_blob(clone(e.data), codebase.default_limits()) ?=> Storage
+            list.push(mut out.blobs, take blob)
+            File(id: u.parts[0].digest, size: list.len(e.data), executable: e.kind == Executable)
+        }
+        list.push(mut out.edits, Write(path: clone(string.as_bytes(e.name)), old, next: take next))
+    }
+    for (name, old) in base {
+        list.push(
+            mut out.edits,
+            Write(path: clone(string.as_bytes(name)), old: Some(old), next: Remove),
+        )
+    }
+    Ok(take out)
+}
+
+fn save(
+    mut db: store.Db,
+    schema: codebase.Schema,
+    head: codebase.Change,
+    take changes: Writes,
+    author: String,
+    take message: String,
+) -> Result[codebase.Ref, codebase.Error] {
+    let Writes(edits: take edits, blobs: take blobs) = take changes
+    let request = codebase.EditChange(
+        project: clone(head.project),
+        change: clone(head.name),
+        expected: head.tip,
+        edits: take edits,
+        author: clone(author),
+        message: take message,
+        request_key: None,
+    )
+    let plan = codebase.look(
+        db,
+        scoped fn(tx: store.Tx) -> Result[codebase.PreparedEdit, codebase.Error] {
+            codebase.prepare_edit(tx, codebase.reads(schema), request, codebase.default_limits())
+        },
+    )?
+    codebase.commit(
+        mut db,
+        scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
+            for blob in blobs {
+                let _ = codebase.put_prepared_blob(mut tx, schema, blob)?
+            }
+            codebase.apply_prepared_edit(mut tx, schema, plan)
+        },
+    )
+}
+
+pub fn edit(
+    mut db: store.Db,
+    schema: codebase.Schema,
+    mut state: Draft,
+    edits: List[Edit],
+    author: String,
+    message: String,
+) -> Result[Report, Failure] {
+    loop {
+        let head = latest(db, schema, state.change.project, state.change.name)?
+        if head.tip != state.change.tip {
+            state = draft(db, schema, head.project, head.name, clone(state.project.ws))?
+            continue
+        }
+        let (take next, take reply) = preview(state.project, edits)?
+        let changes = writes(state.project.book, next.book)?
+        let log = recorded(message, reply.renames)?
+        match save(mut db, schema, head, take changes, author, take log) {
+            Error(take why) => {
+                if let StaleRef(..) = view why {
+                    continue
+                }
+                return Error(Storage(take why))
+            },
+            Ok(saved) => {
+                state.change.tip = saved
+                state.project = take next
+                return Ok(take reply)
+            },
+        }
+    }
+}

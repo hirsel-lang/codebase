@@ -1,0 +1,61 @@
+pkg_v1.Package(
+    name: "hirsel.ai/codebase_definitions",
+    version: "0.1.0",
+    min_hirsel: "0.7.0",
+    charge: ChargeV1,
+    sources: [
+        ("index.hirsel", "definitions"),
+        ("query.hirsel", "definitions"),
+        ("edit.hirsel", "definitions"),
+        ("analysis.hirsel", "definitions"),
+        ("store.hirsel", "definitions"),
+    ],
+    dependencies: [
+        (
+            "codebase",
+            Path(
+                package: "hirsel.ai/codebase",
+                major: 0,
+                path: "../core",
+                authority: [Dir, Clock, Tasks],
+            ),
+        ),
+        ("source", Toolchain(package: "source", major: 1, authority: [])),
+        ("workspace_analysis", Toolchain(package: "workspace_analysis", major: 1, authority: [])),
+        (
+            "regex",
+            Published(
+                package: "hirsel.ai/regex",
+                major: 2,
+                root: "sha256:e2dde86601d91997de941d44a8eb22c10001cb0c6329f90c7583ad08663bffcb",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/regex",
+                    rev: "8ff0c3131c183354cd58c97cc05a70ba3ac11a7e",
+                ),
+                authority: [],
+            ),
+        ),
+        (
+            "source_tree",
+            Published(
+                package: "hirsel.ai/source_tree",
+                major: 1,
+                root: "sha256:6b2594ab4ce75ec0a714cade8b3a76e97c3354197051f74931992c306831e9be",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/git",
+                    rev: "76d040208792bfe2336a5cd05fd3270ba7dc0472",
+                    dir: Some("source_tree"),
+                ),
+                authority: [],
+            ),
+        ),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+    ],
+    tests: Some(Tests(
+        sources: [("laws.hirsel", "definitions")],
+        grants: [Clock, Random],
+        runs: [],
+        root_limit: Some(2147483648),
+    )),
+)

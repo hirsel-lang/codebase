@@ -1,0 +1,147 @@
+pub type Request {
+    address: String,
+    range: Option[(u64, u64)],
+}
+
+pub type Hit: key {
+    version: Version,
+    start: u64,
+    end: u64,
+}
+
+pub type Search = Name(String) | Exact(Bytes) | Pattern(String)
+
+fn version(p: Part) -> Version {
+    Version(address: clone(p.address), digest: p.digest)
+}
+
+fn resolve(book: Index, name: String) -> Result[Part, Failure] {
+    let Some(rows) = map.get(book.lookup, name) else {
+        return Error(Missing(clone(name)))
+    }
+    if list.len(rows) == 1 {
+        let (i, j) = rows[0]
+        return Ok(clone(book.units[i].parts[j]))
+    }
+    let mut choices: List[String] = []
+    for (i, j) in rows {
+        list.push(mut choices, clone(book.units[i].parts[j].address))
+    }
+    Error(Ambiguous(take choices))
+}
+
+fn contents(book: Index, p: Part) -> View[Bytes] in book {
+    list.slice(book.units[p.file].entry.data, p.start, p.end)
+}
+
+fn full(book: Index, p: Part) -> Reading {
+    Reading(version: version(p), data: clone(contents(book, p)), size: p.end - p.start)
+}
+
+pub fn read(book: Index, requests: List[Request]) -> Result[List[Reading], Failure] {
+    let mut out: List[Reading] = []
+    for request in requests {
+        let p = resolve(book, request.address)?
+        let size = p.end - p.start
+        let (start, end) = option.unwrap_or(request.range, (0u64, size))
+        if start > end || end > size {
+            return Error(Invalid("range outside \(p.address)"))
+        }
+        list.push(
+            mut out,
+            Reading(
+                version: version(p),
+                data: clone(list.slice(contents(book, p), start, end)),
+                size,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+pub fn get(book: Index, name: String) -> Result[Reading, Failure] {
+    Ok(full(book, resolve(book, name)?))
+}
+
+pub fn pieces(book: Index, entry: String) -> Result[List[Version], Failure] {
+    let Some(file) = map.get(book.files, entry) else {
+        return Error(Missing(clone(entry)))
+    }
+    let u = view book.units[file]
+    let mut out: List[Version] = []
+    for i in 1u64 .. list.len(u.parts) {
+        list.push(mut out, version(u.parts[i]))
+    }
+    if list.is_empty(out) {
+        list.push(mut out, version(u.parts[0]))
+    }
+    Ok(take out)
+}
+
+pub fn problems(book: Index) -> List[Problem] {
+    let mut out: List[Problem] = []
+    for u in book.units {
+        if let Some(issue) = view u.problem {
+            list.push(mut out, clone(issue))
+        }
+    }
+    take out
+}
+
+fn owner(u: Unit, start: u64, end: u64) -> View[Part] in u {
+    let mut lo = 1u64
+    let mut hi = list.len(u.parts)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if u.parts[mid].end <= start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < list.len(u.parts) && u.parts[lo].start <= start && end <= u.parts[lo].end {
+        return view u.parts[lo]
+    }
+    view u.parts[0]
+}
+
+fn hit(u: Unit, start: u64, end: u64) -> Hit {
+    let p = owner(u, start, end)
+    Hit(version: version(p), start: start - p.start, end: end - p.start)
+}
+
+pub fn find(book: Index, search: Search) -> Result[List[Hit], Failure] {
+    let mut hits: List[Hit] = []
+    match search {
+        Name(name) => {
+            let p = resolve(book, name)?
+            list.push(mut hits, Hit(version: version(p), start: 0, end: p.end - p.start))
+        },
+        Exact(needle) => {
+            if list.is_empty(needle) {
+                return Error(Invalid("empty search"))
+            }
+            for u in book.units {
+                let mut at = 0u64
+                while let Some(start) = std.list.find_bytes(u.entry.data, at, needle) {
+                    at = start + list.len(needle)
+                    list.push(mut hits, hit(u, start, at))
+                }
+            }
+        },
+        Pattern(pattern) => {
+            let re = regex.new(pattern) ?=> |_| Invalid("invalid pattern")
+            let mut cache = regex.cache(re)
+            for u in book.units {
+                let Some(text) = string.view_utf8(u.entry.data) else {
+                    continue
+                }
+                let mut cursor = regex.cursor(0)
+                while let Some(m) = regex.next(re, mut cache, text, mut cursor) {
+                    list.push(mut hits, hit(u, m.start, m.end))
+                }
+            }
+        },
+    }
+    Ok(take hits)
+}

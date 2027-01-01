@@ -1,0 +1,479 @@
+pub opaque type Project {
+    evidence: Option[Evidence],
+    book: Index,
+    ws: workspace_analysis.workspace.Workspace,
+}
+
+pub type References {
+    owners: List[Version],
+    hits: List[Hit],
+    incomplete: List[String],
+}
+
+pub type Permissions: key {
+    takes: String,
+    returns: String,
+    wasm: String,
+    kinds: String,
+    operations: String,
+    provided: String,
+}
+
+pub type PermissionChange {
+    symbol: String,
+    before: Option[Permissions],
+    after: Option[Permissions],
+}
+
+pub type Report {
+    versions: List[Version],
+    removed: List[String],
+    renames: List[(String, String)],
+    errors: List[workspace_analysis.workspace.DiagnosticRow],
+    callers: List[Version],
+    tests: List[Version],
+    permissions: List[PermissionChange],
+    incomplete: List[String],
+}
+
+fn data_at(book: Index, name: String) -> Option[Bytes] {
+    Some(clone(book.units[map.get(book.files, name)?].entry.data))
+}
+
+fn member_of(book: Index, entry: String) -> String {
+    let mut longest = ""
+    for dir in book.directories {
+        if string.byte_len(dir) > string.byte_len(longest)
+            && string.starts_with(entry, prefix(dir)) {
+            longest = clone(dir)
+        }
+    }
+    take longest
+}
+
+fn snapshot(book: Index) -> workspace_analysis.workspace.WorkspaceSnapshot {
+    let mut members: List[workspace_analysis.workspace.WorkspaceMember] = []
+    let single = book.directories == [workspace_analysis.workspace.ROOT_MEMBER]
+    for dir in book.directories {
+        let mut files: List[workspace_analysis.workspace.WorkspaceFile] = []
+        let base = prefix(dir)
+        for u in book.units {
+            let Some(path) = std.string.strip_prefix(u.entry.name, base) else {
+                continue
+            }
+            if u.entry.kind != Link && member_of(book, u.entry.name) == dir {
+                list.push(
+                    mut files,
+                    workspace_analysis.workspace.WorkspaceFile(
+                        path: clone(path),
+                        content: clone(u.entry.data),
+                    ),
+                )
+            }
+        }
+        list.push(
+            mut members,
+            workspace_analysis.workspace.WorkspaceMember(directory: clone(dir), files: take files),
+        )
+    }
+    workspace_analysis.workspace.WorkspaceSnapshot(
+        members: take members,
+        root_manifest: if single {
+            None
+        } else {
+            data_at(book, "hirsel.hdata")
+        },
+        root_lock: data_at(book, "hirsel.lock"),
+        root_test_lock: data_at(book, "hirsel.test.lock"),
+        include_tests: true,
+    )
+}
+
+pub fn open(take book: Index, take compiler: workspace_analysis.workspace.Workspace) -> Project {
+    let mut ws = take compiler
+    workspace_analysis.workspace.open(mut ws, snapshot(book))
+    Project(evidence: None, book: take book, ws: take ws)
+}
+
+pub fn names(project: Project) -> View[Index] in project {
+    view project.book
+}
+
+fn file_at(book: Index, path: String) -> Option[u64] {
+    let name = if book.directories == [workspace_analysis.workspace.ROOT_MEMBER] {
+        match std.string.strip_prefix(path, "__root__/") {
+            Some(s) => clone(s),
+            None => clone(path)
+        }
+    } else {
+        clone(path)
+    }
+    Some(clone(map.get(book.files, name)?))
+}
+
+fn note(mut reasons: List[String], take reason: String) {
+    if !list.contains(reasons, reason) {
+        list.push(mut reasons, take reason)
+    }
+}
+
+fn gaps(project: Project) -> List[String] {
+    let mut reasons: List[String] = []
+    let d = workspace_analysis.workspace.diagnostics(project.ws)
+    for m in d.members {
+        match m.coverage {
+            CoverageComplete => (),
+            CoveragePartial(why)
+                | CoverageStaleLock(why)
+                | CoverageMissingLock(why)
+                | CoverageUnavailable(why) => {
+                note(mut reasons, "\(m.directory): \(why)")
+            },
+        }
+    }
+    if list.is_empty(d.members) {
+        note(mut reasons, "no members checked")
+    }
+    for u in project.book.units {
+        if !u.listed && !string.is_empty(u.module) {
+            note(mut reasons, "outside checked sources: \(u.entry.name)")
+        }
+        if let Some(issue) = view u.problem {
+            note(mut reasons, "\(issue.entry): \(issue.message)")
+        }
+    }
+    take reasons
+}
+
+fn sites(
+    project: Project,
+    p: Part,
+    declaration: bool,
+) -> workspace_analysis.workspace.ReferencesResult {
+    workspace_analysis.workspace.references_at(
+        project.ws,
+        project.book.units[p.file].entry.name,
+        p.name_at,
+        declaration,
+    )
+}
+
+pub fn uses(project: Project, address: String) -> Result[References, Failure] {
+    let p = resolve(project.book, address)?
+    if p.kind == Gap || p.kind == Whole {
+        return Error(Invalid("expected a definition"))
+    }
+    let refs = sites(project, p, false)
+    let mut incomplete = gaps(project)
+    if refs.resolution != Resolved {
+        note(mut incomplete, "unresolved definition \(address)")
+    }
+    if p.kind == TypeName {
+        note(mut incomplete, "type annotations are absent from compiler references")
+    }
+    let mut hits: List[Hit] = []
+    for site in refs.sites {
+        let Some(file) = file_at(project.book, site.path) else {
+            note(mut incomplete, "unmapped reference \(site.path)")
+            continue
+        }
+        list.push(mut hits, hit(project.book.units[file], site.selection_start, site.selection_end))
+    }
+    let mut owners: List[Version] = []
+    for h in hits {
+        if !list.contains(owners, h.version) {
+            list.push(mut owners, clone(h.version))
+        }
+    }
+    if p.kind == TypeName {
+        let facts = evidence(project)
+        if let Some(incoming) = map.get(facts.reverse, p.address) {
+            for caller in incoming {
+                let key = version(resolve(project.book, caller)?)
+                if !list.contains(owners, key) {
+                    list.push(mut owners, take key)
+                }
+            }
+        }
+    }
+    Ok(References(owners: take owners, hits: take hits, incomplete: take incomplete))
+}
+
+fn cards(project: Project, mut reasons: List[String]) -> Map[String, Permissions] {
+    let mut out: Map[String, Permissions] = map.new()
+    for dir in project.book.directories {
+        match workspace_analysis.workspace.member_authority_card(project.ws, dir) {
+            Error(why) => {
+                note(mut reasons, "\(dir): \(why)")
+            },
+            Ok(card) => {
+                if card.unresolved {
+                    note(mut reasons, "unresolved permissions in \(dir)")
+                }
+                for c in card.exports {
+                    let name = option.unwrap_or(
+                        workspace_analysis.workspace.parse_json_opt_string(c.name),
+                        clone(c.name),
+                    )
+                    map.insert(
+                        mut out, "\(dir)/\(name)",
+                        Permissions(
+                            takes: clone(c.takes),
+                            returns: clone(c.returns),
+                            wasm: clone(c.wasm),
+                            kinds: clone(c.kinds),
+                            operations: clone(c.operations),
+                            provided: clone(c.provided),
+                        ),
+                    )
+                }
+            },
+        }
+    }
+    take out
+}
+
+fn permissions(
+    a: Map[String, Permissions],
+    b: Map[String, Permissions],
+    reasons: List[String],
+) -> List[PermissionChange] {
+    let mut changes: List[PermissionChange] = []
+    for (name, old) in a {
+        if let Some(next) = map.get(b, name) {
+            if old != next {
+                list.push(
+                    mut changes,
+                    PermissionChange(
+                        symbol: clone(name),
+                        before: Some(clone(old)),
+                        after: Some(clone(next)),
+                    ),
+                )
+            }
+        } else if list.is_empty(reasons) {
+            list.push(
+                mut changes,
+                PermissionChange(symbol: clone(name), before: Some(clone(old)), after: None),
+            )
+        }
+    }
+    if list.is_empty(reasons) {
+        for (name, next) in b {
+            if !map.contains(a, name) {
+                list.push(
+                    mut changes,
+                    PermissionChange(symbol: clone(name), before: None, after: Some(clone(next))),
+                )
+            }
+        }
+    }
+    take changes
+}
+
+type Evidence {
+    reverse: Map[String, List[String]],
+    permissions: Map[String, Permissions],
+    incomplete: List[String],
+}
+
+fn evidence(project: Project) -> Evidence {
+    if let Some(saved) = view project.evidence {
+        return clone(saved)
+    }
+    let mut incomplete = gaps(project)
+    let permissions = cards(project, mut incomplete)
+    let graph = workspace_analysis.workspace.build_unused_graph(project.ws)
+    let mut local: Map[String, String] = map.new()
+    let mut reverse: Map[String, List[String]] = map.new()
+    for d in graph.decls {
+        if d.external || option.is_some(view d.parent_id) {
+            continue
+        }
+        let mut name = "\(d.module_path).\(d.name)"
+        if project.book.directories != [workspace_analysis.workspace.ROOT_MEMBER] {
+            let Some((package, _)) = string.split_once(d.package_id, "@") else {
+                continue
+            }
+            name = "\(std.path.name(package))/\(name)"
+        }
+        let Ok(p) = resolve(project.book, name) else {
+            continue
+        }
+        map.insert(mut local, clone(d.id), clone(p.address))
+        map.insert(mut reverse, clone(p.address), [])
+    }
+    for d in graph.decls {
+        if let Some(parent) = view d.parent_id {
+            if let Some(address) = map.get(local, parent) {
+                let owner = clone(address)
+                map.insert(mut local, clone(d.id), take owner)
+            }
+        }
+    }
+    for edge in graph.edges {
+        let Some(from) = map.get(local, edge.from) else {
+            continue
+        }
+        let Some(to) = map.get(local, edge.to) else {
+            continue
+        }
+        if from == to {
+            continue
+        }
+        let mut incoming = option.unwrap_or(map.remove(mut reverse, to), [])
+        if !list.contains(incoming, from) {
+            list.push(mut incoming, clone(from))
+        }
+        map.insert(mut reverse, clone(to), take incoming)
+    }
+    Evidence(reverse: take reverse, permissions: take permissions, incomplete: take incomplete)
+}
+
+fn reach(book: Index, facts: Evidence, changed: List[Version], mut report: Report) {
+    let mut visited: Map[String, bool] = map.new()
+    let mut queue: List[String] = []
+    for v in changed {
+        let Ok(p) = resolve(book, v.address) else {
+            continue
+        }
+        if p.kind == Whole || p.kind == Gap {
+            continue
+        }
+        if p.test && !list.contains(report.tests, v) {
+            list.push(mut report.tests, clone(v))
+        }
+        if !map.contains(facts.reverse, p.address) {
+            note(mut report.incomplete, "unresolved callers of \(p.address)")
+        }
+        list.push(mut queue, clone(p.address))
+    }
+    while let Some(take address) = list.pop(mut queue) {
+        if map.contains(visited, address) {
+            continue
+        }
+        map.insert(mut visited, clone(address), true)
+        let Some(incoming) = map.get(facts.reverse, address) else {
+            continue
+        }
+        for caller in incoming {
+            let Ok(p) = resolve(book, caller) else {
+                continue
+            }
+            let key = version(p)
+            if !list.contains(report.callers, key) {
+                list.push(mut report.callers, clone(key))
+            }
+            if p.test && !list.contains(report.tests, key) {
+                list.push(mut report.tests, take key)
+            }
+            list.push(mut queue, clone(caller))
+        }
+    }
+}
+
+type Issue: key {
+    path: String,
+    owner: String,
+    rule: String,
+    message: String,
+    declared: Option[String],
+    required: Option[String],
+}
+
+fn identity(project: Project, row: workspace_analysis.workspace.DiagnosticRow) -> Issue {
+    let mut address = clone(row.at.file)
+    if let Some(at) = view row.primary {
+        if let Some(file) = file_at(project.book, at.path) {
+            address = clone(owner(project.book.units[file], at.start, at.end).address)
+        }
+    }
+    Issue(
+        path: clone(row.at.file),
+        owner: take address,
+        rule: clone(row.rule),
+        message: clone(row.message),
+        declared: clone(row.declared),
+        required: clone(row.required),
+    )
+}
+
+fn introduced(before: Project, after: Project) -> List[workspace_analysis.workspace.DiagnosticRow] {
+    let mut prior: Map[Issue, u64] = map.new()
+    let old = workspace_analysis.workspace.diagnostics(before.ws)
+    for m in old.members {
+        for row in m.rows {
+            let key = identity(before, row)
+            let n = std.map.get_or(prior, key, 0u64)
+            map.insert(mut prior, take key, n + 1)
+        }
+    }
+    let mut out: List[workspace_analysis.workspace.DiagnosticRow] = []
+    let next = workspace_analysis.workspace.diagnostics(after.ws)
+    for m in next.members {
+        for row in m.rows {
+            let key = identity(after, row)
+            let n = std.map.get_or(prior, key, 0u64)
+            if n > 0 {
+                map.insert(mut prior, take key, n - 1)
+            } else {
+                list.push(mut out, clone(row))
+            }
+        }
+    }
+    take out
+}
+
+fn versions(book: Index) -> Map[String, codebase.Digest] {
+    let mut out: Map[String, codebase.Digest] = map.new()
+    for u in book.units {
+        for p in u.parts {
+            map.insert(mut out, clone(p.address), p.digest)
+        }
+    }
+    take out
+}
+
+fn report(before: Project, mut after: Project, take renames: List[(String, String)]) -> Report {
+    let prior = evidence(before)
+    let current = evidence(after)
+    let mut incomplete = clone(prior.incomplete)
+    for why in current.incomplete {
+        note(mut incomplete, clone(why))
+    }
+    let changes = permissions(prior.permissions, current.permissions, incomplete)
+    let mut out = Report(
+        versions: [],
+        removed: [],
+        renames: take renames,
+        errors: introduced(before, after),
+        callers: [],
+        tests: [],
+        permissions: take changes,
+        incomplete: take incomplete,
+    )
+    let old = versions(before.book)
+    let next = versions(after.book)
+    let mut previous: List[Version] = []
+    for (address, digest) in old {
+        if let Some(other) = map.get(next, address) {
+            if other == digest {
+                continue
+            }
+        } else {
+            list.push(mut out.removed, clone(address))
+        }
+        list.push(mut previous, Version(address: clone(address), digest: digest))
+    }
+    for (address, digest) in next {
+        if let Some(other) = map.get(old, address) && other == digest {
+            continue
+        }
+        list.push(mut out.versions, Version(address: clone(address), digest: digest))
+    }
+    reach(before.book, prior, previous, mut out)
+    let updated = clone(out.versions)
+    reach(after.book, current, updated, mut out)
+    after.evidence = Some(take current)
+    take out
+}
