@@ -1,0 +1,245 @@
+/// Only rename asks for a workspace. The caller supplies compiler inputs and
+/// resolves the given snapshot, including tests, using the same toolchain.
+pub type Resolver {
+    workspace: own fn(
+        workspace_analysis.workspace.WorkspaceSnapshot,
+    ) -> workspace_analysis.workspace.Workspace nowait,
+}
+
+fn data_at(book: Index, name: String) -> Option[Bytes] {
+    Some(clone(book.units[map.get(book.files, name)?].entry.data))
+}
+
+fn member_of(book: Index, entry: String) -> String {
+    let mut longest = ""
+    for dir in book.directories {
+        if string.byte_len(dir) > string.byte_len(longest)
+            && string.starts_with(entry, prefix(dir)) {
+            longest = clone(dir)
+        }
+    }
+    take longest
+}
+
+fn snapshot(book: Index) -> workspace_analysis.workspace.WorkspaceSnapshot {
+    let mut members: List[workspace_analysis.workspace.WorkspaceMember] = []
+    let single = book.directories == [workspace_analysis.workspace.ROOT_MEMBER]
+    for dir in book.directories {
+        let mut files: List[workspace_analysis.workspace.WorkspaceFile] = []
+        let base = prefix(dir)
+        for u in book.units {
+            let Some(path) = std.string.strip_prefix(u.entry.name, base) else {
+                continue
+            }
+            if u.entry.kind != Link && member_of(book, u.entry.name) == dir {
+                list.push(
+                    mut files,
+                    workspace_analysis.workspace.WorkspaceFile(
+                        path: clone(path),
+                        content: clone(u.entry.data),
+                    ),
+                )
+            }
+        }
+        list.push(
+            mut members,
+            workspace_analysis.workspace.WorkspaceMember(directory: clone(dir), files: take files),
+        )
+    }
+    workspace_analysis.workspace.WorkspaceSnapshot(
+        members: take members,
+        root_manifest: if single {
+            None
+        } else {
+            data_at(book, "hirsel.hdata")
+        },
+        root_lock: data_at(book, "hirsel.lock"),
+        root_test_lock: data_at(book, "hirsel.test.lock"),
+        include_tests: true,
+    )
+}
+
+fn file_at(book: Index, path: String) -> Option[u64] {
+    let name = if book.directories == [workspace_analysis.workspace.ROOT_MEMBER] {
+        match std.string.strip_prefix(path, "__root__/") {
+            Some(s) => clone(s),
+            None => clone(path)
+        }
+    } else {
+        clone(path)
+    }
+    Some(clone(map.get(book.files, name)?))
+}
+
+fn sites(
+    book: Index,
+    p: Part,
+    resolver: Resolver,
+) -> Result[List[workspace_analysis.workspace.Site], Failure] {
+    for u in book.units {
+        if !u.listed && !string.is_empty(u.module) {
+            return Error(Invalid("outside checked sources: \(u.entry.name)"))
+        }
+        if let Some(issue) = view u.problem {
+            return Error(Syntax(clone(issue)))
+        }
+    }
+    let input = snapshot(book)
+    let ws = resolver.workspace(input)
+    if workspace_analysis.workspace.files(ws) != input {
+        return Error(Invalid("rename workspace is for a different edition"))
+    }
+    let d = workspace_analysis.workspace.diagnostics(ws)
+    if list.len(d.members) != list.len(input.members) {
+        return Error(Invalid("incomplete rename workspace"))
+    }
+    for m in d.members {
+        if m.coverage != CoverageComplete {
+            return Error(Invalid("incomplete rename references in \(m.directory)"))
+        }
+    }
+    let refs = workspace_analysis.workspace.references_at(
+        ws,
+        book.units[p.file].entry.name,
+        p.name_at,
+        true,
+    )
+    if refs.resolution != Resolved {
+        return Error(Invalid("unresolved rename target"))
+    }
+    Ok(clone(refs.sites))
+}
+
+fn spelling(
+    book: Index,
+    p: Part,
+    file: u64,
+    site: workspace_analysis.workspace.Site,
+    name: String,
+) -> Result[Bytes, Failure] {
+    let u = view book.units[file]
+    let plain = clone(string.as_bytes(name))
+    if site.declaration || u.module != book.units[p.file].module {
+        return Ok(take plain)
+    }
+    let caller = owner(u, site.selection_start, site.selection_end)
+    let text = contents(book, caller)
+    let tokens = source.lex.scan_source(text, source.lex.MAX_SOURCE)
+        ?=> |_| Invalid("cannot inspect caller")
+    let mut previous = source.lex.EOF
+    let mut collision = false
+    for t in tokens {
+        let kind = source.lex.kind_of(t)
+        if kind == source.lex.COMMENT || kind == source.lex.DOC {
+            continue
+        }
+        let span = source.lex.span_of(t)
+        if caller.start + int.widen(span.start) == site.selection_start
+            && previous == source.lex.DOT {
+            return Ok(take plain)
+        }
+        if kind == source.lex.IDENT && source.lex.spelled(text, span, name) {
+            collision = true
+        }
+        previous = kind
+    }
+    if !collision {
+        return Ok(take plain)
+    }
+    let mut path = ""
+    if book.directories == [workspace_analysis.workspace.ROOT_MEMBER] {
+        std.string.push_replaced(mut path, u.module, "/", ".")
+    } else {
+        let Some((_, rest)) = string.split_once(u.module, "/") else {
+            return Error(Invalid("unknown module"))
+        }
+        std.string.push_replaced(mut path, rest, "/", ".")
+    }
+    Ok(string.into_bytes("\(path).\(name)"))
+}
+
+fn rename(
+    mut batch: Batch,
+    book: Index,
+    p: Part,
+    name: String,
+    resolver: Resolver,
+) -> Result[(), Failure] {
+    if p.kind != Function && p.kind != Constant {
+        return Error(Invalid("compiler references cover value names only"))
+    }
+    let refs = sites(book, p, resolver)?
+    let id = list.len(batch.renames)
+    let mut declared = false
+    for s in refs {
+        let Some(file) = file_at(book, s.path) else {
+            return Error(Invalid("unmapped reference"))
+        }
+        let data = view book.units[file].entry.data
+        if s.selection_start >= s.selection_end
+            || s.selection_end > list.len(data)
+            || list.slice(data, s.selection_start, s.selection_end) != string.as_bytes(p.short) {
+            return Error(Invalid("compiler reference does not select the original name"))
+        }
+        if s.declaration {
+            if declared || file != p.file || s.selection_start != p.name_at {
+                return Error(Invalid("ambiguous rename declaration"))
+            }
+            declared = true
+        }
+        list.push(
+            mut batch.patches,
+            Patch(
+                file,
+                start: s.selection_start,
+                end: s.selection_end,
+                data: spelling(book, p, file, s, name)?,
+                rename: Some((id, s.declaration)),
+            ),
+        )
+    }
+    if !declared {
+        return Error(Invalid("missing rename declaration"))
+    }
+    list.push(
+        mut batch.renames,
+        RenamePlan(from: clone(p.address), name: clone(name), positions: []),
+    )
+    Ok(())
+}
+
+fn verify_rename(book: Index, plan: RenamePlan, resolver: Resolver) -> Result[String, Failure] {
+    for pos in plan.positions {
+        if !pos.declaration {
+            continue
+        }
+        let Some(file) = file_at(book, pos.entry) else {
+            return Error(Missing(clone(pos.entry)))
+        }
+        let p = owner(book.units[file], pos.offset, pos.offset + string.byte_len(plan.name))
+        if p.short != plan.name || p.name_at != pos.offset {
+            return Error(Invalid("invalid new name"))
+        }
+        let refs = sites(book, p, resolver)?
+        if list.len(refs) != list.len(plan.positions) {
+            return Error(Invalid("rename changes binding"))
+        }
+        for s in refs {
+            let Some(i) = file_at(book, s.path) else {
+                return Error(Invalid("unmapped rename site"))
+            }
+            if !list.contains(
+                plan.positions,
+                Position(
+                    entry: clone(book.units[i].entry.name),
+                    offset: s.selection_start,
+                    declaration: s.declaration,
+                ),
+            ) {
+                return Error(Invalid("rename captures another binding"))
+            }
+        }
+        return Ok(clone(p.address))
+    }
+    Error(Invalid("lost rename declaration"))
+}

@@ -14,8 +14,16 @@ fn fixture(data: Bytes) -> List[Entry] {
     ]
 }
 
-fn project_with(data: Bytes) -> Project {
-    open(result.unwrap(index(fixture(data))), workspace_analysis.workspace.new())
+fn project_with(data: Bytes) -> Index {
+    result.unwrap(index(fixture(data)))
+}
+
+fn workspace(
+    input: workspace_analysis.workspace.WorkspaceSnapshot,
+) -> workspace_analysis.workspace.Workspace {
+    let mut ws = workspace_analysis.workspace.new()
+    workspace_analysis.workspace.open(mut ws, clone(input))
+    take ws
 }
 
 fn program() -> Bytes {
@@ -52,12 +60,12 @@ fn exact_ranges_and_repair() -> Result[(), Failure] {
             && page[1].data == [255, 0],
     )
     let broken = project_with(b"// lost\nfn caller( { \"lost\" }")
-    let bad = get(names(broken), "odd.hirsel")?
-    let matches = find(names(broken), Pattern("l.st"))?
-    assert(matches == find(names(broken), Exact(b"lost"))?)
+    let bad = get(broken, "odd.hirsel")?
+    let matches = find(broken, Pattern("l.st"))?
+    assert(matches == find(broken, Exact(b"lost"))?)
     assert(matches[0].version == bad.version && matches[0].start == 3 && matches[1].start == 22)
     let (fixed, _) = preview(broken, [Set(clone(bad.version), program())])?
-    let leaf = get(names(fixed), "book.leaf")?
+    let leaf = get(fixed, "book.leaf")?
     assert(leaf.data == b"// leaf\npub fn leaf() -> u64 { 1 }")
     let Error(Syntax(why)) = preview(fixed, [Replace(clone(leaf.version), b"1", b"(")]) else {
         fail("accepted malformed body")
@@ -67,50 +75,41 @@ fn exact_ranges_and_repair() -> Result[(), Failure] {
 }
 
 @test
-fn resolved_rename_and_impact() -> Result[(), Failure] {
+fn resolved_rename_avoids_capture() -> Result[(), Failure] {
     let project = project_with(program())
-    let leaf = get(names(project), "leaf")?
-    let refs = uses(project, "leaf")?
-    assert(list.is_empty(refs.incomplete))
-    assert(refs.hits[0].version == get(names(project), "caller")?.version)
-    let (next, answer) = preview(project, [Rename(clone(leaf.version), "value")])?
-    assert(list.is_empty(answer.errors) && list.is_empty(answer.incomplete))
-    assert(get(names(next), "caller")?.data == b"fn caller() -> u64 { value() }")
-    assert(get(names(next), "value")?.data == b"// leaf\npub fn value() -> u64 { 1 }")
-    assert(list.contains(answer.tests, get(names(next), "check_call")?.version))
+    let leaf = get(project, "leaf")?
+    let (
+        next,
+        answer,
+    ) = preview(project, [Rename(clone(leaf.version), "value", Resolver(workspace: workspace))])?
+    assert(answer.renames == [("book.leaf", "book.value")])
+    assert(get(next, "caller")?.data == b"fn caller() -> u64 { value() }")
+    assert(get(next, "value")?.data == b"// leaf\npub fn value() -> u64 { 1 }")
     let capture = project_with(
         b"fn leaf() -> u64 { 1 }\nfn caller() -> u64 { let value = fn() -> u64 { 2 }\n leaf() }",
     )
-    let original = get(names(capture), "leaf")?
-    assert(list.is_empty(uses(capture, "leaf")?.incomplete))
-    let (safe, checked) = preview(capture, [Rename(clone(original.version), "value")])?
-    assert(list.is_empty(checked.incomplete) && list.is_empty(checked.errors))
+    let original = get(capture, "leaf")?
+    let (
+        safe,
+        _,
+    ) = preview(
+        capture,
+        [Rename(clone(original.version), "value", Resolver(workspace: workspace))],
+    )?
     assert(
-        get(names(safe), "caller")?.data
+        get(safe, "caller")?.data
             == b"fn caller() -> u64 { let value = fn() -> u64 { 2 }\n book.value() }",
     )
     Ok(())
 }
 
 @test
-fn new_diagnostics_match_independent_checks() -> Result[(), Failure] {
+fn unresolved_names_are_saved() -> Result[(), Failure] {
     let before = project_with(b"fn caller() -> u64 { missing() }\nfn old() -> u64 { 1 }\n")
-    let old = get(names(before), "old")?
+    let old = get(before, "old")?
     let (saved, reply) = preview(before, [Replace(clone(old.version), b"1", b"absent()")])?
-    assert(get(names(saved), "old")?.data == b"fn old() -> u64 { absent() }")
-    assert(!list.is_empty(reply.incomplete))
-    let independent = project_with(
-        b"fn caller() -> u64 { missing() }\nfn old() -> u64 { absent() }\n",
-    )
-    let a = workspace_analysis.workspace.diagnostics(before.ws)
-    let b = workspace_analysis.workspace.diagnostics(independent.ws)
-    let mut expected: List[workspace_analysis.workspace.DiagnosticRow] = []
-    for row in b.members[0].rows {
-        if !list.contains(a.members[0].rows, row) {
-            list.push(mut expected, clone(row))
-        }
-    }
-    assert(!list.is_empty(expected) && expected == reply.errors)
+    assert(get(saved, "old")?.data == b"fn old() -> u64 { absent() }")
+    assert(list.contains(reply.versions, get(saved, "old")?.version))
     Ok(())
 }
 
@@ -124,9 +123,8 @@ fn locality(sequence: List[u64]) -> Result[(), String] {
     for n in sequence {
         let v = result.unwrap(get(book, "middle")).version
         let text = string.into_bytes("fn middle() -> u64 { \(n) }")
-        let p = Project(evidence: None, book: take book, ws: workspace_analysis.workspace.new())
-        let mut batch = result.unwrap(collect(p, [Set(clone(v), clone(text))]))
-        book = result.unwrap(apply(p.book, mut batch))
+        let (take updated, _) = result.unwrap(preview(book, [Set(clone(v), clone(text))]))
+        book = take updated
         let mut expected = clone(prefix)
         list.append(mut expected, text)
         list.append(mut expected, suffix)
@@ -177,16 +175,16 @@ fn writers_share_a_module_without_losing_edits(c: Clock, r: Random) -> Result[()
         },
     )
         ?=> Storage
-    let mut a = draft(db, schema, "p", "work", workspace_analysis.workspace.new())?
+    let mut a = draft(db, schema, "p", "work")?
     let mut initial: List[Edit] = []
     for e in fixture(program()) {
         list.push(mut initial, Create(clone(e.name), clone(e.data)))
     }
     let _ = edit(mut db, schema, mut a, initial, "a", "import")?
-    let mut b = draft(db, schema, "p", "work", workspace_analysis.workspace.new())?
-    let first = get(names(current(a)), "leaf")?
-    let second = get(names(current(b)), "caller")?
-    let note = get(names(current(b)), "note")?
+    let mut b = draft(db, schema, "p", "work")?
+    let first = get(current(a), "leaf")?
+    let second = get(current(b), "caller")?
+    let note = get(current(b), "note")?
     let _ = edit(mut db, schema, mut a, [Replace(clone(first.version), b"1", b"2")], "a", "first")?
     let _ = edit(
         mut db,
@@ -209,12 +207,19 @@ fn writers_share_a_module_without_losing_edits(c: Clock, r: Random) -> Result[()
         fail("lost a write")
     }
     assert(now.data == b"fn caller() -> u64 { leaf() + 1 }")
-    let reopened = draft(db, schema, "p", "work", workspace_analysis.workspace.new())?
+    let reopened = draft(db, schema, "p", "work")?
     assert(tip(reopened) == tip(b))
-    assert(get(names(current(reopened)), "note")? == note)
-    let saved = get(names(current(reopened)), "leaf")?
+    assert(get(current(reopened), "note")? == note)
+    let saved = get(current(reopened), "leaf")?
     assert(saved.data == b"// leaf\npub fn leaf() -> u64 { 2 }")
-    let _ = edit(mut db, schema, mut b, [Rename(clone(saved.version), "count")], "b", "renamed")?
+    let _ = edit(
+        mut db,
+        schema,
+        mut b,
+        [Rename(clone(saved.version), "count", Resolver(workspace: workspace))],
+        "b",
+        "renamed",
+    )?
     let id = tip(b).edition
     let history = codebase.look(
         db,
@@ -241,13 +246,13 @@ fn structural_batch_and_entry_collision() -> Result[(), Failure] {
         list.append(mut joined, get(book, v.address)?.data)
     }
     assert(joined == source_bytes)
-    let project = open(take book, workspace_analysis.workspace.new())
-    let a = get(names(project), "send")?
-    let b = get(names(project), "anchor")?
-    let c = get(names(project), "last")?
+    let project = take book
+    let a = get(project, "send")?
+    let b = get(project, "anchor")?
+    let c = get(project, "last")?
     let (
         next,
-        answer,
+        _,
     ) = preview(
         project,
         [
@@ -256,47 +261,11 @@ fn structural_batch_and_entry_collision() -> Result[(), Failure] {
             Delete(clone(c.version)),
         ],
     )?
-    assert(!list.is_empty(answer.incomplete))
     assert(
-        get(names(next), "b.hirsel")?.data
-            == b"// carry\nfn send() {}\nfn anchor() {}\nfn after() {}\n",
+        get(next, "b.hirsel")?.data == b"// carry\nfn send() {}\nfn anchor() {}\nfn after() {}\n",
     )
-    assert(get(names(next), "b.send")?.data == a.data)
-    assert(get(names(next), choices[0])?.data == b"fn hirsel() {}\n\n\n\n\n")
-    Ok(())
-}
-
-@test
-fn changes_to_exported_permissions() -> Result[(), Failure] {
-    let before = project_with(b"fn caller() -> u64 { 1 }\npub fn service() {}\n")
-    let v = get(names(before), "service")?
-    let (
-        _,
-        reply,
-    ) = preview(
-        before,
-        [Set(clone(v.version), b"pub fn service(c: Clock) { let _ = host.mono_ns(c) }")],
-    )?
-    assert(list.is_empty(reply.incomplete))
-    let changed = view reply.permissions[0]
-    let Some(was) = view changed.before else {
-        fail("missing previous permissions")
-    }
-    let Some(now) = view changed.after else {
-        fail("missing current permissions")
-    }
-    assert(was != now && string.contains(now.takes, "Clock"))
-    Ok(())
-}
-
-@test
-fn type_uses_name_the_owner_without_inventing_sites() -> Result[(), Failure] {
-    let project = project_with(
-        b"type R { x: u64 }\nfn same(r: R) -> R { r }\nfn caller() -> u64 { 1 }\n",
-    )
-    let refs = uses(project, "book.R")?
-    assert(list.contains(refs.owners, get(names(project), "same")?.version))
-    assert(!list.is_empty(refs.incomplete))
+    assert(get(next, "b.send")?.data == a.data)
+    assert(get(next, choices[0])?.data == b"fn hirsel() {}\n\n\n\n\n")
     Ok(())
 }
 
@@ -318,12 +287,17 @@ fn rename_reaches_other_members_and_preserves_similar_text() -> Result[(), Failu
             b"// seats\nfn show() -> u64 { let seats = \"seats\"\n cal.store.seats() + cal.store.seats() }",
         ),
     ])?
-    let project = open(take book, workspace_analysis.workspace.new())
-    let seats = get(names(project), "calendar/store.seats")?
-    let (next, answer) = preview(project, [Rename(clone(seats.version), "capacity")])?
-    let caller = get(names(next), "site/web.show")?
-    assert(list.is_empty(answer.incomplete))
-    assert(list.contains(answer.callers, caller.version))
+    let project = take book
+    let seats = get(project, "calendar/store.seats")?
+    let (
+        next,
+        answer,
+    ) = preview(
+        project,
+        [Rename(clone(seats.version), "capacity", Resolver(workspace: workspace))],
+    )?
+    let caller = get(next, "site/web.show")?
+    assert(list.contains(answer.versions, caller.version))
     assert(
         caller.data
             == b"// seats\nfn show() -> u64 { let seats = \"seats\"\n cal.store.capacity() + cal.store.capacity() }",

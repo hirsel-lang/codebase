@@ -1,10 +1,10 @@
 pub opaque type Draft {
     change: codebase.Change,
-    project: Project,
+    book: Index,
 }
 
-pub fn current(draft: Draft) -> View[Project] in draft {
-    view draft.project
+pub fn current(draft: Draft) -> View[Index] in draft {
+    view draft.book
 }
 
 pub fn tip(draft: Draft) -> codebase.Ref {
@@ -72,13 +72,12 @@ pub fn draft(
     schema: codebase.Schema,
     project: String,
     change: String,
-    take compiler: workspace_analysis.workspace.Workspace,
 ) -> Result[Draft, Failure] {
     let head = latest(db, schema, project, change)?
     let reader = store.reader(db) ?=> |why| Storage(Store(take why))
     let pin = codebase.pin_snapshot(take reader, store.snapshot(db), codebase.reads(schema))
     let book = load(pin, head.tip.root)?
-    Ok(Draft(change: take head, project: open(take book, take compiler)))
+    Ok(Draft(change: take head, book: take book))
 }
 
 const MARKER: String = "\n\nCodebase-Renames: "
@@ -115,20 +114,37 @@ type Writes {
     blobs: List[codebase.PreparedBlob],
 }
 
-fn writes(before: Index, after: Index) -> Result[Writes, Failure] {
-    let mut base: Map[String, source_tree.directory.Entry] = map.new()
-    for u in before.units {
-        map.insert(
-            mut base,
-            clone(u.entry.name),
-            Leaf(kind: u.entry.kind, id: u.parts[0].digest, size: list.len(u.entry.data)),
-        )
-    }
+fn leaf(u: Unit) -> source_tree.directory.Entry {
+    Leaf(kind: u.entry.kind, id: u.parts[0].digest, size: list.len(u.entry.data))
+}
+
+fn writes(before: Index, update: Update) -> Result[Writes, Failure] {
     let mut out = Writes(edits: [], blobs: [])
-    for u in after.units {
+    let units = match update {
+        Changed(rows) => view rows,
+        Rebuilt(after) => {
+            for u in before.units {
+                if !map.contains(after.files, u.entry.name) {
+                    list.push(
+                        mut out.edits,
+                        Write(
+                            path: clone(string.as_bytes(u.entry.name)),
+                            old: Some(leaf(u)),
+                            next: Remove,
+                        ),
+                    )
+                }
+            }
+            view after.units
+        },
+    }
+    for u in units {
         let e = view u.entry
-        let old = map.remove(mut base, e.name)
-        if old == Some(Leaf(kind: e.kind, id: u.parts[0].digest, size: list.len(e.data))) {
+        let old = match map.get(before.files, e.name) {
+            Some(i) => Some(leaf(before.units[i])),
+            None => None,
+        }
+        if old == Some(leaf(u)) {
             continue
         }
         let next: source_tree.tree.Next = if e.kind == Link {
@@ -139,12 +155,6 @@ fn writes(before: Index, after: Index) -> Result[Writes, Failure] {
             File(id: u.parts[0].digest, size: list.len(e.data), executable: e.kind == Executable)
         }
         list.push(mut out.edits, Write(path: clone(string.as_bytes(e.name)), old, next: take next))
-    }
-    for (name, old) in base {
-        list.push(
-            mut out.edits,
-            Write(path: clone(string.as_bytes(name)), old: Some(old), next: Remove),
-        )
     }
     Ok(take out)
 }
@@ -195,12 +205,12 @@ pub fn edit(
     loop {
         let head = latest(db, schema, state.change.project, state.change.name)?
         if head.tip != state.change.tip {
-            state = draft(db, schema, head.project, head.name, clone(state.project.ws))?
+            state = draft(db, schema, head.project, head.name)?
             continue
         }
-        let (take next, take reply) = preview(state.project, edits)?
-        let changes = writes(state.project.book, next.book)?
-        let log = recorded(message, reply.renames)?
+        let (take update, take renames) = prepare(state.book, edits)?
+        let changes = writes(state.book, update)?
+        let log = recorded(message, renames)?
         match save(mut db, schema, head, take changes, author, take log) {
             Error(take why) => {
                 if let StaleRef(..) = view why {
@@ -210,8 +220,7 @@ pub fn edit(
             },
             Ok(saved) => {
                 state.change.tip = saved
-                state.project = take next
-                return Ok(take reply)
+                return Ok(publish(mut state.book, take update, take renames))
             },
         }
     }

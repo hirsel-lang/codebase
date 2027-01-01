@@ -33,6 +33,7 @@ pub type Failure =
 type Kind: key = Whole | Gap | Function | Constant | TypeName
 
 type Part {
+    base: String,
     address: String,
     short: String,
     file: u64,
@@ -40,7 +41,6 @@ type Part {
     end: u64,
     name_at: u64,
     kind: Kind,
-    test: bool,
     digest: codebase.Digest,
 }
 
@@ -55,6 +55,7 @@ type Unit {
 pub opaque type Index {
     units: List[Unit],
     directories: List[String],
+    modules: Map[String, String],
     lookup: Map[String, List[(u64, u64)]],
     files: Map[String, u64],
 }
@@ -212,6 +213,7 @@ fn attached(data: Bytes, tokens: List[source.lex.Token], first: u64) -> u64 {
 
 fn part(e: Entry, file: u64, start: u64, end: u64, take address: String, kind: Kind) -> Part {
     Part(
+        base: clone(address),
         address: take address,
         short: "",
         file,
@@ -219,7 +221,6 @@ fn part(e: Entry, file: u64, start: u64, end: u64, take address: String, kind: K
         end,
         name_at: start,
         kind,
-        test: false,
         digest: std.sha256.hash(list.slice(e.data, start, end)),
     )
 }
@@ -236,23 +237,23 @@ fn split(e: Entry, file: u64, module: String) -> Result[List[Part], Problem] {
             list.push(mut starts, int.widen(t))
         }
     }
-    let mut names: Map[u32, (Kind, bool)] = map.new()
+    let mut names: Map[u32, Kind] = map.new()
     for f in doc.functions {
-        map.insert(mut names, f.name, (Function, f.test || f.sim))
+        map.insert(mut names, f.name, Function)
     }
     for c in doc.constants {
-        map.insert(mut names, c.name, (Constant, false))
+        map.insert(mut names, c.name, Constant)
     }
     for r in doc.records {
-        map.insert(mut names, r.name, (TypeName, false))
+        map.insert(mut names, r.name, TypeName)
     }
     for s in doc.sums {
-        map.insert(mut names, s.name, (TypeName, false))
+        map.insert(mut names, s.name, TypeName)
     }
     if map.len(names) < list.len(starts) {
         if let Ok(tree) = source.syntax.read(clone(e.data), source.lex.MAX_SOURCE) {
             for a in tree.aliases {
-                map.insert(mut names, a.name, (TypeName, false))
+                map.insert(mut names, a.name, TypeName)
             }
         }
     }
@@ -271,7 +272,7 @@ fn split(e: Entry, file: u64, module: String) -> Result[List[Part], Problem] {
         if name == stop {
             continue
         }
-        let (kind, test) = clone(option.unwrap(map.get(names, int.narrow(name))))
+        let kind = clone(option.unwrap(map.get(names, int.narrow(name))))
         let opening = source.lex.span_of(doc.tokens[first])
         while raw < list.len(tokens) && source.lex.span_of(tokens[raw]).start < opening.start {
             raw += 1
@@ -287,7 +288,6 @@ fn split(e: Entry, file: u64, module: String) -> Result[List[Part], Problem] {
         let mut item = part(e, file, start, end, "\(module).\(short)", kind)
         item.short = take short
         item.name_at = at
-        item.test = test
         list.push(mut out, take item)
         cursor = end
     }
@@ -342,28 +342,73 @@ pub fn index(take entries: List[Entry]) -> Result[Index, Failure] {
         let file = list.len(units)
         list.push(mut units, unit(take e, file, modules))
     }
-    let mut lookup: Map[String, List[(u64, u64)]] = map.new()
-    for i in 0u64 .. list.len(units) {
-        for j in 0u64 .. list.len(units[i].parts) {
-            let p = view units[i].parts[j]
-            bind(mut lookup, p.address, i, j)
-            if !string.is_empty(p.short) && p.short != p.address {
-                bind(mut lookup, p.short, i, j)
-            }
+    let mut book = Index(
+        units: take units,
+        directories: take dirs,
+        modules: take modules,
+        lookup: map.new(),
+        files: take seen,
+    )
+    for u in book.units {
+        register(mut book.lookup, u)
+    }
+    for i in 0u64 .. list.len(book.units) {
+        for j in 0u64 .. list.len(book.units[i].parts) {
+            let key = clone(book.units[i].parts[j].base)
+            qualify(mut book, key)
         }
     }
-    for i in 0u64 .. list.len(units) {
-        for j in 0u64 .. list.len(units[i].parts) {
-            let p = view units[i].parts[j]
-            if list.len(option.unwrap(map.get(lookup, p.address))) > 1 {
-                let mut key = "\(p.address)@\(units[i].entry.name):\(p.start)"
-                while map.contains(lookup, key) {
-                    string.push(mut key, "@")
-                }
-                bind(mut lookup, key, i, j)
-                units[i].parts[j].address = take key
-            }
+    Ok(take book)
+}
+
+fn register(mut lookup: Map[String, List[(u64, u64)]], u: Unit) {
+    for j in 0u64 .. list.len(u.parts) {
+        let p = view u.parts[j]
+        bind(mut lookup, p.base, p.file, j)
+        if !string.is_empty(p.short) && p.short != p.base {
+            bind(mut lookup, p.short, p.file, j)
         }
     }
-    Ok(Index(units: take units, directories: take dirs, lookup: take lookup, files: take seen))
+}
+
+fn unbind(mut lookup: Map[String, List[(u64, u64)]], key: String, file: u64) {
+    let Some(take rows) = map.remove(mut lookup, key) else {
+        return
+    }
+    let mut others: List[(u64, u64)] = []
+    for (i, j) in rows {
+        if i != file {
+            list.push(mut others, (i, j))
+        }
+    }
+    if !list.is_empty(others) {
+        map.insert(mut lookup, clone(key), take others)
+    }
+}
+
+// Recompute selectors only for names whose set of candidates may have changed.
+fn qualify(mut book: Index, key: String) {
+    let Some(group) = map.get(book.lookup, key) else {
+        return
+    }
+    let rows = clone(group)
+    for (i, j) in rows {
+        let p = view book.units[i].parts[j]
+        if p.base != key {
+            continue
+        }
+        if list.len(rows) == 1 {
+            if p.address != key {
+                let _ = map.remove(mut book.lookup, p.address)
+                book.units[i].parts[j].address = clone(key)
+            }
+        } else if p.address == key {
+            let mut selector = "\(key)@\(book.units[i].entry.name):\(p.start)"
+            while map.contains(book.lookup, selector) {
+                string.push(mut selector, "@")
+            }
+            bind(mut book.lookup, selector, i, j)
+            book.units[i].parts[j].address = take selector
+        }
+    }
 }
