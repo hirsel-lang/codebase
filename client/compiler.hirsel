@@ -9,6 +9,13 @@ pub type Options {
     platform: Option[String],
     output: Option[String],
     emit: Option[String],
+    gpu: Option[String],
+    product_store: Option[String],
+    remote: bool,
+    no_cache_write: bool,
+    self_profile: bool,
+    trace: Option[String],
+    metrics: Option[String],
     exact: Option[String],
     grants: List[String],
     json: bool,
@@ -29,6 +36,13 @@ pub fn compiler(command: String) -> Options {
         platform: None,
         output: None,
         emit: None,
+        gpu: None,
+        product_store: None,
+        remote: false,
+        no_cache_write: false,
+        self_profile: false,
+        trace: None,
+        metrics: None,
         exact: None,
         grants: [],
         json: true,
@@ -45,11 +59,75 @@ pub type Build {
     argv: List[Bytes],
     binary: String,
     json: bool,
+    gpu: Option[String],
     toolchain: Option[String],
 }
 
 fn raw(text: String) -> Bytes {
     clone(string.as_bytes(text))
+}
+
+fn check_file(path: String) -> Result[(), codebase.Error] {
+    if !std.path.is_name(std.path.name(path))
+        || string.starts_with(path, "-")
+        || list.contains(string.as_bytes(path), 0u8) {
+        return Error(InvalidPath(clone(path)))
+    }
+    Ok(())
+}
+
+fn check_outputs(o: Options) -> Result[(), codebase.Error] {
+    if let Some(path) = o.metrics {
+        check_file(path)?
+        if o.metrics == o.output || o.metrics == o.trace {
+            return Error(Failed("--metrics requires a separate file"))
+        }
+    }
+    if let Some(path) = o.trace {
+        check_file(path)?
+        if o.trace == o.output {
+            return Error(Failed("--generate-trace requires a separate file"))
+        }
+    }
+    let Some(plan) = o.gpu else {
+        if o.remote || o.product_store != None {
+            return Error(Failed("--remote and --store require a GPU build"))
+        }
+        return Ok(())
+    }
+    if o.command != "build" || o.platform != None || o.emit != None || !list.is_empty(o.grants) {
+        return Error(Failed("build --gpu cannot use --grant, --emit or --target-triple"))
+    }
+    if o.package_store != None {
+        return Error(Failed("build --gpu cannot use --package-store"))
+    }
+    if !std.path.is_valid(plan) || string.starts_with(plan, "-") {
+        return Error(InvalidPath(clone(plan)))
+    }
+    let Some(output) = o.output else {
+        return Error(Failed("build --gpu requires -o FILE"))
+    }
+    check_file(output)?
+    if let Some(path) = o.product_store {
+        if string.is_empty(path)
+            || string.starts_with(path, "-")
+            || path == "."
+            || path == "/"
+            || path == ".."
+            || path == "../"
+            || list.contains(string.as_bytes(path), 0u8) {
+            return Error(InvalidPath(clone(path)))
+        }
+        if o.product_store == o.output
+            || o.product_store == o.metrics
+            || o.product_store == o.trace {
+            return Error(Failed("--store needs a directory separate from output files"))
+        }
+    }
+    if o.remote && o.profile != "release" {
+        return Error(Failed("build --gpu --remote requires --release"))
+    }
+    Ok(())
 }
 
 pub fn prepare(
@@ -78,6 +156,7 @@ pub fn prepare(
     if member != "." && (!std.path.is_valid(member) || string.starts_with(member, "-")) {
         return Error(InvalidPath(member))
     }
+    check_outputs(o)?
     let profile = clone(o.profile)
     if (o.command != "build" && o.command != "test" && o.command != "check")
         || (
@@ -113,10 +192,13 @@ pub fn prepare(
         enabled,
     ) in [
         ("--release", profile == "release"),
+        ("--remote", o.remote),
         ("--all", o.command == "test"),
         ("--frozen", o.frozen),
         ("--json", o.json),
         ("--report-phases", o.report_phases),
+        ("--self-profile", o.self_profile),
+        ("--no-cache-write", o.no_cache_write),
     ] {
         if enabled {
             list.push(mut flags, clone(flag))
@@ -128,7 +210,11 @@ pub fn prepare(
     ) in [
         ("--package-store", clone(o.package_store)),
         ("--target", clone(o.platform)),
+        ("--gpu", clone(o.gpu)),
+        ("--store", clone(o.product_store)),
         ("-o", clone(o.output)),
+        ("--metrics", clone(o.metrics)),
+        ("--generate-trace", clone(o.trace)),
         ("--emit", clone(o.emit)),
         ("--exact", clone(o.exact)),
     ] {
@@ -147,7 +233,11 @@ pub fn prepare(
     let job = codebase.BuildJob(
         command: clone(o.command),
         member,
-        platform: option.unwrap_or(clone(o.platform), "native"),
+        platform: if o.gpu != None {
+            "gpu"
+        } else {
+            option.unwrap_or(clone(o.platform), "native")
+        },
         profile,
         flags: take flags,
     )
@@ -158,6 +248,7 @@ pub fn prepare(
         argv: take argv,
         binary: clone(o.binary),
         json: o.json,
+        gpu: clone(o.gpu),
         toolchain: clone(o.toolchain),
     ))
 }
@@ -517,6 +608,18 @@ fn receipt(build: Build, done: Response) -> Result[codebase.RecordReceipt, codeb
             counter(doc, "bytes_demanded", done.demand.bytes)?
             record.lock = digest_field(doc, "lock_sha256")?
             record.output = digest_field(doc, "output_sha256")?
+            if let Some(plan) = build.gpu {
+                if field(doc, "gpu")? != plan {
+                    return Error(Failed("compiler used a different GPU plan"))
+                }
+                if record.lock != None || record.passed != (record.output != None) {
+                    return Error(Failed("invalid GPU lock or output digest"))
+                }
+            } else if let Some(gpu) = std.json.pointer(doc, "/source_tree/gpu") {
+                let Null = gpu else {
+                    return Error(Failed("unexpected GPU plan for a native job"))
+                }
+            }
             record.toolchain = field(doc, "toolchain")?
             if string.is_empty(record.toolchain)
                 || (build.toolchain != None && build.toolchain != Some(clone(record.toolchain))) {

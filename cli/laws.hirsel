@@ -637,6 +637,148 @@ fn host_finishes_a_checked_merge_only_on_the_original_refs(
 }
 
 @test
+fn gpu_build_uses_the_selected_member(c: Clock, r: Random) -> Result[(), codebase.Error] {
+    let opening = store.writer_opening(Memory, 67108864, store.default_settings())
+    let mut db = store.memory(c, r, opening) ?=> Store
+    let (s, first) = start(mut db)?
+    let plan =
+        #|{"product":"spirv","stage":"map","entry":"triple","workgroup":[8,1,1],"sources":["triple.hirsel"]}
+    let source = "fn triple(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }"
+    let mut files: List[codebase.ImportFile] = []
+    for (path, data) in [("shaders/plan.json", plan), ("shaders/triple.hirsel", source)] {
+        let blob = codebase.stage_blob(mut db, s, string.as_bytes(data), codebase.default_limits())?
+        list.push(
+            mut files,
+            codebase.ImportFile(
+                path: clone(path),
+                next: File(id: blob.id, size: blob.size, executable: false),
+            ),
+        )
+    }
+    let good = import_files(mut db, s, first, take files)?
+    let pin = codebase.pin_snapshot(
+        store.reader(db) ?=> Store,
+        store.snapshot(db),
+        codebase.reads(s),
+    )
+    let args: List[
+        String,
+    ] = ["build", "db", "p", "--member", "shaders", "--gpu", "plan.json", "-o", "triple.spv"]
+    let plain = prepare(pin, parse(args)?)?
+    assert(!plain.json && plain.head == good)
+    assert(plain.job.platform == "gpu" && plain.job.member == "shaders")
+    assert(plain.job.flags == ["--gpu", "plan.json", "-o", "triple.spv"])
+    let mut requested = clone(args)
+    let captures: List[
+        String,
+    ] = [
+        "--report-phases",
+        "--metrics",
+        "stats.json",
+        "--generate-trace",
+        "trace.json",
+        "--self-profile",
+        "--no-cache-write",
+    ]
+    for flag in ["--release", "--remote", "--store", "products", "--json"] {
+        list.push(mut requested, clone(flag))
+    }
+    for flag in captures {
+        list.push(mut requested, clone(flag))
+    }
+    let build = prepare(pin, parse(requested)?)?
+    assert(build.json && build.job.profile == "release" && build.job != plain.job)
+    assert(
+        build.argv
+            == [
+                b"build",
+                b"shaders",
+                b"--source-tree",
+                raw(std.digest.to_hex(good.root)),
+                b"--source-tree-stdio",
+                b"--code-store",
+                b".codebase-cache",
+                b"--release",
+                b"--remote",
+                b"--json",
+                b"--report-phases",
+                b"--self-profile",
+                b"--no-cache-write",
+                b"--gpu",
+                b"plan.json",
+                b"--store",
+                b"products",
+                b"-o",
+                b"triple.spv",
+                b"--metrics",
+                b"stats.json",
+                b"--generate-trace",
+                b"trace.json",
+            ],
+    )
+    for command in ["build", "check", "test"] {
+        let mut native: List[String] = [clone(command), "db", "p"]
+        for flag in captures {
+            list.push(mut native, clone(flag))
+        }
+        let job = prepare(pin, parse(native)?)?.job
+        let mut expected: List[String] = []
+        if command == "test" {
+            list.push(mut expected, "--all")
+        }
+        for flag in [
+            "--report-phases",
+            "--self-profile",
+            "--no-cache-write",
+            "--metrics",
+            "stats.json",
+            "--generate-trace",
+            "trace.json",
+        ] {
+            list.push(mut expected, clone(flag))
+        }
+        assert(job.platform == "native" && job.flags == expected)
+    }
+    let mut remote = clone(args)
+    list.push(mut remote, "--remote")
+    assert(result.is_err(prepare(pin, parse(remote)?)))
+    for (
+        flag,
+        value,
+    ) in [
+        ("--grant", "Stdout"),
+        ("--target-triple", "aarch64-apple-darwin"),
+        ("--package-store", "vendor"),
+        ("--store", "."),
+        ("--store", "--remote"),
+        ("--store", "triple.spv"),
+        ("--metrics", "triple.spv"),
+        ("--generate-trace", "triple.spv"),
+        ("--generate-trace", ""),
+    ] {
+        let mut bad = clone(args)
+        list.push(mut bad, clone(flag))
+        list.push(mut bad, clone(value))
+        assert(result.is_err(prepare(pin, parse(bad)?)))
+    }
+    for path in ["", "../plan.json", "x/../y", "/plan.json", "--grant"] {
+        let mut bad = clone(args)
+        bad[6] = clone(path)
+        assert(result.is_err(prepare(pin, parse(bad)?)))
+    }
+    assert(result.is_err(parse(["check", "db", "p", "--gpu", "plan.json"])))
+    assert(result.is_err(parse(["test", "db", "p", "--gpu", "plan.json"])))
+    assert(result.is_err(prepare(pin, parse(["build", "db", "p", "--store", "products"])?)))
+    let collision = parse(["build", "db", "p", "--metrics", "x", "--generate-trace", "x"])?
+    assert(result.is_err(prepare(pin, collision)))
+    assert(result.is_err(prepare(pin, parse(["build", "db", "p", "--gpu", "plan.json"])?)))
+    let emit = parse(["build", "db", "p", "--gpu", "plan.json", "--emit", "recipe"])?
+    assert(result.is_err(prepare(pin, emit)))
+    store.close(take db) ?=> Store
+    Ok(())
+}
+
+@test
 fn compiler_demands_pinned_content_and_keeps_good_receipts(
     d: Dir,
     tasks: Tasks,

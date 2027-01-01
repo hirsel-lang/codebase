@@ -41,6 +41,66 @@ fn setup(c: Clock, r: Random) -> Result[(codebase.Pin, Build), codebase.Error] {
 }
 
 @test
+fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(), codebase.Error] {
+    let (pin, first) = setup(c, r)?
+    let mut options = compiler("build")
+    options.gpu = Some("shaders/plan.json")
+    options.output = Some("triple.spv")
+    options.toolchain = Some("test-compiler")
+    let (
+        build,
+        native,
+    ) = codebase.inspect(
+        pin,
+        10000000,
+        scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[(Build, Build), codebase.Error] {
+            let gpu = prepare(tx, s, "p", first.head, options)?
+            let native = prepare(tx, s, "p", first.head, compiler("build"))?
+            Ok((take gpu, take native))
+        },
+    )?
+    let root = std.digest.to_hex(build.head.root)
+    let digest = std.sha256.hash(b"shader")
+    let hash = std.json.quote(std.digest.to_hex(digest))
+    for (
+        status,
+        plan,
+        lock,
+        output,
+        accept,
+    ) in [
+        (0u8, "shaders/plan.json", "null", clone(hash), true),
+        (1u8, "shaders/plan.json", "null", "null", true),
+        (0u8, "other.json", "null", clone(hash), false),
+        (0u8, "shaders/plan.json", clone(hash), clone(hash), false),
+        (0u8, "shaders/plan.json", "null", "null", false),
+        (1u8, "shaders/plan.json", "null", clone(hash), false),
+    ] {
+        let report = "{\"command\":\"build\",\"exit\":\(status),\"source_tree\":{\"root\":\"\(root)\",\"profile\":\"dev\",\"gpu\":\"\(plan)\",\"base\":null,\"toolchain\":\"test-compiler\",\"dirs_demanded\":1,\"files_demanded\":2,\"bytes_demanded\":111,\"lock_sha256\":\(lock),\"output_sha256\":\(output)}}"
+        let response = Response(
+            status,
+            output: raw(report),
+            demand: Demand(dirs: 1, files: 2, bytes: 111),
+        )
+        let observed = receipt(build, response)
+        if accept {
+            assert(result.is_err(receipt(native, response)))
+            let record = observed?
+            assert(record.job == build.job && record.lock == None)
+            assert(record.passed == (status == 0) && record.toolchain == "test-compiler")
+            if record.passed {
+                assert(record.output == Some(digest))
+            } else {
+                assert(record.output == None)
+            }
+        } else {
+            assert(result.is_err(observed))
+        }
+    }
+    Ok(())
+}
+
+@test
 fn drains_compiler_stderr(c: Clock, r: Random, x: Exec, tasks: Tasks) {
     let (pin, build) = result.unwrap(setup(c, r))
     let child = result.unwrap(exec.spawn(x, fixture("noisy", "noisy-\(host.mono_ns(c))")))

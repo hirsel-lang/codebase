@@ -5,7 +5,9 @@ const USAGE: String =
     #|  branch CHANGE | edit CHANGE | propose CHANGE | review PROPOSAL | land PROPOSAL
     #|  integrate CHANGE | rebase CHANGE | resolve CONFLICT | revert --target NAME --to-edition N
     #|  check | build | test [--member PATH] [--base-edition N] [--json]
-    #|Build accepts repeated --grant KIND (including Dir=PATH).
+    #|  build --gpu PLAN -o FILE [--store DIR] [--release [--remote]]
+    #|Compiler options include --no-cache-write, --report-phases, --self-profile, --metrics FILE and --generate-trace FILE.
+    #|Native builds accept repeated --grant KIND (including Dir=PATH).
     #|Select with --target NAME (default main), --edition N or --change NAME.
     #|Guard updates with --expected-edition N --expected-gen G.
     #|Edits take --put PATH FILE, --put-exec PATH FILE, --link PATH TARGET, --rm PATH or --mv FROM TO.
@@ -57,7 +59,7 @@ fn required(o: Options, flag: String) -> Result[u64, codebase.Error] {
 fn allowed(command: String) -> Result[String, codebase.Error] {
     let select = " --target --edition --change "
     let update = " --expected-edition --expected-gen --author --key "
-    let compiler = "\(select)--member --base-edition --hirsel-bin --code-store --package-store --json --report-phases --frozen --toolchain --profile "
+    let compiler = "\(select)--member --base-edition --hirsel-bin --code-store --package-store --json --report-phases --self-profile --generate-trace --metrics --no-cache-write --frozen --toolchain --profile "
     match command {
         "init" => Ok(" --target --author "),
         "import" => Ok(" --target --author --message --key "),
@@ -77,7 +79,9 @@ fn allowed(command: String) -> Result[String, codebase.Error] {
         "rebase" => Ok("\(update)--target --message "),
         "receipts" => Ok(" --edition --after --limit "),
         "check" => Ok(compiler),
-        "build" => Ok("\(compiler)--release --target-triple -o --emit --grant "),
+        "build" => Ok(
+            "\(compiler)--release --target-triple -o --emit --grant --gpu --remote --store ",
+        ),
         "test" => Ok("\(compiler)--release --target-triple --all --exact "),
         _ => Error(Failed("unknown command '\(command)'")),
     }
@@ -135,6 +139,9 @@ fn parse(words: List[String]) -> Result[Options, codebase.Error] {
             "--approve"
                 | "--reject"
                 | "--release"
+                | "--remote"
+                | "--self-profile"
+                | "--no-cache-write"
                 | "--all"
                 | "--frozen"
                 | "--json"

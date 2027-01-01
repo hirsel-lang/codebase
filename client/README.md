@@ -75,6 +75,25 @@ compiler reply yields an error in
 edition. A host updating another target-specific row can compare the current
 ref with `build.head` inside the same transaction before that update.
 
+## Build a shader
+
+Start with `let mut options = client.compiler("build")`. Set `options.member`
+to the stored shader directory, `options.gpu` to `Some("plan.json")` and
+`options.output` to `Some("triple.spv")`. Use `options.product_store` to
+select a GPU product cache directory. For remote execution set
+`options.profile = "release"` and `options.remote = true`. Leave `grants`
+empty and `emit`, `platform` and `package_store` unset.
+
+All compiler jobs accept `options.self_profile` and `options.no_cache_write`.
+Use separate file paths in `options.metrics` and `options.trace` to capture
+measurements and a Trace Event report.
+
+`prepare` sets `build.job.platform` to `"gpu"` and keeps the plan path
+in the job flags. Hirsel requests the [plan and sources](../README.md#build-a-shader-from-a-stored-edition)
+through the same pinned tree connection. In JSON mode, `communicate`
+checks `source_tree.gpu` against the requested plan, rejects a lock digest
+and requires an output digest exactly when the build succeeds.
+
 ## Integrate a change
 
 1. Pin a snapshot in a bounded caller Unit. Inside `codebase.inspect`, call
