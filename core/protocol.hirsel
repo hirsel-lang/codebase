@@ -235,7 +235,7 @@ fn authorize(
     ids: List[Digest],
     folders: bool,
     limits: Limits,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     if list.is_empty(ids) {
         return Error(Protocol(NoItems))
     }
@@ -286,7 +286,7 @@ pub fn serve_request(
     mut tree: CompilerTree,
     request: Request,
     limits: Limits,
-) -> Result[Option[Reply], Error] waits {
+) -> Result[Option[Reply], Error] {
     match request {
         Finished(..) => Ok(None),
         NeedDirs(ids) => {

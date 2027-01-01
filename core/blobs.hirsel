@@ -12,7 +12,7 @@ pub fn stage_blob(
     schema: Schema,
     data: Bytes,
     limits: Limits,
-) -> Result[Content, Error] waits {
+) -> Result[Content, Error] {
     let size = list.len(data)
     check_size(FileBytes, size, order.min(limits.tree.file, CONTENT_LIMIT))?
     stage(mut db, schema, data)
@@ -25,7 +25,7 @@ pub fn stage_link(
     schema: Schema,
     target: Bytes,
     limits: Limits,
-) -> Result[Content, Error] waits {
+) -> Result[Content, Error] {
     check_link(target, limits)?
     stage(mut db, schema, target)
 }
@@ -184,7 +184,7 @@ fn check_link(target: Bytes, limits: Limits) -> Result[(), Error] {
     check_size(LinkBytes, list.len(target), limits.tree.link)
 }
 
-fn stage(mut db: store.Db, schema: Schema, data: Bytes) -> Result[Content, Error] waits {
+fn stage(mut db: store.Db, schema: Schema, data: Bytes) -> Result[Content, Error] {
     let content = Content(id: std.sha256.hash(data), size: list.len(data))
     let chunk: u64 = int.widen(store.blob_limits(schema.access.contents).chunk)
     if content.size <= chunk {
@@ -231,7 +231,7 @@ fn finish_upload(
     content: Content,
     upload: store.BlobUpload,
     data: Bytes,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let width: u64 = int.widen(store.blob_limits(schema.access.contents).chunk)
     let mut from = 0u64
     while from < content.size {

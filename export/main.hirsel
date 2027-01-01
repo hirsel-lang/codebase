@@ -51,7 +51,7 @@ fn parse_args(argv: Args) -> ParseResult {
     }
 }
 
-fn ensure_dir(base: Dir, path: String) -> Result[Dir, String] waits {
+fn ensure_dir(base: Dir, path: String) -> Result[Dir, String] {
     match host.open_dir(base, clone(path)) {
         Ok(dir) => Ok(dir),
         Error(NotFound) => {
@@ -134,7 +134,7 @@ pub fn main(
     _tasks: Tasks,
     out: Stdout,
     err: Stderr,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let parsed = match parse_args(argv) {
         Ready(take a) => take a,
         HelpText(text) => {

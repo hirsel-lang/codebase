@@ -4,10 +4,10 @@ fn stage_file(
     d: Dir,
     path: String,
     mode: Option[bool],
-) -> Result[source_tree.tree.Next, codebase.Error] waits {
+) -> Result[source_tree.tree.Next, codebase.Error] {
     let limits = codebase.default_limits()
-    let mut f = std.dir.open_regular_at(d, string.as_bytes(path))
-        ?=> |_| Failed("cannot open regular file '\(path)'")
+    let name = std.dir.raw_path(raw(path)) ?=> |_| InvalidPath(clone(path))
+    let mut f = std.dir.open_regular(d, name) ?=> |_| Failed("cannot open regular file '\(path)'")
     let executable = match mode {
         Some(flag) => flag,
         None => std.dir.classify_executable(mut f) ?=> |_| Failed("cannot read mode of '\(path)'"),
@@ -34,12 +34,12 @@ fn stage_link(
     mut db: store.Db,
     s: codebase.Schema,
     take target: Bytes,
-) -> Result[source_tree.tree.Next, codebase.Error] waits {
+) -> Result[source_tree.tree.Next, codebase.Error] {
     let _ = codebase.stage_link(mut db, s, target, codebase.default_limits())?
     Ok(Link(target: take target))
 }
 
-fn link_bytes(d: Dir, path: String) -> Result[Bytes, codebase.Error] waits {
+fn link_bytes(d: Dir, path: String) -> Result[Bytes, codebase.Error] {
     let parent = match std.path.parent(path) {
         Some(p) => std.dir.narrow(d, p) ?=> |_| Failed("cannot open '\(p)'"),
         None => d,
@@ -55,7 +55,7 @@ fn import_dir(
     s: codebase.Schema,
     d: Dir,
     o: Options,
-) -> Result[codebase.Ref, codebase.Error] waits {
+) -> Result[codebase.Ref, codebase.Error] {
     if o.arg == o.store_path || string.starts_with(o.arg, "\(o.store_path)/") {
         return Error(Failed("the source directory must be outside the Store"))
     }

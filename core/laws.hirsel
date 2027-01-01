@@ -6,12 +6,12 @@ fn memory(c: Clock, r: Random) -> Result[store.Db, Error] {
     Ok(store.memory(c, r, opening) ?=> Store)
 }
 
-fn begin(mut db: store.Db) -> Result[(Schema, Ref), Error] waits {
+fn begin(mut db: store.Db) -> Result[(Schema, Ref), Error] {
     let schema = open_schema(mut db)?
     create_main(mut db, schema)
 }
 
-fn create_main(mut db: store.Db, schema: Schema) -> Result[(Schema, Ref), Error] waits {
+fn create_main(mut db: store.Db, schema: Schema) -> Result[(Schema, Ref), Error] {
     let head = commit(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[Ref, Error] {
@@ -63,7 +63,7 @@ fn change_to(
     Write(path: raw(path), old: Some(entry(old)), next: take next)
 }
 
-fn stage_texts(mut db: store.Db, s: Schema, texts: List[String]) -> Result[(), Error] waits {
+fn stage_texts(mut db: store.Db, s: Schema, texts: List[String]) -> Result[(), Error] {
     for text in texts {
         let _ = stage_blob(mut db, s, string.as_bytes(text), default_limits())?
     }
@@ -75,7 +75,7 @@ fn open_at(
     s: Schema,
     change: String,
     take from: ChangeStart,
-) -> Result[Ref, Error] waits {
+) -> Result[Ref, Error] {
     let request = OpenChange(
         project: "p",
         change: clone(change),
@@ -97,7 +97,7 @@ fn import_files(
     expected: Ref,
     take files: List[ImportFile],
     request_key: Option[String],
-) -> Result[Ref, Error] waits {
+) -> Result[Ref, Error] {
     let request = ImportTree(
         project: "p",
         target: "main",
@@ -117,7 +117,7 @@ fn edit_keyed(
     expected: Ref,
     take edits: List[source_tree.tree.Change],
     key: Option[String],
-) -> Result[Saved, Error] waits {
+) -> Result[Saved, Error] {
     let request = EditChange(
         project: "p",
         change: clone(change),
@@ -141,7 +141,7 @@ fn save_edits(
     change: String,
     expected: Ref,
     take edits: List[source_tree.tree.Change],
-) -> Result[Ref, Error] waits {
+) -> Result[Ref, Error] {
     match edit_keyed(mut db, s, change, expected, take edits, None)? {
         Saved(tip) => Ok(tip),
         Stale(_) => fail("the edit was stale"),
@@ -154,17 +154,12 @@ fn branch_with(
     s: Schema,
     change: String,
     take edits: List[source_tree.tree.Change],
-) -> Result[Ref, Error] waits {
+) -> Result[Ref, Error] {
     let tip = open_at(mut db, s, change, Target("main"))?
     save_edits(mut db, s, change, tip, take edits)
 }
 
-fn propose(
-    mut db: store.Db,
-    s: Schema,
-    change: String,
-    tip: Ref,
-) -> Result[ProposalId, Error] waits {
+fn propose(mut db: store.Db, s: Schema, change: String, tip: Ref) -> Result[ProposalId, Error] {
     let request = ProposeChange(
         project: "p",
         change: clone(change),
@@ -187,7 +182,7 @@ fn land_on(
     s: Schema,
     proposal: ProposalId,
     expected: Option[Ref],
-) -> Result[Landing, Error] waits {
+) -> Result[Landing, Error] {
     let request = LandProposal(
         project: "p",
         proposal,
@@ -204,7 +199,7 @@ fn land_on(
     )
 }
 
-fn land(mut db: store.Db, s: Schema, change: String, tip: Ref) -> Result[Ref, Error] waits {
+fn land(mut db: store.Db, s: Schema, change: String, tip: Ref) -> Result[Ref, Error] {
     let proposal = propose(mut db, s, change, tip)?
     match land_on(mut db, s, proposal, None)? {
         Landed(head) => Ok(head),
@@ -212,7 +207,7 @@ fn land(mut db: store.Db, s: Schema, change: String, tip: Ref) -> Result[Ref, Er
     }
 }
 
-fn rebase(mut db: store.Db, s: Schema, change: String, tip: Ref) -> Result[Rebase, Error] waits {
+fn rebase(mut db: store.Db, s: Schema, change: String, tip: Ref) -> Result[Rebase, Error] {
     let request = RebaseChange(
         project: "p",
         change: clone(change),
@@ -236,7 +231,7 @@ fn resolve(
     conflict: ConflictId,
     take choices: List[Choice],
     take edits: List[source_tree.tree.Change],
-) -> Result[Ref, Error] waits {
+) -> Result[Ref, Error] {
     let request = ResolveConflict(
         project: "p",
         conflict,
@@ -254,7 +249,7 @@ fn resolve(
     )
 }
 
-fn revert(mut db: store.Db, s: Schema, expected: Ref, to: EditionId) -> Result[Ref, Error] waits {
+fn revert(mut db: store.Db, s: Schema, expected: Ref, to: EditionId) -> Result[Ref, Error] {
     let request = RevertTarget(
         project: "p",
         target: "main",
@@ -272,7 +267,7 @@ fn revert(mut db: store.Db, s: Schema, expected: Ref, to: EditionId) -> Result[R
     )
 }
 
-fn main_head(db: store.Db, s: Schema) -> Result[Ref, Error] waits {
+fn main_head(db: store.Db, s: Schema) -> Result[Ref, Error] {
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[Ref, Error] {
@@ -281,7 +276,7 @@ fn main_head(db: store.Db, s: Schema) -> Result[Ref, Error] waits {
     )
 }
 
-fn tip_of(db: store.Db, s: Schema, change: String) -> Result[Ref, Error] waits {
+fn tip_of(db: store.Db, s: Schema, change: String) -> Result[Ref, Error] {
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[Ref, Error] {
@@ -290,7 +285,7 @@ fn tip_of(db: store.Db, s: Schema, change: String) -> Result[Ref, Error] waits {
     )
 }
 
-fn conflict_at(db: store.Db, s: Schema, id: ConflictId) -> Result[Conflict, Error] waits {
+fn conflict_at(db: store.Db, s: Schema, id: ConflictId) -> Result[Conflict, Error] {
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[Conflict, Error] {
@@ -325,7 +320,7 @@ fn lines(tx: store.Tx, s: Reads, root: Digest) -> Result[List[String], Error] {
     }
 }
 
-fn tree(db: store.Db, s: Schema, root: Digest) -> Result[List[String], Error] waits {
+fn tree(db: store.Db, s: Schema, root: Digest) -> Result[List[String], Error] {
     look(
         db,
         scoped fn(tx: store.Tx) -> Result[List[String], Error] {
@@ -346,10 +341,7 @@ fn theirs(path: String) -> Choice {
 const EMPTY_ID: String = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 @test
-fn test_the_same_bytes_are_a_file_a_program_and_a_link(
-    c: Clock,
-    r: Random,
-) -> Result[(), Error] waits {
+fn test_the_same_bytes_are_a_file_a_program_and_a_link(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     let empty = stage_blob(mut db, s, [], default_limits())?
@@ -407,7 +399,7 @@ fn long_content(size: u64) -> Bytes {
 }
 
 @test
-fn test_long_content_is_kept_once_and_whole(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_long_content_is_kept_once_and_whole(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     for size in [1048576u64, 1048577u64, 3145733u64] {
@@ -460,7 +452,7 @@ fn on_observed(
     expected: Ref,
     observed: Ref,
     key: String,
-) -> Result[Saved, Error] waits {
+) -> Result[Saved, Error] {
     let request = EditChange(
         project: "p",
         change: "draft",
@@ -479,7 +471,7 @@ fn on_observed(
 }
 
 @test
-fn multipart_and_guarded_draft(c: Clock, r: Random) -> Result[(), Error] waits {
+fn multipart_and_guarded_draft(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let schema = store.bind_declaration(mut db, Migrate, part_schema) ?=> Store
     let (s, first) = create_main(mut db, schema)?
@@ -560,7 +552,7 @@ fn multipart_and_guarded_draft(c: Clock, r: Random) -> Result[(), Error] waits {
 
 // A program would otherwise find a revision it can't read, or read a file of another size.
 @test
-fn test_a_tree_can_only_name_content_that_is_there(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_a_tree_can_only_name_content_that_is_there(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, start) = begin(mut db)?
     let tip = open_at(mut db, s, "c", Target("main"))?
@@ -592,7 +584,7 @@ fn test_a_tree_can_only_name_content_that_is_there(c: Clock, r: Random) -> Resul
     Ok(())
 }
 
-fn on_disk(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[store.Db, Error] waits {
+fn on_disk(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[store.Db, Error] {
     let opening = store.writer_opening(Directory, 536870912, store.default_settings())
     Ok(store.open(tasks, d, c, r, opening) ?=> Store)
 }
@@ -603,7 +595,7 @@ fn test_a_closed_store_reopens_with_all_that_was_saved(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let mut name = string.with_capacity(64)
     string.push(mut name, "codebase-")
     let dir = result.unwrap(host.mkdtemp(d, mut name))
@@ -675,7 +667,7 @@ fn test_a_closed_store_reopens_with_all_that_was_saved(
 }
 
 @test
-fn test_a_pinned_reader_keeps_its_revision(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_a_pinned_reader_keeps_its_revision(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["one", "two"])?
@@ -708,7 +700,7 @@ fn test_a_pinned_reader_keeps_its_revision(c: Clock, r: Random) -> Result[(), Er
 
 // The byte order of whole paths has `a.b` before `a/x`, though the name `a` is before `a.b`.
 @test
-fn test_pages_and_paths_follow_whole_paths(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_pages_and_paths_follow_whole_paths(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["1"])?
@@ -783,10 +775,7 @@ fn test_pages_and_paths_follow_whole_paths(c: Clock, r: Random) -> Result[(), Er
 }
 
 @test
-fn test_moves_and_drafts_that_do_not_build_are_saved(
-    c: Clock,
-    r: Random,
-) -> Result[(), Error] waits {
+fn test_moves_and_drafts_that_do_not_build_are_saved(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["fn main() {", "two"])?
@@ -815,10 +804,7 @@ fn test_moves_and_drafts_that_do_not_build_are_saved(
 }
 
 @test
-fn test_an_edit_of_an_older_tip_is_kept_beside_the_newer(
-    c: Clock,
-    r: Random,
-) -> Result[(), Error] waits {
+fn test_an_edit_of_an_older_tip_is_kept_beside_the_newer(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["0", "ann", "bob", "new", "both"])?
@@ -881,7 +867,7 @@ fn test_an_edit_of_an_older_tip_is_kept_beside_the_newer(
 fn test_an_edit_with_a_wrong_guard_is_kept_beside_the_tip(
     c: Clock,
     r: Random,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["0", "1", "2"])?
@@ -917,7 +903,7 @@ fn test_an_edit_with_a_wrong_guard_is_kept_beside_the_tip(
 }
 
 @test
-fn test_a_request_sent_twice_is_done_once(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_a_request_sent_twice_is_done_once(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["1", "2"])?
@@ -959,7 +945,7 @@ fn test_a_request_sent_twice_is_done_once(c: Clock, r: Random) -> Result[(), Err
 }
 
 @test
-fn test_two_changes_of_other_files_both_land(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_two_changes_of_other_files_both_land(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, start) = begin(mut db)?
     stage_texts(mut db, s, ["0", "1", "2"])?
@@ -1018,7 +1004,7 @@ fn test_two_changes_of_other_files_both_land(c: Clock, r: Random) -> Result[(), 
 }
 
 @test
-fn test_a_landing_that_conflicts_leaves_the_target(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_a_landing_that_conflicts_leaves_the_target(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["0", "1", "2", "3"])?
@@ -1070,10 +1056,7 @@ fn test_a_landing_that_conflicts_leaves_the_target(c: Clock, r: Random) -> Resul
 
 // The entries of a folder are in the Store by its ID, but an edit takes files only.
 @test
-fn test_a_file_against_a_folder_is_settled_either_way(
-    c: Clock,
-    r: Random,
-) -> Result[(), Error] waits {
+fn test_a_file_against_a_folder_is_settled_either_way(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["0", "1", "2"])?
@@ -1127,7 +1110,7 @@ fn test_a_file_against_a_folder_is_settled_either_way(
 }
 
 @test
-fn test_a_rebase_brings_in_the_target(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_a_rebase_brings_in_the_target(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["0", "1", "2"])?
@@ -1156,7 +1139,7 @@ fn test_a_rebase_brings_in_the_target(c: Clock, r: Random) -> Result[(), Error] 
 }
 
 @test
-fn test_a_revert_lets_nothing_older_through(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_a_revert_lets_nothing_older_through(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, start) = begin(mut db)?
     stage_texts(mut db, s, ["1", "2", "3"])?
@@ -1203,7 +1186,7 @@ fn record(
     root: Digest,
     passed: bool,
     diagnostics: String,
-) -> Result[ReceiptId, Error] waits {
+) -> Result[ReceiptId, Error] {
     let request = RecordReceipt(
         edition,
         root,
@@ -1224,7 +1207,7 @@ fn record(
 }
 
 @test
-fn test_a_receipt_speaks_for_its_own_edition_only(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_a_receipt_speaks_for_its_own_edition_only(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["good", "bad"])?
@@ -1291,7 +1274,7 @@ fn test_a_receipt_speaks_for_its_own_edition_only(c: Clock, r: Random) -> Result
 }
 
 @test
-fn test_a_batch_over_a_limit_leaves_nothing(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_a_batch_over_a_limit_leaves_nothing(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["1"])?
@@ -1487,7 +1470,7 @@ fn test_bad_frames_are_refused() {
 }
 
 @test
-fn test_a_compiler_gets_what_it_asks_for(c: Clock, r: Random) -> Result[(), Error] waits {
+fn test_a_compiler_gets_what_it_asks_for(c: Clock, r: Random) -> Result[(), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     let normal = default_limits()
@@ -1684,11 +1667,7 @@ fn test_a_compiler_gets_what_it_asks_for(c: Clock, r: Random) -> Result[(), Erro
 
 type Gate = core.Client[core.Client[()]]
 
-fn parallel_patch(
-    take cap: store.SharedCapture,
-    take ready: Gate,
-    take text: String,
-) -> FilePatch waits {
+fn parallel_patch(take cap: store.SharedCapture, take ready: Gate, take text: String) -> FilePatch {
     let ro = result.unwrap(store.shared_read_only(cap))
     let snap = store.read_only_snapshot(ro)
     assert(store.version(snap) == store.shared_version(cap))
@@ -1727,8 +1706,8 @@ fn parallel_patch(
 
 fn measured(
     mut db: store.Db,
-    body: scoped[view] fn(mut store.Tx) -> Result[Ref, Error],
-) -> Result[(Ref, u64), Error] waits {
+    body: scoped[view] fn(mut store.Tx) -> Result[Ref, Error] nowait,
+) -> Result[(Ref, u64), Error] {
     let Committed(done) = store.run_scoped(mut db, Some(STEPS), body) ?=> Store else {
         fail("writer failed")
     }
@@ -1736,7 +1715,7 @@ fn measured(
     Ok((done.value, list.len(done.reads)))
 }
 
-fn prepare_revision(db: store.Db, s: Schema, tip: Ref) -> Result[PreparedEdit, Error] waits {
+fn prepare_revision(db: store.Db, s: Schema, tip: Ref) -> Result[PreparedEdit, Error] {
     let request = EditChange(
         project: "p",
         change: "draft",
@@ -1758,7 +1737,7 @@ fn prepared_sequence(
     mut db: store.Db,
     tasks: Tasks,
     out: Stdout,
-) -> Result[(Ref, PreparedEdit), Error] waits {
+) -> Result[(Ref, PreparedEdit), Error] {
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["base", "edited", "other"])?
     let seed = branch_with(mut db, s, "seed", package_files())?
@@ -1929,7 +1908,7 @@ fn prepared_sequence(
 }
 
 @test
-fn prepared_writers(tasks: Tasks, c: Clock, r: Random, out: Stdout) -> Result[(), Error] waits {
+fn prepared_writers(tasks: Tasks, c: Clock, r: Random, out: Stdout) -> Result[(), Error] {
     let (d, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 67108864)
     let opening = store.writer_opening(Directory, 536870912, store.default_settings())
     let mut db = store.open(tasks, d, c, r, opening) ?=> Store
@@ -1982,7 +1961,7 @@ fn package_files() -> List[source_tree.tree.Change] {
     take files
 }
 
-fn merge_reads(c: Clock, r: Random, prepared: bool) -> Result[(Ref, u64, u64), Error] waits {
+fn merge_reads(c: Clock, r: Random, prepared: bool) -> Result[(Ref, u64, u64), Error] {
     let mut db = memory(c, r)?
     let (s, _) = begin(mut db)?
     stage_texts(mut db, s, ["base", "left", "right"])?

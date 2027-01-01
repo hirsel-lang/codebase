@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/codebase_cli",
     version: "0.1.0",
-    min_hirsel: "0.6.0",
+    min_hirsel: "0.7.0",
     charge: ChargeV1,
     sources: [
         ("main.hirsel", "main"),
@@ -25,10 +25,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/source_tree",
                 major: 1,
-                root: "sha256:9057d907e3288c55a5cd0bfae798dd7408fe47650a1c7c0a6d4db400b86c6891",
+                root: "sha256:6b2594ab4ce75ec0a714cade8b3a76e97c3354197051f74931992c306831e9be",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/git",
-                    rev: "554fbcfde9564cc2a99d84cd70a3d837253dee4a",
+                    rev: "76d040208792bfe2336a5cd05fd3270ba7dc0472",
                     dir: Some("source_tree"),
                 ),
                 authority: [],

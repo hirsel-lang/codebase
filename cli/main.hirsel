@@ -314,7 +314,7 @@ fn initialize(
     mut db: store.Db,
     s: codebase.Schema,
     o: Options,
-) -> Result[codebase.Ref, codebase.Error] waits {
+) -> Result[codebase.Ref, codebase.Error] {
     let request = codebase.CreateProject(
         project: clone(o.project),
         target: value(o, "--target", "main"),
@@ -578,12 +578,12 @@ fn conflict_text(tx: store.Tx, s: codebase.Reads, id: u64) -> Result[String, cod
     Ok(take text)
 }
 
-fn writer(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[store.Db, codebase.Error] waits {
+fn writer(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[store.Db, codebase.Error] {
     let opening = store.writer_opening(Directory, 536870912, store.default_settings())
     Ok(store.open(tasks, d, c, r, opening) ?=> Store)
 }
 
-fn modify(mut db: store.Db, d: Dir, o: Options) -> Result[String, codebase.Error] waits {
+fn modify(mut db: store.Db, d: Dir, o: Options) -> Result[String, codebase.Error] {
     let s = codebase.open_schema(mut db)?
     if o.command == "init" {
         return Ok(describe(initialize(mut db, s, o)?))
@@ -623,7 +623,7 @@ fn run(
     tasks: Tasks,
     h: HostExec,
     out: Stdout,
-) -> Result[u8, codebase.Error] waits {
+) -> Result[u8, codebase.Error] {
     let dir = if o.command == "init" {
         std.dir.create_dir_all(d, o.store_path) ?=> |_| Failed("cannot create \(o.store_path)")
     } else {
@@ -671,7 +671,7 @@ pub fn main(
     h: HostExec,
     out: Stdout,
     err: Stderr,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let mut words: List[String] = []
     for i in 0u64 .. args.len(argv) {
         list.push(mut words, clone(option.unwrap(args.get(argv, i))))

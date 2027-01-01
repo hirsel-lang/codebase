@@ -207,7 +207,7 @@ fn snapshots(
     Ok(take input)
 }
 
-fn send_lsp(mut input: WriteHalf, text: String) -> Result[(), codebase.Error] waits {
+fn send_lsp(mut input: WriteHalf, text: String) -> Result[(), codebase.Error] {
     let size = string.byte_len(text)
     if size > 67108864 {
         return Error(Failed("merge exceeds the 64 MiB LSP limit"))
@@ -220,7 +220,7 @@ fn receive_lsp_chunk(
     mut output: ReadHalf,
     mut data: Bytes,
     amount: u64,
-) -> Result[(), codebase.Error] waits {
+) -> Result[(), codebase.Error] {
     list.reserve(mut data, amount)
     let n = host.recv_bounded(mut output, mut data, amount, Never)
         ?=> |_| Failed("cannot read LSP output")
@@ -234,7 +234,7 @@ fn read_lsp(
     mut output: ReadHalf,
     wanted: u64,
     mut buffered: Bytes,
-) -> Result[(String, Bytes), codebase.Error] waits {
+) -> Result[(String, Bytes), codebase.Error] {
     loop {
         let Some(marker) = list.find_bytes(buffered, 0, b"\r\n\r\n") else {
             if list.len(buffered) >= 8192 {
@@ -303,7 +303,7 @@ fn exchange_merge(
     mut input: WriteHalf,
     mut output: ReadHalf,
     files: String,
-) -> Result[String, codebase.Error] waits {
+) -> Result[String, codebase.Error] {
     send_lsp(
         mut input,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}",
@@ -383,7 +383,7 @@ pub fn report(p: Preview) -> MergeReport {
     )
 }
 
-pub fn analyze(mut p: Preview, take server: Spawned) -> Result[(), codebase.Error] waits {
+pub fn analyze(mut p: Preview, take server: Spawned) -> Result[(), codebase.Error] {
     let Spawned(take child, Some(take writer), Some(take reader), _) = take server else {
         return Error(Failed("merge requires compiler pipes"))
     }

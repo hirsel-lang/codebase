@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/codebase_export",
     version: "0.1.0",
-    min_hirsel: "0.6.0",
+    min_hirsel: "0.7.0",
     charge: ChargeV1,
     sources: [
         ("types.hirsel", "codebase_export"),
@@ -19,10 +19,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/source_tree",
                 major: 1,
-                root: "sha256:9057d907e3288c55a5cd0bfae798dd7408fe47650a1c7c0a6d4db400b86c6891",
+                root: "sha256:6b2594ab4ce75ec0a714cade8b3a76e97c3354197051f74931992c306831e9be",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/git",
-                    rev: "554fbcfde9564cc2a99d84cd70a3d837253dee4a",
+                    rev: "76d040208792bfe2336a5cd05fd3270ba7dc0472",
                     dir: Some("source_tree"),
                 ),
                 authority: [],
@@ -33,10 +33,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/git",
                 major: 1,
-                root: "sha256:ea4c14d4a7dec05ebd3027bd1566b4854eabd883cc2caa888a054ba02a4374d8",
+                root: "sha256:1cfccf9b026d3f24fefd2bbdb2517e149b2220cbac7b50d86d5b14a8f2a3ba61",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/git",
-                    rev: "5e1ec911f12d8e68d605944ad01dc99f88707293",
+                    rev: "76d040208792bfe2336a5cd05fd3270ba7dc0472",
                     dir: Some("git"),
                 ),
                 authority: [Dir, Tasks],
@@ -49,10 +49,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/cli",
                 major: 2,
-                root: "sha256:60189ad981f235e145223a6791e493e3f009c42c8c9849d740c998f2ee5b2dbf",
+                root: "sha256:af89040ba701533d6caab3eb8c65ba796d0c28b48ddb6f9f8d184a6c322a0cfd",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/cli",
-                    rev: "bd8842fd37d12665722fce9af4d31c8965c77435",
+                    rev: "dd95a173514490633ace9e5cbb97de14c58ca2a6",
                 ),
                 authority: [Stdout, Stderr, Env, Args],
             ),

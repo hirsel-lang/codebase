@@ -265,7 +265,7 @@ pub fn declare_chunked(mut d: store.Declare, chunk: u32) -> Result[Schema, store
 }
 
 /// Creates the collections in a new Store and finds them again in one that has them.
-pub fn open_schema(mut db: store.Db) -> Result[Schema, Error] waits {
+pub fn open_schema(mut db: store.Db) -> Result[Schema, Error] {
     Ok(store.bind_declaration(mut db, Migrate, declare_schema) ?=> Store)
 }
 
@@ -273,8 +273,8 @@ pub fn open_schema(mut db: store.Db) -> Result[Schema, Error] waits {
 /// `body` can run more than once. It must not hash or compile: do that before.
 pub fn commit[R](
     mut db: store.Db,
-    body: scoped[view] fn(mut store.Tx) -> Result[R, Error],
-) -> Result[R, Error] waits {
+    body: scoped[view] fn(mut store.Tx) -> Result[R, Error] nowait,
+) -> Result[R, Error] {
     let (value, ticket) = transact(mut db, body)?
     store.durable(mut db, ticket) ?=> Store
     Ok(take value)
@@ -283,8 +283,8 @@ pub fn commit[R](
 /// Runs `body` against the Store as it is now.
 pub fn look[R](
     db: store.Db,
-    body: scoped[view] fn(store.Tx) -> Result[R, Error],
-) -> Result[R, Error] waits {
+    body: scoped[view] fn(store.Tx) -> Result[R, Error] nowait,
+) -> Result[R, Error] {
     let reader = store.reader(db) ?=> Store
     look_at(reader, store.snapshot(db), STEPS, body)?
 }
@@ -306,7 +306,7 @@ pub fn pin_snapshot(
 
 /// Open one read-only view of a Codebase directory. The reader can pin up to
 /// `pin_bytes` bytes of cold pages. Open again to see subsequent writes.
-pub fn pinned(d: Dir, c: Clock, pin_bytes: u64) -> Result[Pin, Error] waits {
+pub fn pinned(d: Dir, c: Clock, pin_bytes: u64) -> Result[Pin, Error] {
     let opening = store.read_only_opening(d) ?=> Store
     let ro = store.open_read_only(d, c, opening) ?=> Store
     Ok(Pin(
@@ -320,8 +320,8 @@ pub fn pinned(d: Dir, c: Clock, pin_bytes: u64) -> Result[Pin, Error] waits {
 pub fn inspect[R](
     pin: Pin,
     steps: u64,
-    body: scoped[view] fn(store.Tx, Reads) -> Result[R, Error],
-) -> Result[R, Error] waits {
+    body: scoped[view] fn(store.Tx, Reads) -> Result[R, Error] nowait,
+) -> Result[R, Error] {
     look_at(
         pin.reader,
         pin.snapshot,
@@ -338,8 +338,8 @@ pub fn look_at[R](
     reader: store.Reader,
     snapshot: store.Snapshot,
     steps: u64,
-    body: scoped[view] fn(store.Tx) -> R,
-) -> Result[R, Error] waits {
+    body: scoped[view] fn(store.Tx) -> R nowait,
+) -> Result[R, Error] {
     let looked = store.look_scoped(reader, snapshot, Some(steps), body) ?=> Store
     match looked {
         Seen(take seen) => {
@@ -358,8 +358,8 @@ const STEPS: u64 = 1099511627776
 // Commits without waiting for the disk. A later durable ticket covers this one.
 fn transact[R](
     mut db: store.Db,
-    body: scoped[view] fn(mut store.Tx) -> Result[R, Error],
-) -> Result[(R, store.Ticket), Error] waits {
+    body: scoped[view] fn(mut store.Tx) -> Result[R, Error] nowait,
+) -> Result[(R, store.Ticket), Error] {
     match store.run_scoped(mut db, Some(STEPS), body) ?=> Store {
         Committed(take done) => {
             let store.Done(value: take value, ticket: ticket, ..) = take done

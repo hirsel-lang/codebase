@@ -325,7 +325,7 @@ pub fn import_tree(
     schema: Schema,
     request: ImportTree,
     limits: Limits,
-) -> Result[Ref, Error] waits {
+) -> Result[Ref, Error] {
     let keyed = option.is_some(request.request_key)
     let mut print: Bytes = if keyed {
         let mut p = printed("import_tree")
@@ -2428,7 +2428,7 @@ fn keep_in_batches(
     schema: Schema,
     edits: List[source_tree.tree.Change],
     delta: List[source_tree.directory.Directory],
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let mut from = 0u64
     while from < list.len(edits) {
         let mut to = from

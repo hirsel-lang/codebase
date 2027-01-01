@@ -29,7 +29,7 @@ fn integrate(
     h: HostExec,
     out: Stdout,
     o: Options,
-) -> Result[u8, codebase.Error] waits {
+) -> Result[u8, codebase.Error] {
     let job = MergeJob(
         dir,
         clock: c,
@@ -55,7 +55,7 @@ fn integrate(
     }
 }
 
-fn merge_unit(take job: MergeJob) -> Result[u8, MergeFailure] waits {
+fn merge_unit(take job: MergeJob) -> Result[u8, MergeFailure] {
     match merge_once(job) {
         Ok(status) => Ok(status),
         Error(why) => Error(
@@ -68,7 +68,7 @@ fn merge_unit(take job: MergeJob) -> Result[u8, MergeFailure] waits {
     }
 }
 
-fn merge_once(job: MergeJob) -> Result[u8, codebase.Error] waits {
+fn merge_once(job: MergeJob) -> Result[u8, codebase.Error] {
     let pin = codebase.pinned(job.dir, job.clock, PIN_BYTES)?
     let mut p = codebase.inspect(
         pin,

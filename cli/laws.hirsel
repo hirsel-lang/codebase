@@ -1,4 +1,4 @@
-fn run_cli(tasks: Tasks, x: Exec, args: List[String]) -> String waits {
+fn run_cli(tasks: Tasks, x: Exec, args: List[String]) -> String {
     let mut argv: List[Bytes] = []
     for arg in args {
         list.push(mut argv, raw(arg))
@@ -19,7 +19,7 @@ fn run_cli(tasks: Tasks, x: Exec, args: List[String]) -> String waits {
 }
 
 @test
-fn directory_import_survives_reopen(tasks: Tasks, x: Exec, c: Clock) waits {
+fn directory_import_survives_reopen(tasks: Tasks, x: Exec, c: Clock) {
     let dir = "import-\(host.mono_ns(c))"
     let _ = run_cli(tasks, x, ["init", clone(dir), "demo"])
     let args: List[String] = ["import", clone(dir), "demo", "fixture", "--key", "first"]
@@ -38,13 +38,13 @@ fn directory_import_survives_reopen(tasks: Tasks, x: Exec, c: Clock) waits {
     }
 }
 
-fn temp(d: Dir) -> Dir waits {
+fn temp(d: Dir) -> Dir {
     let mut name = string.with_capacity(64)
     string.push(mut name, "editions-")
     result.unwrap(host.mkdtemp(d, mut name))
 }
 
-fn start(mut db: store.Db) -> Result[(codebase.Schema, codebase.Ref), codebase.Error] waits {
+fn start(mut db: store.Db) -> Result[(codebase.Schema, codebase.Ref), codebase.Error] {
     let schema = codebase.open_schema(mut db)?
     let head = initialize(mut db, schema, parse(["init", "db", "p"])?)?
     Ok((schema, head))
@@ -55,7 +55,7 @@ fn import_files(
     s: codebase.Schema,
     head: codebase.Ref,
     take files: List[codebase.ImportFile],
-) -> Result[codebase.Ref, codebase.Error] waits {
+) -> Result[codebase.Ref, codebase.Error] {
     let request = codebase.ImportTree(
         project: "p",
         target: "main",
@@ -74,7 +74,7 @@ fn save_draft(
     head: codebase.Ref,
     path: String,
     data: Bytes,
-) -> Result[codebase.Ref, codebase.Error] waits {
+) -> Result[codebase.Ref, codebase.Error] {
     let limits = codebase.default_limits()
     let content = codebase.stage_blob(mut db, s, data, limits)?
     codebase.commit(
@@ -141,7 +141,7 @@ const SOURCE: String =
     #|fn example() { assert(true) }
     #|
 
-fn launch_tree(x: Exec, build: client.Build) -> Result[Spawned, codebase.Error] waits {
+fn launch_tree(x: Exec, build: client.Build) -> Result[Spawned, codebase.Error] {
     let launch = Launch(
         program: "hirsel",
         args: clone(build.argv),
@@ -159,7 +159,7 @@ fn compile_tree(
     x: Exec,
     pin: codebase.Pin,
     build: client.Build,
-) -> Result[client.Completed, codebase.Error] waits {
+) -> Result[client.Completed, codebase.Error] {
     Ok(
         client.communicate(
             pin,
@@ -220,7 +220,7 @@ fn receipt_pages_cross_sixty_four_without_crossing_editions(
     tasks: Tasks,
     c: Clock,
     r: Random,
-) -> Result[(), codebase.Error] waits {
+) -> Result[(), codebase.Error] {
     let dir = temp(d)
     let mut db = writer(dir, c, r, tasks)?
     let tables = store.bind_declaration(mut db, Migrate, declare_host) ?=> Store
@@ -379,7 +379,7 @@ fn pinned_reads_keep_one_view_across_writes(
     tasks: Tasks,
     c: Clock,
     r: Random,
-) -> Result[(), codebase.Error] waits {
+) -> Result[(), codebase.Error] {
     let dir = temp(d)
     let Error(Store(_)) = codebase.pinned(dir, c, PIN_BYTES) else {
         fail("opened an empty directory as Codebase")
@@ -490,7 +490,7 @@ fn import_program(
     s: codebase.Schema,
     first: codebase.Ref,
     source: String,
-) -> Result[codebase.Ref, codebase.Error] waits {
+) -> Result[codebase.Ref, codebase.Error] {
     let mut files: List[codebase.ImportFile] = []
     for (
         path,
@@ -515,7 +515,7 @@ fn host_finishes_a_checked_merge_only_on_the_original_refs(
     x: Exec,
     c: Clock,
     r: Random,
-) -> Result[(), codebase.Error] waits {
+) -> Result[(), codebase.Error] {
     let mut db = writer(temp(d), c, r, tasks)?
     let (s, first) = start(mut db)?
     let access = codebase.reads(s)
@@ -643,7 +643,7 @@ fn compiler_demands_pinned_content_and_keeps_good_receipts(
     x: Exec,
     c: Clock,
     r: Random,
-) -> Result[(), codebase.Error] waits {
+) -> Result[(), codebase.Error] {
     let dir = temp(d)
     let mut db = writer(dir, c, r, tasks)?
     let (s, first) = start(mut db)?
@@ -897,7 +897,7 @@ fn shape_path(i: u64) -> String {
     path
 }
 
-fn directory_count(db: store.Db) -> Result[u64, codebase.Error] waits {
+fn directory_count(db: store.Db) -> Result[u64, codebase.Error] {
     let table: store.Table[
         codebase.Digest,
         Bytes,
@@ -1009,7 +1009,7 @@ fn one_byte_changes_three_of_904_directories(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) -> Result[(), codebase.Error] waits {
+) -> Result[(), codebase.Error] {
     let dir = temp(d)
     let mut db = writer(dir, c, r, tasks)?
     let (schema, start_ref) = start(mut db)?

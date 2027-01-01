@@ -210,18 +210,14 @@ fn receive(
     mut data: Bytes,
     end: u64,
     until: Until,
-) -> Result[(), codebase.Error] waits {
+) -> Result[(), codebase.Error] {
     let Complete = std.net.read_exact_to(mut pipe, mut data, end, until) ?=> read_error else {
         return Error(Protocol(Truncated))
     }
     Ok(())
 }
 
-fn send_bytes(
-    mut input: WriteHalf,
-    response: Bytes,
-    until: Until,
-) -> Result[(), codebase.Error] waits {
+fn send_bytes(mut input: WriteHalf, response: Bytes, until: Until) -> Result[(), codebase.Error] {
     if let Error(why) = std.net.send_all(mut input, response, b"", until) {
         return Error(
             match why.cause {
@@ -257,7 +253,7 @@ fn serve(
     mut input: WriteHalf,
     mut output: ReadHalf,
     until: Until,
-) -> Result[Response, codebase.Error] waits {
+) -> Result[Response, codebase.Error] {
     let mut tree = codebase.compiler_tree(root)
     let mut demand = Demand(dirs: 0, files: 0, bytes: 0)
     loop {
@@ -329,7 +325,7 @@ fn run_child(
     take stdin: Option[WriteHalf],
     take stdout: Option[ReadHalf],
     until: Until,
-) -> Result[Response, codebase.Error] waits {
+) -> Result[Response, codebase.Error] {
     let mut child = take guard
     let (Some(take mut input), Some(take mut output)) = (take stdin, take stdout) else {
         return Error(Failed("compiler requires stdin and stdout pipes"))
@@ -359,7 +355,7 @@ type Diagnostics: send {
     error: Option[NetError],
 }
 
-fn drain(take half: ReadHalf, take until: Until) -> Diagnostics waits {
+fn drain(take half: ReadHalf, take until: Until) -> Diagnostics {
     let mut pipe = take half
     let mut data: Bytes = list.with_capacity(STDERR_LIMIT)
     let mut scratch: Bytes = list.with_capacity(SCRATCH)
@@ -383,7 +379,7 @@ fn drain(take half: ReadHalf, take until: Until) -> Diagnostics waits {
     Diagnostics(capture: std.exec.Capture(data: take data, truncated), error)
 }
 
-fn collect(take job: Option[Task[Diagnostics]], c: Clock) -> Diagnostics waits {
+fn collect(take job: Option[Task[Diagnostics]], c: Clock) -> Diagnostics {
     let empty = std.exec.Capture(data: [], truncated: false)
     let Some(take worker) = take job else {
         return Diagnostics(capture: take empty, error: None)
@@ -406,7 +402,7 @@ pub fn communicate(
     tasks: Tasks,
     c: Clock,
     deadline_ns: Option[u64],
-) -> Result[Completed, CompilerError] waits {
+) -> Result[Completed, CompilerError] {
     let Spawned(take proc, take stdin, take stdout, take err) = take child
     let guard = Running(proc: take proc, clock: c)
         ?=> |_| CompilerError(

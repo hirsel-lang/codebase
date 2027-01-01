@@ -2,7 +2,7 @@ const PIN_BYTES: u64 = 67108864
 
 const READ_STEPS: u64 = 1099511627776
 
-fn prepare(pin: codebase.Pin, o: Options) -> Result[client.Build, codebase.Error] waits {
+fn prepare(pin: codebase.Pin, o: Options) -> Result[client.Build, codebase.Error] {
     let mut args = client.compiler(o.command)
     args.member = value(o, "--member", ".")
     args.binary = value(o, "--hirsel-bin", "hirsel")
@@ -47,7 +47,7 @@ fn save_receipt(
     r: Random,
     tasks: Tasks,
     record: codebase.RecordReceipt,
-) -> Result[u64, codebase.Error] waits {
+) -> Result[u64, codebase.Error] {
     let mut db = writer(dir, c, r, tasks)?
     let s = codebase.open_schema(mut db)?
     let answer = codebase.commit(
@@ -64,7 +64,7 @@ fn start_compiler(
     h: HostExec,
     bin: String,
     take argv: List[Bytes],
-) -> Result[Spawned, codebase.Error] waits {
+) -> Result[Spawned, codebase.Error] {
     let command = HostCommand(
         args: take argv,
         inherit_env: true,
@@ -97,7 +97,7 @@ fn compile(
     h: HostExec,
     out: Stdout,
     o: Options,
-) -> Result[u8, codebase.Error] waits {
+) -> Result[u8, codebase.Error] {
     let pin = codebase.pinned(dir, c, PIN_BYTES)?
     let build = prepare(pin, o)?
     let child = start_compiler(h, build.binary, clone(build.argv))?

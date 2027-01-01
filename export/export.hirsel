@@ -16,7 +16,7 @@ pub fn export_target(
     target: String,
     destination: Dir,
     config: Config,
-) -> Result[Exported, Error] waits {
+) -> Result[Exported, Error] {
     let ref_name = resolve_ref_name(target, config.ref_name)?
     let initial_branch = initial_branch_for(ref_name, target)
     if config.history_page_size == 0 {
@@ -118,7 +118,7 @@ pub fn export_from_db(
     target: String,
     destination: Dir,
     config: Config,
-) -> Result[Exported, Error] waits {
+) -> Result[Exported, Error] {
     let reader = store.reader(db) ?=> Store
     let snapshot = store.snapshot(db)
     export_target(reader, snapshot, schema, project, target, destination, config)
@@ -133,7 +133,7 @@ pub fn export_from_read_only(
     target: String,
     destination: Dir,
     config: Config,
-) -> Result[Exported, Error] waits {
+) -> Result[Exported, Error] {
     let reader = store.read_only_reader(ro, READ_ONLY_PIN_BYTES) ?=> Store
     let snapshot = store.read_only_snapshot(ro)
     export_target(reader, snapshot, schema, project, target, destination, config)
@@ -179,7 +179,7 @@ pub fn write_snapshot(
     snapshot: TargetSnapshot,
     destination: Dir,
     config: Config,
-) -> Result[Exported, Error] waits {
+) -> Result[Exported, Error] {
     let ref_name = resolve_ref_name(snapshot.target, config.ref_name)?
     let initial_branch = initial_branch_for(ref_name, snapshot.target)
 
@@ -243,7 +243,7 @@ pub fn write_snapshot(
     ))
 }
 
-fn no_sign(_: Bytes) -> Result[Option[String], String] waits {
+fn no_sign(_: Bytes) -> Result[Option[String], String] {
     Ok(None)
 }
 
@@ -508,7 +508,7 @@ fn export_dir_pinned(
     mut repo: git.repository.Repository,
     mut blob_cache: Map[codebase.Digest, git.object.Id],
     mut tree_cache: Map[codebase.Digest, git.object.Id],
-) -> Result[git.object.Id, Error] waits {
+) -> Result[git.object.Id, Error] {
     if let Some(cached) = map.get(tree_cache, dir_id) {
         return Ok(clone(cached))
     }
@@ -608,7 +608,7 @@ fn export_dir_snapshot(
     mut repo: git.repository.Repository,
     mut blob_cache: Map[codebase.Digest, git.object.Id],
     mut tree_cache: Map[codebase.Digest, git.object.Id],
-) -> Result[git.object.Id, Error] waits {
+) -> Result[git.object.Id, Error] {
     if let Some(cached) = map.get(tree_cache, dir_id) {
         return Ok(clone(cached))
     }
@@ -676,7 +676,7 @@ fn open_or_init_repo(
     bare: bool,
     format: git.object.Format,
     initial_branch: String,
-) -> Result[git.repository.Repository, Error] waits {
+) -> Result[git.repository.Repository, Error] {
     if result.is_ok(host.stat(destination, "HEAD"))
         && result.is_ok(host.stat(destination, "objects")) {
         return Ok(git.repository.open(destination, destination, Verified) ?=> Git)
@@ -692,7 +692,7 @@ fn open_or_init_repo(
 fn read_existing_ref(
     mut repo: git.repository.Repository,
     ref_name: String,
-) -> Result[Option[git.object.Id], Error] waits {
+) -> Result[Option[git.object.Id], Error] {
     let Some(raw) = git.repository.stored_ref(repo, clone(ref_name)) ?=> Git else {
         return Ok(None)
     }
@@ -717,7 +717,7 @@ fn update_target_ref(
     existing: Option[git.object.Id],
     tip_commit: git.object.Id,
     committer: git.repository.Signature,
-) -> Result[RefOutcome, Error] waits {
+) -> Result[RefOutcome, Error] {
     match existing {
         None => {
             let edit = git.repository.RefEdit(

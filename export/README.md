@@ -20,10 +20,10 @@ Call `codebase.reads` once on the bound schema. The CLI does this after
 `store.bind_read_only`.
 
 - `default_config() -> Config` — SHA-1, non-bare initialization, `refs/heads/<target>`, `codebase.default_limits()`, 256-edition history pages.
-- `export_target(reader, snapshot, schema, project, target, destination, config) -> Result[Exported, Error] waits` — streams from a pinned read-only `(store.Reader, store.Snapshot)` using short `store.look_scoped` calls against `codebase`'s pinned read API (`resolve_target`, `walk_history`, `read_directory`, `read_blob_bytes`).
+- `export_target(reader, snapshot, schema, project, target, destination, config) -> Result[Exported, Error]` — streams from a pinned read-only `(store.Reader, store.Snapshot)` using short `store.look_scoped` calls against `codebase`'s pinned read API (`resolve_target`, `walk_history`, `read_directory`, `read_blob_bytes`).
 - `export_from_db(db, schema, project, target, destination, config)` — pins `(store.reader(db), store.snapshot(db))` once and calls `export_target`.
 - `export_from_read_only(ro, schema, project, target, destination, config)` — pins a `store.ReadOnly` handle and calls `export_target`.
-- `collect_target(tx, schema, project, target, config) -> Result[TargetSnapshot, Error]` and `write_snapshot(snapshot, destination, config) -> Result[Exported, Error] waits` — two-step API for callers already inside a read-only `store.Tx`.
+- `collect_target(tx, schema, project, target, config) -> Result[TargetSnapshot, Error]` and `write_snapshot(snapshot, destination, config) -> Result[Exported, Error]` — two-step API for callers already inside a read-only `store.Tx`.
 
 ### CLI
 

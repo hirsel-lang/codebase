@@ -3,7 +3,7 @@ fn memory_db(c: Clock, r: Random) -> Result[store.Db, Error] {
     Ok(store.memory(c, r, opening) ?=> Store)
 }
 
-fn fresh_subdir(root: Dir, name: String) -> Result[Dir, Error] waits {
+fn fresh_subdir(root: Dir, name: String) -> Result[Dir, Error] {
     let _ = std.dir.create_dir_all(root, clone(name))
         ?=> |_| Git("cannot create test directory \(name)")
     Ok(host.open_dir(root, clone(name)) ?=> |_| Git("cannot open test directory \(name)"))
@@ -44,15 +44,12 @@ fn placed_entry(next: source_tree.tree.Next) -> source_tree.directory.Entry {
     }
 }
 
-fn stage_raw(mut db: store.Db, schema: codebase.Schema, data: Bytes) -> Result[(), Error] waits {
+fn stage_raw(mut db: store.Db, schema: codebase.Schema, data: Bytes) -> Result[(), Error] {
     let _ = codebase.stage_blob(mut db, schema, data, codebase.default_limits()) ?=> Codebase
     Ok(())
 }
 
-fn setup_rich_project(
-    mut db: store.Db,
-    schema: codebase.Schema,
-) -> Result[codebase.Ref, Error] waits {
+fn setup_rich_project(mut db: store.Db, schema: codebase.Schema) -> Result[codebase.Ref, Error] {
     let head0 = codebase.commit(
         mut db,
         scoped fn(mut tx: store.Tx) -> Result[codebase.Ref, codebase.Error] {
@@ -348,7 +345,7 @@ fn test_export_topology_modes_determinism_advance_and_diverged_ref(
     d: Dir,
     c: Clock,
     r: Random,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let mut db = memory_db(c, r)?
     let schema = codebase.open_schema(mut db) ?=> Codebase
     let access = codebase.reads(schema)
@@ -605,7 +602,7 @@ fn test_failed_export_rejects_invalid_inputs_without_mutating_target(
     d: Dir,
     c: Clock,
     r: Random,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let mut db = memory_db(c, r)?
     let schema = codebase.open_schema(mut db) ?=> Codebase
     let access = codebase.reads(schema)
@@ -743,7 +740,7 @@ fn test_shared_bytes_modes_custom_ref_sha256_symbolic_ref_and_pinned_snapshot(
     d: Dir,
     c: Clock,
     r: Random,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let mut db = memory_db(c, r)?
     let schema = codebase.open_schema(mut db) ?=> Codebase
     let access = codebase.reads(schema)

@@ -12,7 +12,7 @@ This document defines the standalone public library surface of `hirsel.ai/codeba
   - Dependencies:
     - `("std", Toolchain(package: "std", major: 1, authority: []))`
     - `("store", Toolchain(package: "store", major: 1, authority: []))`
-    - `("source_tree", Published(...))` pinned from `git+https://github.com/hirsel-lang/git?dir=source_tree#554fbcfde9564cc2a99d84cd70a3d837253dee4a`
+    - `("source_tree", Published(...))` pinned from `git+https://github.com/hirsel-lang/git?dir=source_tree#76d040208792bfe2336a5cd05fd3270ba7dc0472`
   - Zero Git, OS, UI, auth, network, or compiler-process dependencies.
 - **CLI and optional exporter:** Both use `Path(package: "hirsel.ai/codebase", major: 0, path: "../core", authority: [Dir, Clock, Tasks])` and the same pinned `source_tree`. Codebase core has no Git dependency.
 - **[Optional compiler and integration client](../client/README.md)** uses the same core schema and takes compiler processes from the host.
@@ -172,20 +172,20 @@ pub fn declare_schema(mut d: store.Declare) -> Result[Schema, store.Error]
 pub fn declare_chunked(mut d: store.Declare, chunk: u32) -> Result[Schema, store.Error]
 
 /// Creates the collections in a new Store and finds them again in one that has them.
-pub fn open_schema(mut db: store.Db) -> Result[Schema, Error] waits
+pub fn open_schema(mut db: store.Db) -> Result[Schema, Error]
 
 /// Runs `body` in one transaction and returns once its writes are durable. An error undoes them.
 /// `body` can run more than once. It must not hash or compile: do that before.
 pub fn commit[R](
     mut db: store.Db,
-    body: scoped[view] fn(mut store.Tx) -> Result[R, Error],
-) -> Result[R, Error] waits
+    body: scoped[view] fn(mut store.Tx) -> Result[R, Error] nowait,
+) -> Result[R, Error]
 
 /// Runs `body` against the Store as it is now.
 pub fn look[R](
     db: store.Db,
-    body: scoped[view] fn(store.Tx) -> Result[R, Error],
-) -> Result[R, Error] waits
+    body: scoped[view] fn(store.Tx) -> Result[R, Error] nowait,
+) -> Result[R, Error]
 
 pub opaque type Pin
 
@@ -195,20 +195,20 @@ pub fn pin_snapshot(
     access: Reads,
 ) -> Pin
 
-pub fn pinned(d: Dir, c: Clock, pin_bytes: u64) -> Result[Pin, Error] waits
+pub fn pinned(d: Dir, c: Clock, pin_bytes: u64) -> Result[Pin, Error]
 
 pub fn inspect[R](
     pin: Pin,
     steps: u64,
-    body: scoped[view] fn(store.Tx, Reads) -> Result[R, Error],
-) -> Result[R, Error] waits
+    body: scoped[view] fn(store.Tx, Reads) -> Result[R, Error] nowait,
+) -> Result[R, Error]
 
 pub fn look_at[R](
     reader: store.Reader,
     snapshot: store.Snapshot,
     steps: u64,
-    body: scoped[view] fn(store.Tx) -> R,
-) -> Result[R, Error] waits
+    body: scoped[view] fn(store.Tx) -> R nowait,
+) -> Result[R, Error]
 ```
 
 Open a read-only directory once with `pinned`. It binds the existing schema
@@ -449,7 +449,7 @@ pub fn stage_blob(
     schema: Schema,
     data: Bytes,
     limits: Limits,
-) -> Result[Content, Error] waits
+) -> Result[Content, Error]
 
 /// Stores the target of a symbolic link, as `stage_blob` does for a file. Edits store the targets
 /// they name themselves.
@@ -458,7 +458,7 @@ pub fn stage_link(
     schema: Schema,
     target: Bytes,
     limits: Limits,
-) -> Result[Content, Error] waits
+) -> Result[Content, Error]
 
 /// As `stage_blob`, in the caller's transaction. The Store refuses a transaction of more than about
 /// 16 MiB.
@@ -740,7 +740,7 @@ pub fn import_tree(
     schema: Schema,
     request: ImportTree,
     limits: Limits,
-) -> Result[Ref, Error] waits
+) -> Result[Ref, Error]
 
 /// Starts a change from a target's head or from any edition of the project. Its generation starts
 /// at 1.
@@ -1049,5 +1049,5 @@ pub fn serve_request(
     mut tree: CompilerTree,
     request: Request,
     limits: Limits,
-) -> Result[Option[Reply], Error] waits
+) -> Result[Option[Reply], Error]
 ```

@@ -9,7 +9,7 @@ fn fixture(mode: String, name: String) -> Launch {
     )
 }
 
-fn setup(c: Clock, r: Random) -> Result[(codebase.Pin, Build), codebase.Error] waits {
+fn setup(c: Clock, r: Random) -> Result[(codebase.Pin, Build), codebase.Error] {
     let opening = store.writer_opening(Memory, 67108864, store.default_settings())
     let mut db = store.memory(c, r, opening) ?=> Store
     let s = codebase.open_schema(mut db)?
@@ -41,7 +41,7 @@ fn setup(c: Clock, r: Random) -> Result[(codebase.Pin, Build), codebase.Error] w
 }
 
 @test
-fn drains_compiler_stderr(c: Clock, r: Random, x: Exec, tasks: Tasks) waits {
+fn drains_compiler_stderr(c: Clock, r: Random, x: Exec, tasks: Tasks) {
     let (pin, build) = result.unwrap(setup(c, r))
     let child = result.unwrap(exec.spawn(x, fixture("noisy", "noisy-\(host.mono_ns(c))")))
     let ran = communicate(
@@ -64,7 +64,7 @@ fn drains_compiler_stderr(c: Clock, r: Random, x: Exec, tasks: Tasks) waits {
 }
 
 @test
-fn stops_after_bad_frame(c: Clock, r: Random, x: Exec, tasks: Tasks) waits {
+fn stops_after_bad_frame(c: Clock, r: Random, x: Exec, tasks: Tasks) {
     let (pin, build) = result.unwrap(setup(c, r))
     let name = "bad-\(host.mono_ns(c))"
     let child = result.unwrap(exec.spawn(x, fixture("bad", name)))
@@ -88,7 +88,7 @@ fn stops_after_bad_frame(c: Clock, r: Random, x: Exec, tasks: Tasks) waits {
     assert_stopped(tasks, x, c, name)
 }
 
-fn assert_stopped(tasks: Tasks, x: Exec, c: Clock, name: String) waits {
+fn assert_stopped(tasks: Tasks, x: Exec, c: Clock, name: String) {
     let probe = std.exec.output(
         tasks,
         x,
@@ -103,7 +103,7 @@ fn assert_stopped(tasks: Tasks, x: Exec, c: Clock, name: String) waits {
 }
 
 @test
-fn deadline_covers_frame_and_eof(c: Clock, r: Random, x: Exec, tasks: Tasks) waits {
+fn deadline_covers_frame_and_eof(c: Clock, r: Random, x: Exec, tasks: Tasks) {
     let (pin, build) = result.unwrap(setup(c, r))
     for mode in ["silent", "tail"] {
         let name = "\(mode)-\(host.mono_ns(c))"
@@ -137,7 +137,7 @@ fn cancellable(
     tasks: Tasks,
     take name: String,
     take ready: Sender[()],
-) waits {
+) {
     let (pin, build) = result.unwrap(setup(c, r))
     let Spawned(
         take proc,
@@ -157,7 +157,7 @@ fn cancellable(
 }
 
 @test
-fn cancellation_ends_compiler(c: Clock, r: Random, x: Exec, tasks: Tasks) waits {
+fn cancellation_ends_compiler(c: Clock, r: Random, x: Exec, tasks: Tasks) {
     let name = "cancel-\(host.mono_ns(c))"
     let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1)
     let worker = task.spawn(

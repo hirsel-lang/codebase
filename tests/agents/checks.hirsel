@@ -106,7 +106,7 @@ fn build(
     root: String,
     history: String,
     warm: bool,
-) -> Result[(String, u64), String] waits {
+) -> Result[(String, u64), String] {
     no_checkout(e)?
     let mut args = job(e, "build", id, history)
     if warm {
@@ -173,7 +173,7 @@ fn law(
     root: String,
     history: String,
     pass: bool,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     no_checkout(e)?
     let ran = timed(
         e,
@@ -204,7 +204,7 @@ fn law(
     Ok(())
 }
 
-fn overlap(e: Run, a: String, b: String) -> Result[(), String] waits {
+fn overlap(e: Run, a: String, b: String) -> Result[(), String] {
     let words = job(e, "test", 4, "b-tests")
     let start = host.mono_ns(e.clock)
     let Spawned(

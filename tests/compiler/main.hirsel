@@ -1,4 +1,4 @@
-pub fn main(d: Dir, c: Clock, out: Stdout, err: Stderr, argv: Args) -> Result[(), Exit] waits {
+pub fn main(d: Dir, c: Clock, out: Stdout, err: Stderr, argv: Args) -> Result[(), Exit] {
     let mode = option.unwrap(args.get(argv, 0))
     let name = option.unwrap(args.get(argv, 1))
     let file = std.file.open(d, name, Append) ?=> |_| Exit(status: 2)
