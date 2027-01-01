@@ -1,4 +1,4 @@
-pub type Side: key = Before | After
+pub type Side: codec + buildable + key = Before | After
 
 pub type Edit =
     Set(Version, Bytes)

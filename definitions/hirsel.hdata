@@ -8,9 +8,20 @@ pkg_v1.Package(
         ("query.hirsel", "definitions"),
         ("edit.hirsel", "definitions"),
         ("rename.hirsel", "definitions"),
+        ("tools.hirsel", "definitions"),
         ("store.hirsel", "definitions"),
     ],
     dependencies: [
+        (
+            "client",
+            Path(
+                package: "hirsel.ai/codebase_client",
+                major: 0,
+                path: "../client",
+                authority: [Dir, Clock, Tasks, Exec, Net],
+            ),
+        ),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
         (
             "codebase",
             Path(

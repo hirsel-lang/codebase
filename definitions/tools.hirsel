@@ -1,0 +1,303 @@
+/// Keep the draft between calls. The compiler capabilities are used only for
+/// an explicit affected-tests request or a rename, never to check a save.
+pub type Session {
+    schema: codebase.Schema,
+    draft: Draft,
+    author: String,
+    tests: client.TestHost,
+    resolver: own fn() -> Resolver nowait,
+}
+
+pub type Tool {
+    name: String,
+    description: String,
+    input_schema: String,
+    call: own fn(mut store.Db, mut Session, String) -> String,
+}
+
+pub type MatchBy: codec + buildable = ByName | Text | Regex
+
+pub type FindInput: codec + buildable {
+    query: String,
+    by: MatchBy,
+}
+
+pub type ReadItem: codec + buildable {
+    address: String,
+    range: Option[(u64, u64)],
+}
+
+pub type ReadInput: codec + buildable {
+    items: List[ReadItem]
+}
+
+pub type Target: codec + buildable {
+    address: String,
+    version: String
+}
+
+pub type Replacement: codec + buildable {
+    target: Target,
+    old: String,
+    text: String
+}
+
+pub type Rewrite: codec + buildable {
+    target: Target,
+    text: String
+}
+
+pub type Creation: codec + buildable {
+    entry: String,
+    text: String
+}
+
+pub type Addition: codec + buildable {
+    anchor: Target,
+    side: Side,
+    text: String
+}
+
+pub type Relocation: codec + buildable {
+    target: Target,
+    anchor: Target,
+    side: Side
+}
+
+pub type Renaming: codec + buildable {
+    target: Target,
+    name: String
+}
+
+pub type Action: codec + buildable =
+    ReplaceText(Replacement)
+    | SetText(Rewrite)
+    | DeleteItem(Target)
+    | CreateEntry(Creation)
+    | AddItem(Addition)
+    | MoveItem(Relocation)
+    | RenameItem(Renaming)
+
+pub type EditInput: codec + buildable {
+    message: String,
+    edits: List[Action]
+}
+
+pub type TestsInput: codec + buildable {}
+
+fn show_version(v: Version) -> String {
+    "\(v.address) version \(std.digest.to_hex(v.digest))"
+}
+
+fn show_reading(item: Reading) -> String {
+    let label = "\(show_version(item.version)) (\(item.size) bytes)"
+    if let Some(text) = string.view_utf8(item.data) {
+        return "\(label)\n\(text)"
+    }
+    "\(label) base64\n\(std.base64.encode_string(item.data))"
+}
+
+fn refusal(why: Failure) -> String {
+    match why {
+        Missing(name) => "No match for \(name). Find the current name and read it again.",
+        Ambiguous(choices) => {
+            let mut out = "Ambiguous name. Use one of these addresses\n"
+            std.string.join(mut out, choices, "\n")
+            take out
+        },
+        Outdated(
+            item,
+        ) => "Nothing saved. Review this current text and retry with its version\n\(show_reading(item))",
+        Syntax(p) => "Nothing saved. \(p.entry) bytes \(p.start)..\(p.end) — \(p.message)",
+        Invalid(reason) => "Request refused. \(reason)",
+        Storage(error) => {
+            if let Failed(message) = error {
+                return "Request failed. \(message)"
+            }
+            if let InvalidPath(name) = error {
+                return "Invalid entry name \(name)"
+            }
+            "Codebase could not complete the request."
+        },
+    }
+}
+
+fn lookup_tool(
+    mut db: store.Db,
+    mut session: Session,
+    input: FindInput,
+) -> Result[String, Failure] {
+    let search = match input.by {
+        ByName => Name(clone(input.query)),
+        Text => Exact(clone(string.as_bytes(input.query))),
+        Regex => Pattern(clone(input.query)),
+    }
+    let hits = find(current(session.draft), search)?
+    if list.is_empty(hits) {
+        return Ok("No matches.")
+    }
+    let mut out = ""
+    for h in hits {
+        string.push(mut out, "\(show_version(h.version)) bytes \(h.start)..\(h.end)\n")
+    }
+    Ok(take out)
+}
+
+fn read_tool(mut db: store.Db, mut session: Session, input: ReadInput) -> Result[String, Failure] {
+    if list.is_empty(input.items) {
+        return Error(Invalid("Supply at least one address."))
+    }
+    let mut requests: List[Request] = []
+    for item in input.items {
+        list.push(mut requests, Request(address: clone(item.address), range: item.range))
+    }
+    let mut out = ""
+    for item in read(current(session.draft), requests)? {
+        if !string.is_empty(out) {
+            string.push(mut out, "\n\n")
+        }
+        string.push(mut out, show_reading(item))
+    }
+    Ok(take out)
+}
+
+fn expected(t: Target) -> Result[Version, Failure] {
+    let digest = std.digest.from_hex(t.version)
+        ?=> |_| Invalid("Use the full version from read for \(t.address).")
+    Ok(Version(address: clone(t.address), digest))
+}
+
+fn action(session: Session, a: Action) -> Result[Edit, Failure] {
+    match a {
+        ReplaceText(
+            r,
+        ) => Ok(Replace(
+            expected(r.target)?,
+            clone(string.as_bytes(r.old)),
+            clone(string.as_bytes(r.text)),
+        )),
+        SetText(r) => Ok(Set(expected(r.target)?, clone(string.as_bytes(r.text)))),
+        DeleteItem(t) => Ok(Delete(expected(t)?)),
+        CreateEntry(r) => Ok(Create(clone(r.entry), clone(string.as_bytes(r.text)))),
+        AddItem(r) => Ok(Add(expected(r.anchor)?, r.side, clone(string.as_bytes(r.text)))),
+        MoveItem(r) => Ok(Move(expected(r.target)?, expected(r.anchor)?, r.side)),
+        RenameItem(r) => Ok(Rename(expected(r.target)?, clone(r.name), session.resolver())),
+    }
+}
+
+fn edit_tool(mut db: store.Db, mut session: Session, input: EditInput) -> Result[String, Failure] {
+    if list.is_empty(input.edits) {
+        return Error(Invalid("Supply at least one edit."))
+    }
+    let mut batch: List[Edit] = []
+    for a in input.edits {
+        list.push(mut batch, action(session, a)?)
+    }
+    let report = edit(
+        mut db,
+        session.schema,
+        mut session.draft,
+        batch,
+        session.author,
+        input.message,
+    )?
+    let mut out = "Saved edition \(tip(session.draft).edition).\n"
+    for (before, after) in report.renames {
+        string.push(mut out, "Renamed \(before) to \(after)\n")
+    }
+    for address in report.removed {
+        string.push(mut out, "Removed \(address)\n")
+    }
+    for v in report.versions {
+        string.push(mut out, "\(show_version(v))\n")
+    }
+    Ok(take out)
+}
+
+pub fn affected_tests(
+    db: store.Db,
+    schema: codebase.Schema,
+    work: Draft,
+    compiler: client.TestHost,
+) -> Result[client.AffectedTests, Failure] {
+    let reader = store.reader(db) ?=> |why| Storage(Store(take why))
+    let pin = codebase.pin_snapshot(take reader, store.snapshot(db), codebase.reads(schema))
+    Ok(client.affected_tests(pin, work.change, compiler) ?=> Storage)
+}
+
+fn tests_tool(
+    mut db: store.Db,
+    mut session: Session,
+    input: TestsInput,
+) -> Result[String, Failure] {
+    let answer = affected_tests(db, session.schema, session.draft, session.tests)?
+    let status = if answer.complete {
+        "Comparison complete."
+    } else {
+        "Comparison incomplete. Other tests may also be affected."
+    }
+    let mut out = "Affected tests for edition \(tip(session.draft).edition) since edition \(session.draft.change.base). \(status)\n"
+    if list.is_empty(answer.tests) {
+        string.push(mut out, "No tests selected.")
+    }
+    std.string.join(mut out, answer.tests, "\n")
+    Ok(take out)
+}
+
+fn tool[T: codec + buildable](
+    name: String,
+    description: String,
+    take run: own fn(mut store.Db, mut Session, T) -> Result[String, Failure],
+) -> Tool {
+    let format: std.json.Format[T] = result.unwrap(std.json.interop(RejectUnknown))
+    let mut schema: Bytes = []
+    result.unwrap(runner.json_schema_export.write(std.json.plan(format), mut schema, []))
+    Tool(
+        name: clone(name),
+        description: clone(description),
+        input_schema: result.unwrap(string.from_utf8(take schema)),
+        call: fn(mut db: store.Db, mut session: Session, input: String) -> String {
+            let args = match std.json.from_string_in_scope(format, input) {
+                Ok(take value) => take value,
+                Error(
+                    Input(at, path, _),
+                ) => return "Invalid arguments at \(path) byte \(at). See the tool input schema.",
+                Error(
+                    std.json.Schema(..)
+                        | std.json.CodecFormat(..)
+                        | std.json.LengthOverflow
+                        | std.json.Capacity(..),
+                ) => return "Cannot decode tool input.",
+            }
+            match run(mut db, mut session, args) {
+                Ok(take text) => take text,
+                Error(why) => refusal(why),
+            }
+        },
+    )
+}
+
+pub fn tools() -> List[Tool] {
+    [
+        tool(
+            "find",
+            "Find a definition or entry by name, exact Text or Regex, including comments and strings. Returns addresses, versions and byte ranges.",
+            lookup_tool,
+        ),
+        tool(
+            "read",
+            "Read exact text and current versions by address. Optional ranges are [start, end) byte offsets. Use the full version for edits.",
+            read_tool,
+        ),
+        tool(
+            "edit",
+            "Save one atomic batch against versions from read. ReplaceText needs one exact match. SetText replaces a whole item. RenameItem updates resolved function or constant uses. Saving does not type-check.",
+            edit_tool,
+        ),
+        tool(
+            "affected_tests",
+            "Ask Hirsel which tests this draft affects since its base edition. Reports comparison completeness and runs no tests.",
+            tests_tool,
+        ),
+    ]
+}

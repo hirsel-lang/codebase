@@ -1,0 +1,183 @@
+/// The compiler profile "hirsel" runs in the directory "work" bound to scratch.
+pub type TestHost {
+    scratch: Dir,
+    compiler: Exec,
+    tasks: Tasks,
+    package_store: Option[String],
+}
+
+pub type AffectedTests: key {
+    tests: List[String],
+    complete: bool,
+}
+
+type SelectedTest: codec + buildable {
+    definition: String
+}
+
+type Selection: codec + buildable {
+    mode: String,
+    scope: String,
+    complete: bool,
+    tests: List[SelectedTest],
+}
+
+type Explanation: codec + buildable {
+    command: String,
+    contract: String,
+    exit: u64,
+    result: Selection,
+}
+
+fn selection(data: Bytes) -> Result[AffectedTests, codebase.Error] {
+    let format: std.json.Format[Explanation] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let Some(text) = string.view_utf8(data) else {
+        return Error(Failed("expected compiler JSON"))
+    }
+    let report = std.json.from_string_in_scope(format, text)
+        ?=> |_| Failed("invalid test explanation")
+    if report.command != "test"
+        || report.contract != "read"
+        || report.exit != 0
+        || report.result.mode != "explain"
+        || report.result.scope != "affected" {
+        return Error(Failed("expected a successful affected test explanation"))
+    }
+    let mut tests: List[String] = []
+    for row in report.result.tests {
+        list.push(mut tests, clone(row.definition))
+    }
+    Ok(AffectedTests(tests: take tests, complete: report.result.complete))
+}
+
+// This command accepts two workspace directories. Its snapshot digest identifies
+// a compiler selection, which is different from a Codebase tree digest.
+fn inputs(pin: codebase.Pin, root: codebase.Digest, dir: Dir) -> Result[(), codebase.Error] {
+    let limits = codebase.default_limits()
+    let mut cursor: Option[String] = None
+    loop {
+        let page = codebase.inspect(
+            pin,
+            1099511627776,
+            scoped fn(
+                tx: store.Tx,
+                s: codebase.Reads,
+            ) -> Result[codebase.TreePage, codebase.Error] {
+                codebase.list_tree_page(tx, s, root, cursor, 256, limits)
+            },
+        )?
+        for (path, leaf) in page.entries {
+            let Leaf(kind, id, ..) = leaf else {
+                return Error(InvalidPath(clone(path)))
+            }
+            let data = codebase.inspect(
+                pin,
+                1099511627776,
+                scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[Bytes, codebase.Error] {
+                    codebase.read_blob_bytes(tx, s, id, limits)
+                },
+            )?
+            if let Some(parent) = std.path.parent(path) {
+                let _ = std.dir.create_dir_all(dir, parent) ?=> |_| InvalidPath(clone(path))
+            }
+            if kind == Link {
+                let name = std.dir.raw_path(raw(path)) ?=> |_| InvalidPath(clone(path))
+                std.dir.create_link(dir, name, data) ?=> |_| Failed("cannot stage link \(path)")
+            } else if kind == Executable {
+                let name = std.dir.raw_path(raw(path)) ?=> |_| InvalidPath(clone(path))
+                let mut file = std.dir.create_executable(dir, name)
+                    ?=> |_| Failed("cannot create executable \(path)")
+                std.file.write_all(mut file, data) ?=> |_| Failed("cannot stage \(path)")
+                std.file.close(take file) ?=> |_| Failed("cannot close \(path)")
+            } else {
+                std.file.write(dir, path, data) ?=> |_| Failed("cannot stage \(path)")
+            }
+        }
+        cursor = clone(page.next_cursor)
+        if option.is_none(view cursor) {
+            return Ok(())
+        }
+    }
+}
+
+fn explain_tests(
+    pin: codebase.Pin,
+    runtime: TestHost,
+    path: String,
+    base: codebase.Digest,
+    head: codebase.Digest,
+) -> Result[AffectedTests, codebase.Error] {
+    let before = "\(path)/base"
+    let after = "\(path)/head"
+    for (name, root) in [(clone(before), base), (clone(after), head)] {
+        let dir = std.dir.create_dir_all(runtime.scratch, name)
+            ?=> |_| Failed("cannot stage compiler inputs")
+        inputs(pin, root, dir)?
+    }
+    let mut argv: List[
+        Bytes,
+    ] = [
+        b"test",
+        b"--workspace",
+        raw(after),
+        b"--affected",
+        b"--since",
+        raw(before),
+        b"--explain",
+        b"--json",
+        b"--offline",
+    ]
+    if let Some(store) = runtime.package_store {
+        list.push(mut argv, b"--package-store")
+        list.push(mut argv, raw(store))
+    }
+    let launch = Launch(
+        program: "hirsel",
+        dir: "work",
+        path: "",
+        args: take argv,
+        env: [],
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let done = std.exec.output(
+        runtime.tasks,
+        runtime.compiler,
+        launch,
+        bytes 16777216,
+        bytes STDERR_LIMIT,
+        Never,
+    )
+        ?=> |_| Failed("cannot run hirsel test --explain")
+    let Exited(0) = done.termination else {
+        return Error(Failed(
+            "\(string.lossy_utf8(done.stdout.data))\(string.lossy_utf8(done.stderr.data))",
+        ))
+    }
+    if done.stdout.truncated {
+        return Error(Failed("test explanation exceeds capture limit"))
+    }
+    selection(done.stdout.data)
+}
+
+/// Ask Hirsel about exactly the two editions of this change, without running tests.
+pub fn affected_tests(
+    pin: codebase.Pin,
+    change: codebase.Change,
+    runtime: TestHost,
+) -> Result[AffectedTests, codebase.Error] {
+    let base = codebase.inspect(
+        pin,
+        1099511627776,
+        scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[codebase.Digest, codebase.Error] {
+            Ok(option.unwrap(roots(tx, s, change.project, change.tip, Some(change.base))?))
+        },
+    )?
+    let prefix = "test-inputs-"
+    let mut name = string.with_capacity(string.byte_len(prefix) + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, prefix)
+    let _ = std.dir.create_temp(runtime.scratch, mut name)
+        ?=> |_| Failed("cannot allocate compiler input directory")
+    let answer = explain_tests(pin, runtime, name, base, change.tip.root)
+    std.dir.remove_all(runtime.scratch, name) ?=> |_| Failed("cannot remove compiler inputs")
+    take answer
+}

@@ -239,3 +239,22 @@ fn cancellation_ends_compiler(c: Clock, r: Random, x: Exec, tasks: Tasks) {
     }
     assert_stopped(tasks, x, c, name)
 }
+
+@test
+fn affected_tests_keep_the_compilers_uncertainty() -> Result[(), codebase.Error] {
+    let reply = selection(
+        b"{\"command\":\"test\",\"contract\":\"read\",\"exit\":0,\"result\":{\"mode\":\"explain\",\"scope\":\"affected\",\"complete\":false,\"requested\":[\"p@1/m/a\",\"p@1/m/b\"],\"tests\":[{\"definition\":\"p@1/m/b\",\"seed\":null}]}}",
+    )?
+    assert(!reply.complete && reply.tests == ["p@1/m/b"])
+    for complete in [true, false] {
+        let empty = selection(raw(
+            "{\"command\":\"test\",\"contract\":\"read\",\"exit\":0,\"result\":{\"mode\":\"explain\",\"scope\":\"affected\",\"complete\":\(complete),\"tests\":[]}}",
+        ))?
+        assert(empty.complete == complete && list.is_empty(empty.tests))
+    }
+    let unknown = selection(
+        b"{\"command\":\"test\",\"contract\":\"read\",\"exit\":0,\"result\":{\"mode\":\"explain\",\"scope\":\"affected\",\"tests\":[]}}",
+    )
+    assert(result.is_err(unknown))
+    Ok(())
+}

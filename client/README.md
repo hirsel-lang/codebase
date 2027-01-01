@@ -117,3 +117,30 @@ and requires an output digest exactly when the build succeeds.
 The [consumer laws](../cli/laws.hirsel) use a live writer, pin before a
 target move, record the old build, and check both stale completion paths
 around a real language-server comparison.
+
+## Affected tests
+
+`client.affected_tests(pin, change, test_host)` asks the compiler which
+tests the change affects since `change.base`. It returns `tests` and
+`complete` from the explanation. An incomplete list can omit tests.
+A failed command returns an error. This query runs no test bodies, writes
+no pass receipt and never runs on save.
+
+```hirsel
+let test_host = client.TestHost(
+    scratch: dir, compiler: x, tasks, package_store: Some("packages"),
+)
+let answer = client.affected_tests(pin, change, test_host)?
+```
+
+Bind the `hirsel` Exec profile's `work` directory to the same writable
+directory as `scratch`. Supply `CreateLink` or `CreateExecutable` rights
+when the editions contain those kinds of entries. Use `None` for the
+compiler's default package store. Dependencies must be available offline.
+
+Hirsel's `--source-tree` transport rejects `--workspace` and `--affected`.
+The digest accepted by `--since` identifies a compiler selection snapshot.
+The client therefore stages both pinned editions in a fresh temporary
+directory and runs `hirsel test --workspace HEAD --affected --since BASE
+--explain --json --offline`. It removes the inputs on success and error.
+Cancellation can leave a temporary directory in the host's scratch space.

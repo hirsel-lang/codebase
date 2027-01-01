@@ -4,6 +4,7 @@ pkg_v1.Package(
     min_hirsel: "0.7.0",
     charge: ChargeV1,
     sources: [
+        ("affected.hirsel", "codebase_client"),
         ("compiler.hirsel", "codebase_client"),
         ("integration.hirsel", "codebase_client"),
     ],

@@ -130,13 +130,13 @@ fn check_outputs(o: Options) -> Result[(), codebase.Error] {
     Ok(())
 }
 
-pub fn prepare(
+fn roots(
     tx: store.Tx,
     s: codebase.Reads,
     project: String,
     head: codebase.Ref,
-    o: Options,
-) -> Result[Build, codebase.Error] {
+    prior_id: Option[codebase.EditionId],
+) -> Result[Option[codebase.Digest], codebase.Error] {
     let ed = codebase.read_edition(tx, s, head.edition)?
     if ed.project != project {
         return Error(Foreign(head.edition))
@@ -145,13 +145,24 @@ pub fn prepare(
         return Error(WrongRoot(edition: head.edition, root: head.root))
     }
     let mut base: Option[codebase.Digest] = None
-    if let Some(id) = o.base {
+    if let Some(id) = prior_id {
         let prior = codebase.read_edition(tx, s, id)?
         if prior.project != project {
             return Error(Foreign(id))
         }
         base = Some(prior.root)
     }
+    Ok(base)
+}
+
+pub fn prepare(
+    tx: store.Tx,
+    s: codebase.Reads,
+    project: String,
+    head: codebase.Ref,
+    o: Options,
+) -> Result[Build, codebase.Error] {
+    let base = roots(tx, s, project, head, o.base)?
     let member = clone(o.member)
     if member != "." && (!std.path.is_valid(member) || string.starts_with(member, "-")) {
         return Error(InvalidPath(member))
