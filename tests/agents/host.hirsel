@@ -85,12 +85,47 @@ fn query(h: HostExec, program: String, words: List[String]) -> Result[String, St
     Ok(clone(string.trim_ascii(raw)))
 }
 
-fn sha(h: HostExec, file: String) -> Result[String, String] {
-    let line = query(h, "/usr/bin/sha256sum", [clone(file)])?
-    let Some((hash, _)) = string.split_once(line, " ") else {
-        return Error("bad digest")
+fn sha_file(d: Dir, path: String) -> Result[String, String] {
+    let mut file = std.file.open(d, clone(path), Read) ?=> |_| "cannot open \(path)"
+    let mut hasher = std.sha256.start()
+    let mut buf: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut buf)
+        let n = std.file.read_into(mut file, mut buf) ?=> |_| "cannot read \(path)"
+        if n == 0 {
+            break
+        }
+        std.sha256.add(mut hasher, buf, 0, n)
     }
-    Ok(clone(hash))
+    std.file.close(take file) ?=> |_| "cannot close \(path)"
+    Ok(std.sha256.hex_of(std.sha256.finish(hasher)))
+}
+
+fn sha_external(h: HostExec, file: String) -> Result[String, String] {
+    let Spawned(
+        take child,
+        _,
+        Some(take output),
+        _,
+    ) = launch(h, "/bin/cat", [clone(file)], "")? else {
+        return Error("missing output pipe")
+    }
+    let mut proc = take child
+    let mut pipe = take output
+    let mut hasher = std.sha256.start()
+    let mut chunk: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut chunk)
+        let n = host.recv_bounded(mut pipe, mut chunk, 65536, Never) ?=> |_| "cannot read \(file)"
+        if n == 0 {
+            break
+        }
+        std.sha256.add(mut hasher, chunk, 0, n)
+    }
+    let Ok(Exited(0)) = exec.wait(mut proc, Never) else {
+        return Error("cannot read \(file)")
+    }
+    Ok(std.sha256.hex_of(std.sha256.finish(hasher)))
 }
 
 type Execution {

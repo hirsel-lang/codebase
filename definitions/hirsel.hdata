@@ -45,7 +45,7 @@ pkg_v1.Package(
                 root: "sha256:6b2594ab4ce75ec0a714cade8b3a76e97c3354197051f74931992c306831e9be",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/git",
-                    rev: "76d040208792bfe2336a5cd05fd3270ba7dc0472",
+                    rev: "05620779bb6c27b3aa89823728ebc0ae04538d7a",
                     dir: Some("source_tree"),
                 ),
                 authority: [],

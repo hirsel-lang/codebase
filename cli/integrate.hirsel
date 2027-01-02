@@ -1,5 +1,15 @@
+fn write_ref_json(mut b: std.json.Builder, head: codebase.Ref) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "edition", head.edition)
+    std.json.builder_field_u64(mut b, "generation", head.generation)
+    std.json.builder_field_str(mut b, "root", std.digest.to_hex(head.root))
+    std.json.end_object(mut b)
+}
+
 fn ref_json(head: codebase.Ref) -> String {
-    "{\"edition\":\(head.edition),\"generation\":\(head.generation),\"root\":\"\(std.digest.to_hex(head.root))\"}"
+    let mut b = std.json.builder()
+    write_ref_json(mut b, head)
+    std.json.finish_builder(take b)
 }
 
 type MergeJob: cross {
@@ -103,7 +113,7 @@ fn merge_once(job: MergeJob) -> Result[u8, codebase.Error] {
     }
     let report = client.report(p)
     let mut tip = report.original
-    let mut conflict = "null"
+    let mut conflict: Option[u64] = None
     if report.status == "clean" || !list.is_empty(report.clashes) {
         let mut db = writer(job.dir, job.clock, job.random, job.tasks)?
         let schema = codebase.open_schema(mut db)?
@@ -122,14 +132,31 @@ fn merge_once(job: MergeJob) -> Result[u8, codebase.Error] {
                 tip = next
             },
             Ok(Conflicted(id)) => {
-                conflict = "\(id)"
+                conflict = Some(id)
             },
             Error(take why) => return Error(take why),
         }
     }
-    let mut rows = string.new()
-    string.join(mut rows, report.clashes, ",")
-    let result = "{\"status\":\(std.json.quote(report.status)),\"base\":\(report.base),\"target\":\(ref_json(report.target)),\"original\":\(ref_json(report.original)),\"tip\":\(ref_json(tip)),\"conflict\":\(conflict),\"clashes\":[\(rows)],\"analysis\":\(report.analysis)}"
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "status", report.status)
+    std.json.builder_field_u64(mut b, "base", report.base)
+    std.json.builder_key(mut b, "target")
+    write_ref_json(mut b, report.target)
+    std.json.builder_key(mut b, "original")
+    write_ref_json(mut b, report.original)
+    std.json.builder_key(mut b, "tip")
+    write_ref_json(mut b, tip)
+    std.json.builder_field_opt_u64(mut b, "conflict", conflict)
+    std.json.builder_field_array(mut b, "clashes")
+    for clash in report.clashes {
+        std.json.builder_raw(mut b, clash) ?=> |_| Failed("invalid clash JSON")
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_raw(mut b, "analysis", report.analysis)
+        ?=> |_| Failed("invalid analysis JSON")
+    std.json.end_object(mut b)
+    let result = std.json.finish_builder(take b)
     stdout.write_line(job.out, result) ?=> |_| Failed("cannot write merge result")
     Ok(
         if report.status == "clean" {

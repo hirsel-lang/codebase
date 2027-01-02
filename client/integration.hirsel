@@ -25,9 +25,16 @@ fn sites(
 ) -> Result[(), codebase.Error] {
     let diff = git.repository.compare_lines(base, changed) ?=> |why| Failed(clone(why))
     for edit in diff.changes {
-        list.push(
-            mut rows, "{\"side\":\"\(side)\",\"path\":\(std.json.quote(path)),\"line\":\(edit.after + 1),\"added\":\(edit.added),\"removed\":\(edit.removed),\"base_line\":\(edit.before + 1)}",
-        )
+        let mut b = std.json.builder()
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "side", side)
+        std.json.builder_field_str(mut b, "path", path)
+        std.json.builder_field_u64(mut b, "line", edit.after + 1)
+        std.json.builder_field_u64(mut b, "added", edit.added)
+        std.json.builder_field_u64(mut b, "removed", edit.removed)
+        std.json.builder_field_u64(mut b, "base_line", edit.before + 1)
+        std.json.end_object(mut b)
+        list.push(mut rows, std.json.finish_builder(take b))
     }
     Ok(())
 }
@@ -42,7 +49,16 @@ pub fn path_conflict(clash: codebase.Clash) -> String {
     } else {
         "both_changed"
     }
-    "{\"kind\":\"\(why)\",\"sites\":[{\"path\":\(std.json.quote(clash.path))}]}"
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "kind", why)
+    std.json.builder_field_array(mut b, "sites")
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "path", clash.path)
+    std.json.end_object(mut b)
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
 }
 
 fn combine_file(
@@ -85,9 +101,16 @@ fn combine_file(
         let mut rows: List[String] = []
         sites(clash.path, "left", base, left, mut rows)?
         sites(clash.path, "right", base, right, mut rows)?
-        let mut positions = string.new()
-        string.join(mut positions, rows, ",")
-        list.push(mut input.clashes, "{\"kind\":\"overlapping_edits\",\"sites\":[\(positions)]}")
+        let mut b = std.json.builder()
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "kind", "overlapping_edits")
+        std.json.builder_field_array(mut b, "sites")
+        for row in rows {
+            std.json.builder_raw(mut b, row) ?=> |_| Failed("invalid site JSON")
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+        list.push(mut input.clashes, std.json.finish_builder(take b))
     } else {
         list.push(mut input.changes, Replacement(path: clone(clash.path), data: take data))
     }
@@ -102,21 +125,20 @@ fn source_path(path: String) -> bool {
         || string.ends_with(path, ".hirsel")
 }
 
-fn file_json(mut out: String, path: String, data: Option[Bytes]) -> Result[(), codebase.Error] {
-    if !string.ends_with(out, "{") {
-        string.push(mut out, ",")
-    }
-    std.json.push_quoted(mut out, path)
-    string.push(mut out, ":")
+fn file_json(
+    mut b: std.json.Builder,
+    path: String,
+    data: Option[Bytes],
+) -> Result[(), codebase.Error] {
     if let Some(content) = data {
         let Some(text) = string.view_utf8(content) else {
             return Error(Failed("expected UTF-8 source at \(path)"))
         }
-        std.json.push_quoted(mut out, text)
+        std.json.builder_field_str(mut b, path, text)
     } else {
-        string.push(mut out, "null")
+        std.json.builder_field_null(mut b, path)
     }
-    if string.byte_len(out) > 67108864 {
+    if std.json.builder_len(b) > 67108864 {
         return Error(Failed("merge exceeds the 64 MiB LSP limit"))
     }
     Ok(())
@@ -155,13 +177,15 @@ fn snapshots(
         }
     }
     let base = codebase.read_edition(tx, s, draft.base)?.root
-    let mut out = "{\"base\":{"
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_object(mut b, "base")
     let mut cursor: Option[String] = None
     loop {
         let page = codebase.list_tree_page(tx, s, base, cursor, 512, limits)?
         for (path, entry) in page.entries {
             if source_path(path) {
-                file_json(mut out, path, Some(source_bytes(tx, s, path, entry, limits)?))?
+                file_json(mut b, path, Some(source_bytes(tx, s, path, entry, limits)?))?
             }
         }
         cursor = clone(page.next_cursor)
@@ -169,6 +193,7 @@ fn snapshots(
             break
         }
     }
+    std.json.end_object(mut b)
     for (
         name,
         root,
@@ -177,11 +202,11 @@ fn snapshots(
         ("right", candidate.request.expected.root),
         ("merged", draft.root),
     ] {
-        string.push(mut out, "},\"\(name)\":{")
+        std.json.builder_field_object(mut b, name)
         let mut replaced: Map[String, ()] = map.new()
         if name == "merged" {
             for change in input.changes {
-                file_json(mut out, change.path, Some(clone(change.data)))?
+                file_json(mut b, change.path, Some(clone(change.data)))?
                 map.insert(mut replaced, clone(change.path), ())
             }
         }
@@ -199,11 +224,12 @@ fn snapshots(
                 Some(entry) => Some(source_bytes(tx, s, path, entry, limits)?),
                 None => None,
             }
-            file_json(mut out, path, content)?
+            file_json(mut b, path, content)?
         }
+        std.json.end_object(mut b)
     }
-    string.push(mut out, "}}")
-    input.snapshots = take out
+    std.json.end_object(mut b)
+    input.snapshots = std.json.finish_builder(take b)
     Ok(take input)
 }
 
@@ -312,9 +338,17 @@ fn exchange_merge(
     let (_, next_buffer) = read_lsp(mut output, 1, mut buffered)?
     buffered = take next_buffer
     send_lsp(mut input, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")?
-    send_lsp(
-        mut input, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"hirsel/merge\",\"params\":{\"snapshots\":\(files)}}",
-    )?
+    let mut merge_req = std.json.builder()
+    std.json.begin_object(mut merge_req)
+    std.json.builder_field_str(mut merge_req, "jsonrpc", "2.0")
+    std.json.builder_field_u64(mut merge_req, "id", 2)
+    std.json.builder_field_str(mut merge_req, "method", "hirsel/merge")
+    std.json.builder_field_object(mut merge_req, "params")
+    std.json.builder_field_raw(mut merge_req, "snapshots", files)
+        ?=> |_| Failed("invalid snapshots JSON")
+    std.json.end_object(mut merge_req)
+    std.json.end_object(mut merge_req)
+    send_lsp(mut input, std.json.finish_builder(take merge_req))?
     let (reply, next_buffer) = read_lsp(mut output, 2, mut buffered)?
     buffered = take next_buffer
     send_lsp(mut input, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}")?

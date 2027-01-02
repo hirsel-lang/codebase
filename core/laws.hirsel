@@ -2043,3 +2043,166 @@ fn merge_reads(c: Clock, r: Random, prepared: bool) -> Result[(Ref, u64, u64), E
     store.close(take db) ?=> Store
     Ok((head, rebased, landed))
 }
+
+fn check_arbitrary_frame(frame: Bytes) -> Result[(), String] {
+    let _ = decode_header(frame)
+    if let Ok(req) = decode_request(frame) {
+        let Ok(encoded) = encode_request(req) else {
+            return Error("decoded request failed to re-encode")
+        }
+        if encoded != frame {
+            return Error("decoded request did not round-trip byte-for-byte")
+        }
+    }
+    if let Ok(rep) = decode_reply(frame) {
+        let Ok(encoded) = encode_reply(rep) else {
+            return Error("decoded reply failed to re-encode")
+        }
+        if encoded != frame {
+            return Error("decoded reply did not round-trip byte-for-byte")
+        }
+    }
+    for tag in [1u8, 2u8, 3u8, 129u8, 130u8] {
+        let mut wrapped: Bytes = list.with_capacity(FRAME_HEADER + list.len(frame))
+        list.push(mut wrapped, tag)
+        let length: u32 = int.narrow(list.len(frame))
+        list.put_word_le(mut wrapped, length)
+        list.append(mut wrapped, frame)
+        if let Ok(req) = decode_request(wrapped) {
+            let Ok(encoded) = encode_request(req) else {
+                return Error("tagged request failed to re-encode")
+            }
+            if encoded != wrapped {
+                return Error("tagged request did not round-trip byte-for-byte")
+            }
+        }
+        if let Ok(rep) = decode_reply(wrapped) {
+            let Ok(encoded) = encode_reply(rep) else {
+                return Error("tagged reply failed to re-encode")
+            }
+            if encoded != wrapped {
+                return Error("tagged reply did not round-trip byte-for-byte")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn protocol_arbitrary_bytes_never_panic() -> Result[(), ()] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 256
+    std.prop.check(cfg, std.prop.bytes_of(0, 192), check_arbitrary_frame)
+}
+
+fn check_protocol_roundtrip(input: (u8, List[Bytes])) -> Result[(), String] {
+    let (kind, payloads) = input
+    let tag_kind = kind % 5
+    if tag_kind == 0 || tag_kind == 1 {
+        let mut ids: List[Digest] = []
+        if list.is_empty(payloads) {
+            list.push(mut ids, std.sha256.hash(b""))
+        } else {
+            for p in payloads {
+                list.push(mut ids, std.sha256.hash(p))
+            }
+        }
+        let req: Request = if tag_kind == 0 {
+            NeedDirs(clone(ids))
+        } else {
+            NeedFiles(clone(ids))
+        }
+        let Ok(frame) = encode_request(req) else {
+            return Error("encode_request failed")
+        }
+        let Ok(header) = decode_header(frame) else {
+            return Error("decode_header failed")
+        }
+        if header.payload + FRAME_HEADER != list.len(frame) {
+            return Error("header payload mismatch")
+        }
+        let Ok(decoded_req) = decode_request(frame) else {
+            return Error("decode_request failed")
+        }
+        let Ok(reencoded) = encode_request(decoded_req) else {
+            return Error("re-encode request failed")
+        }
+        if reencoded != frame {
+            return Error("request round-trip bytes differed")
+        }
+        let truncated = list.slice(frame, 0, list.len(frame) - 1)
+        if result.is_ok(decode_request(truncated)) {
+            return Error("truncated request accepted")
+        }
+        let mut trailing = clone(frame)
+        list.push(mut trailing, 0)
+        if result.is_ok(decode_request(trailing)) {
+            return Error("trailing request bytes accepted")
+        }
+        return Ok(())
+    }
+    if tag_kind == 2 {
+        let body = if list.is_empty(payloads) {
+            b""
+        } else {
+            clone(payloads[0])
+        }
+        let Ok(frame) = encode_request(Finished(exit_code: kind, output: clone(body))) else {
+            return Error("encode Finished failed")
+        }
+        let Ok(Finished(exit_code: code, output: got)) = decode_request(frame) else {
+            return Error("decode Finished failed")
+        }
+        if code != kind || got != body {
+            return Error("Finished round-trip mismatch")
+        }
+        return Ok(())
+    }
+    let mut items: List[Item] = []
+    for i in 0u64 .. list.len(payloads) {
+        let p = view payloads[i]
+        let m = i % 3
+        if m == 0 {
+            list.push(mut items, Missing)
+        } else if m == 1 {
+            list.push(mut items, Found(clone(p)))
+        } else {
+            list.push(mut items, TooLarge(list.len(p) + 68157441))
+        }
+    }
+    let rep: Reply = if tag_kind == 3 {
+        Dirs(clone(items))
+    } else {
+        Files(clone(items))
+    }
+    let Ok(frame) = encode_reply(rep) else {
+        return Error("encode_reply failed")
+    }
+    let Ok(decoded_rep) = decode_reply(frame) else {
+        return Error("decode_reply failed")
+    }
+    let Ok(reencoded) = encode_reply(decoded_rep) else {
+        return Error("re-encode reply failed")
+    }
+    if reencoded != frame {
+        return Error("reply round-trip bytes differed")
+    }
+    let truncated = list.slice(frame, 0, list.len(frame) - 1)
+    if result.is_ok(decode_reply(truncated)) {
+        return Error("truncated reply accepted")
+    }
+    let mut trailing = clone(frame)
+    list.push(mut trailing, 0)
+    if result.is_ok(decode_reply(trailing)) {
+        return Error("trailing reply bytes accepted")
+    }
+    Ok(())
+}
+
+@test
+fn protocol_roundtrip_property() -> Result[(), ()] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 200
+    let gen = std.prop.pair(std.prop.u8_any(), std.prop.list_of(std.prop.bytes_of(0, 48), 0, 8))
+    std.prop.check(cfg, gen, check_protocol_roundtrip)
+}

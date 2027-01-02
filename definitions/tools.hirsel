@@ -390,7 +390,9 @@ pub fn tools_with(
     take rename: Option[RenameProvider],
     take tests: Option[TestProvider],
 ) -> List[Tool] {
-    let mut out: List[Tool] = [
+    let mut out: List[
+        Tool,
+    ] = [
         query_tool(
             "find",
             "Find a definition or entry by name, exact Text or Regex, including comments and strings. Returns addresses, versions and byte ranges.",

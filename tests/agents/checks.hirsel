@@ -114,7 +114,7 @@ fn build(
     let ran = timed(e, name, e.cli, args, "store", 0)?
     put(e.dir, "\(name).json", ran.text)?
     let image = "\(e.base)/store/image"
-    let digest = sha(e.h, image)?
+    let digest = sha_file(e.dir, "store/image")?
     let mut line = "\(name)\t\(ran.ns)"
     region r {
         let doc = std.json.parse(r, ran.text) ?=> |_| "invalid build JSON"

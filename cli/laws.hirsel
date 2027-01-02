@@ -909,12 +909,20 @@ fn gpu_build_uses_the_selected_member(
         let mut bad = clone(args)
         list.push(mut bad, clone(flag))
         list.push(mut bad, clone(value))
-        assert(result.is_err(prepare(pin, parse(bad)?)))
+        let rejected = match parse(bad) {
+            Ok(parsed) => result.is_err(prepare(pin, parsed)),
+            Error(_) => true,
+        }
+        assert(rejected)
     }
     for path in ["", "../plan.json", "x/../y", "/plan.json", "--grant"] {
         let mut bad = clone(args)
         bad[6] = clone(path)
-        assert(result.is_err(prepare(pin, parse(bad)?)))
+        let rejected = match parse(bad) {
+            Ok(parsed) => result.is_err(prepare(pin, parsed)),
+            Error(_) => true,
+        }
+        assert(rejected)
     }
     assert(result.is_err(parse(["test", "db", "p", "--gpu", "plan.json"])))
     assert(result.is_err(prepare(pin, parse(["build", "db", "p", "--store", "products"])?)))
@@ -1495,5 +1503,45 @@ fn one_byte_changes_three_of_904_directories(
         },
     )?
     store.close(take again) ?=> Store
+    Ok(())
+}
+
+@test
+fn cli_parses_help_edit_ops_and_grants() -> Result[(), codebase.Error] {
+    let HelpText(root_help) = parse_cli(["--help"]) else {
+        fail("expected root help text")
+    }
+    assert(string.contains(root_help, "codebase") && string.contains(root_help, "integrate"))
+    let HelpText(edit_help) = parse_cli(["edit", "--help"]) else {
+        fail("expected edit help text")
+    }
+    assert(string.contains(edit_help, "--put") && string.contains(edit_help, "--expected-edition"))
+    let edited = parse([
+        "edit",
+        "db",
+        "p",
+        "draft",
+        "--expected-edition",
+        "2",
+        "--expected-gen",
+        "1",
+        "--put",
+        "a.txt",
+        "local-a",
+        "--rm",
+        "old.txt",
+        "--mv",
+        "b.txt",
+        "c.txt",
+    ])?
+    assert(edited.command == "edit" && edited.arg == "draft" && list.len(edited.operations) == 3)
+    assert(edited.operations[0].flag == "--put" && edited.operations[0].value == "local-a")
+    assert(edited.operations[1].flag == "--rm" && edited.operations[1].path == "old.txt")
+    assert(edited.operations[2].flag == "--mv" && edited.operations[2].value == "c.txt")
+    let built = parse(["build", "db", "p", "-o", "app", "--grant", "Stdout", "--grant", "Dir=."])?
+    assert(optional(built, "-o") == Some("app"))
+    assert(built.grants == ["Stdout", "Dir=."])
+    assert(result.is_err(parse(["edit", "db", "p", "draft", "--expected-edition", "2"])))
+    assert(result.is_err(parse(["unknown", "db", "p"])))
     Ok(())
 }

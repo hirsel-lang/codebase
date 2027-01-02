@@ -469,3 +469,28 @@ fn affected_tests_keep_the_compilers_uncertainty() -> Result[(), codebase.Error]
     assert(result.is_err(unknown))
     Ok(())
 }
+
+@test
+fn path_conflict_escapes_hostile_paths() -> Result[(), codebase.Error] {
+    let hostile = "src/\"quoted\"\\line1\n\t\x01.hirsel"
+    let clash = codebase.Clash(
+        path: clone(hostile),
+        why: FileAgainstFolder,
+        base: None,
+        ours: None,
+        theirs: None,
+    )
+    let encoded = path_conflict(clash)
+    region r {
+        let doc = std.json.parse(r, encoded) ?=> |_| Failed("invalid path_conflict JSON")
+        assert(std.json.text_field(doc, "kind") == Ok("file_against_folder"))
+        let Some(node) = std.json.pointer(doc, "/sites/0/path") else {
+            fail("missing /sites/0/path")
+        }
+        let Some(text) = std.json.as_text(node) else {
+            fail("expected string at /sites/0/path")
+        }
+        assert(text == hostile)
+    }
+    Ok(())
+}

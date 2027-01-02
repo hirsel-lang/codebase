@@ -16,7 +16,7 @@ fn run(home: Dir, clock: Clock, h: HostExec, out: Stdout, argv: Args) -> Result[
     let revision = query(h, "\(kit)/hirsel", ["--version"])?
     let root = query(h, "/usr/bin/pwd", ["-P"])?
     let archive = "\(root)/hjq.tar"
-    if sha(h, archive)? != ARCHIVE_SHA {
+    if sha_file(home, "hjq.tar")? != ARCHIVE_SHA {
         return Error("expected git archive of \(HJQ)")
     }
     let cli_path = "\(root)/codebase"
@@ -41,7 +41,7 @@ fn run(home: Dir, clock: Clock, h: HostExec, out: Stdout, argv: Args) -> Result[
         "summary.tsv",
         "case\twall_ns\trechecked\treused\tcompiled\tnative_reused\tfiles\tsha256\n",
     )?
-    let provenance = "host\t\(host_name)\njobs\t4\nkit\t\(revision)\nhirsel_sha256\t\(sha(h, e.hirsel)?)\nhjq\t\(HJQ)\narchive_sha256\t\(ARCHIVE_SHA)\ncodebase_sha256\t\(sha(h, e.cli)?)\ndriver_sha256\t\(sha(h, "\(root)/agents")?)\n"
+    let provenance = "host\t\(host_name)\njobs\t4\nkit\t\(revision)\nhirsel_sha256\t\(sha_external(h, e.hirsel)?)\nhjq\t\(HJQ)\narchive_sha256\t\(ARCHIVE_SHA)\ncodebase_sha256\t\(sha_file(home, "codebase")?)\ndriver_sha256\t\(sha_file(home, "agents")?)\n"
     put(e.dir, "run.tsv", provenance)?
     if let Error(why) = workflow(e) {
         put(e.dir, "failure.txt", why)?

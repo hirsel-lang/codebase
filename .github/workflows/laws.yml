@@ -1,0 +1,152 @@
+name: Package laws
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '43 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@07e61be25204fc951da2026d97851feec3e843e3
+    with:
+      seed: bootstrap-de549aea
+      seed-sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c
+      paths: |-
+        core
+        definitions
+        client
+        cli
+        export
+        tests/agents
+        tests/compiler
+      checks: hirsel fmt --check .
+      tests: |-
+        core --grant Clock --grant Random --grant Tasks --grant Fs --grant Stdout
+        definitions --grant Clock --grant Random
+        export --grant Clock --grant Random --grant Fs
+      floors: '{"core --grant Clock --grant Random --grant Tasks --grant Fs --grant Stdout": 24, "definitions --grant Clock --grant Random": 7, "export --grant Clock --grant Random --grant Fs": 6}'
+      required: |-
+        hirsel.ai/codebase@0/codebase/multipart_and_guarded_draft
+        hirsel.ai/codebase@0/codebase/prepared_writers
+        hirsel.ai/codebase@0/codebase/protocol_arbitrary_bytes_never_panic
+        hirsel.ai/codebase@0/codebase/protocol_roundtrip_property
+        hirsel.ai/codebase@0/codebase/test_a_batch_over_a_limit_leaves_nothing
+        hirsel.ai/codebase@0/codebase/test_a_closed_store_reopens_with_all_that_was_saved
+        hirsel.ai/codebase@0/codebase/test_a_compiler_gets_what_it_asks_for
+        hirsel.ai/codebase@0/codebase/test_a_file_against_a_folder_is_settled_either_way
+        hirsel.ai/codebase@0/codebase/test_a_landing_that_conflicts_leaves_the_target
+        hirsel.ai/codebase@0/codebase/test_a_pinned_reader_keeps_its_revision
+        hirsel.ai/codebase@0/codebase/test_a_rebase_brings_in_the_target
+        hirsel.ai/codebase@0/codebase/test_a_receipt_speaks_for_its_own_edition_only
+        hirsel.ai/codebase@0/codebase/test_a_request_sent_twice_is_done_once
+        hirsel.ai/codebase@0/codebase/test_a_revert_lets_nothing_older_through
+        hirsel.ai/codebase@0/codebase/test_a_tree_can_only_name_content_that_is_there
+        hirsel.ai/codebase@0/codebase/test_an_edit_of_an_older_tip_is_kept_beside_the_newer
+        hirsel.ai/codebase@0/codebase/test_an_edit_with_a_wrong_guard_is_kept_beside_the_tip
+        hirsel.ai/codebase@0/codebase/test_bad_frames_are_refused
+        hirsel.ai/codebase@0/codebase/test_frames_are_as_the_compiler_has_them
+        hirsel.ai/codebase@0/codebase/test_long_content_is_kept_once_and_whole
+        hirsel.ai/codebase@0/codebase/test_moves_and_drafts_that_do_not_build_are_saved
+        hirsel.ai/codebase@0/codebase/test_pages_and_paths_follow_whole_paths
+        hirsel.ai/codebase@0/codebase/test_the_same_bytes_are_a_file_a_program_and_a_link
+        hirsel.ai/codebase@0/codebase/test_two_changes_of_other_files_both_land
+        hirsel.ai/codebase_definitions@0/definitions/arbitrary_edits_preserve_surroundings
+        hirsel.ai/codebase_definitions@0/definitions/exact_ranges_and_repair
+        hirsel.ai/codebase_definitions@0/definitions/rename_reaches_other_members_and_preserves_similar_text
+        hirsel.ai/codebase_definitions@0/definitions/resolved_rename_avoids_capture
+        hirsel.ai/codebase_definitions@0/definitions/structural_batch_and_entry_collision
+        hirsel.ai/codebase_definitions@0/definitions/unresolved_names_are_saved
+        hirsel.ai/codebase_definitions@0/definitions/writers_share_a_module_without_losing_edits
+        hirsel.ai/codebase_export@0/codebase_export/frontier_heap_pops_descending_without_duplicates
+        hirsel.ai/codebase_export@0/codebase_export/test_author_identity_mapping_is_deterministic_and_valid
+        hirsel.ai/codebase_export@0/codebase_export/test_export_topology_modes_determinism_advance_and_diverged_ref
+        hirsel.ai/codebase_export@0/codebase_export/test_failed_export_rejects_invalid_inputs_without_mutating_target
+        hirsel.ai/codebase_export@0/codebase_export/test_shared_bytes_modes_custom_ref_sha256_symbolic_ref_and_pinned_snapshot
+        hirsel.ai/codebase_export@0/codebase_export/topo_sort_matches_smallest_first_reference
+
+  integration-laws:
+    name: client & cli laws (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: hirsel
+        uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@07e61be25204fc951da2026d97851feec3e843e3
+        with:
+          seed: bootstrap-de549aea
+          sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c
+      - id: store
+        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@07e61be25204fc951da2026d97851feec3e843e3
+      - name: Run client fixture laws (8 tests)
+        env:
+          PACKAGE_STORE: ${{ steps.store.outputs.path }}
+          HIRSEL_ROOT: ${{ steps.hirsel.outputs.root }}
+        run: |
+          set -euo pipefail
+          root=$PWD
+          h="$HIRSEL_ROOT/hirsel"
+          work=$(mktemp -d "$RUNNER_TEMP/codebase-client.XXXXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          "$h" build tests/compiler --frozen --package-store "$PACKAGE_STORE" -o "$work/compiler"
+          cd "$work"
+          chmod a-w compiler
+          cat > compiler.hdata <<EOF
+          exec_v1.Policy(profiles: [
+            ("fixture", Profile(image: "$work/compiler", argv0: "compiler", args: [[Rest]],
+              env: [], dirs: [("work", "$work")])),
+          ])
+          EOF
+          "$h" test "$root/client" --all --local --frozen --package-store "$PACKAGE_STORE" \
+            --grant 'Exec=compiler.hdata fixture' \
+            --grant Clock --grant Random --grant Tasks | tee "$work/client.log"
+          grep -Fq "test result: 8 passed, 0 failed, 0 timed out, 0 cached, 0 not run" "$work/client.log"
+      - name: Run cli fixture laws (11 tests)
+        env:
+          PACKAGE_STORE: ${{ steps.store.outputs.path }}
+          HIRSEL_ROOT: ${{ steps.hirsel.outputs.root }}
+        run: |
+          set -euo pipefail
+          root=$PWD
+          h="$HIRSEL_ROOT/hirsel"
+          lsp="$HIRSEL_ROOT/toolchain/lsp/hirsel-lsp"
+          cache=${HIRSEL_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/hirsel}
+          work=$(mktemp -d "$RUNNER_TEMP/codebase-cli.XXXXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          "$h" build cli --frozen --package-store "$PACKAGE_STORE" --grant Exec=host -o "$work/codebase"
+          cd "$work"
+          chmod a-w codebase
+          mkdir -p fixture/sub fixture/.git
+          printf same > fixture/normal
+          cp fixture/normal fixture/sub/run
+          chmod +x fixture/sub/run
+          touch fixture/empty fixture/.git/hidden
+          ln -s ../normal fixture/sub/link
+          cat > compiler.hdata <<EOF
+          exec_v1.Policy(profiles: [
+            ("hirsel", Profile(image: "$h", argv0: "hirsel", args: [[Rest]],
+              env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("$HOME")),
+                    ("HIRSEL_CACHE_DIR", Fixed("$cache")), ("HIRSEL_MAX_JOBS", Fixed("2"))],
+              dirs: [("work", "$work")])),
+            ("codebase", Profile(image: "$work/codebase", argv0: "codebase", args: [[Rest]],
+              env: [], dirs: [("work", "$work")])),
+            ("lsp", Profile(image: "$lsp", argv0: "hirsel-lsp", args: [[Rest]],
+              env: [], dirs: [("work", "$work")])),
+          ])
+          EOF
+          "$h" test "$root/cli" --all --local --frozen --package-store "$PACKAGE_STORE" \
+            --grant 'Exec=compiler.hdata hirsel,codebase,lsp' \
+            --grant Clock --grant Random --grant Tasks --grant Fs | tee "$work/cli.log"
+          grep -Fq "test result: 11 passed, 0 failed, 0 timed out, 0 cached, 0 not run" "$work/cli.log"

@@ -1,21 +1,3 @@
-const USAGE: String =
-    #|codebase COMMAND STORE PROJECT [ARGS] [OPTIONS]
-    #|  init | import DIR | ls | cat PATH | log | diff LEFT RIGHT
-    #|  receipts --edition N [--after RECEIPT] [--limit N]
-    #|  branch CHANGE | edit CHANGE | propose CHANGE | review PROPOSAL | land PROPOSAL
-    #|  integrate CHANGE | rebase CHANGE | resolve CONFLICT | revert --target NAME --to-edition N
-    #|  check | build | test [--member PATH] [--base-edition N] [--json]
-    #|  check --gpu PLAN [--emit PRODUCT] [--store DIR] [--remote] [--json]
-    #|  build --gpu PLAN -o FILE [--emit PRODUCT] [--store DIR] [--remote]
-    #|  build --gpu PLAN --emit job -o FILE [--json]
-    #|Compiler options include --no-cache-write, --report-phases, --self-profile, --metrics FILE and --generate-trace FILE.
-    #|Native builds accept repeated --grant KIND (including Dir=PATH).
-    #|To check a draft for missing shader helpers without writing an artifact, run
-    #|  codebase check data demo --change omit-helper --member shaders --gpu plan.json --json
-    #|Select with --target NAME (default main), --edition N or --change NAME.
-    #|Guard updates with --expected-edition N --expected-gen G.
-    #|Edits take --put PATH FILE, --put-exec PATH FILE, --link PATH TARGET, --rm PATH or --mv FROM TO.
-
 type Operation {
     flag: String,
     path: String,
@@ -33,13 +15,27 @@ type Options {
     operations: List[Operation],
 }
 
+type SubSpec {
+    name: String,
+    cmd: cli.Cmd,
+    store_arg: cli.Arg,
+    project_arg: cli.Arg,
+    extra_arg: Option[cli.Arg],
+    right_arg: Option[cli.Arg],
+    values: List[(String, cli.Value)],
+    switches: List[(String, cli.Switch)],
+    grants: Option[cli.Many],
+}
+
+type ParseOutcome = Ready(Options) | HelpText(String) | UsageError(String)
+
 fn has(o: Options, flag: String) -> bool {
     map.contains(o.values, flag)
 }
 
 fn optional(o: Options, flag: String) -> Option[String] {
-    if let Some(value) = map.get(o.values, flag) {
-        return Some(clone(value))
+    if let Some(v) = map.get(o.values, flag) {
+        return Some(clone(v))
     }
     None
 }
@@ -60,142 +56,549 @@ fn required(o: Options, flag: String) -> Result[u64, codebase.Error] {
     number(text)
 }
 
-fn allowed(command: String) -> Result[String, codebase.Error] {
-    let select = " --target --edition --change "
-    let update = " --expected-edition --expected-gen --author --key "
-    let compiler = "\(select)--member --base-edition --hirsel-bin --code-store --package-store --json --report-phases --self-profile --generate-trace --metrics --no-cache-write --frozen --toolchain "
-    let shader = "\(compiler)--emit --gpu --remote --store "
-    match command {
-        "init" => Ok(" --target --author "),
-        "import" => Ok(" --target --author --message --key "),
-        "ls" => Ok("\(select)--after --limit "),
-        "cat" => Ok(select),
-        "log" => Ok("\(select)--limit "),
-        "diff" => Ok(""),
-        "branch" => Ok(" --base-edition --target --author --description --key "),
-        "edit" | "resolve" => Ok("\(update)--message --put --put-exec --link --rm --mv "),
-        "propose" => Ok("\(update)--summary --target "),
-        "review" => Ok(" --reviewer --approve --reject --note "),
-        "land" => Ok("\(update)--message --json "),
-        "integrate" => Ok(
-            " --expected-edition --expected-gen --author --target --message --hirsel-bin ",
-        ),
-        "revert" => Ok("\(update)--target --message --to-edition "),
-        "rebase" => Ok("\(update)--target --message "),
-        "receipts" => Ok(" --edition --after --limit "),
-        "check" => Ok(shader),
-        "build" => Ok("\(shader)--target-triple -o --grant "),
-        "test" => Ok("\(compiler)--target-triple --all --exact "),
-        _ => Error(Failed("unknown command '\(command)'")),
+fn new_sub(
+    mut s: cli.Spec,
+    top: cli.Cmd,
+    name: String,
+    about: String,
+    extra: Option[(String, String)],
+    right: Option[(String, String)],
+) -> SubSpec {
+    let cmd = cli.sub(mut s, top, clone(name), about)
+    let store_arg = cli.arg(mut s, cmd, "STORE", "Store directory", true)
+    let project_arg = cli.arg(mut s, cmd, "PROJECT", "Project name", true)
+    let extra_arg = if let Some((arg_name, help_text)) = extra {
+        Some(cli.arg(mut s, cmd, arg_name, help_text, true))
+    } else {
+        None
+    }
+    let right_arg = if let Some((arg_name, help_text)) = right {
+        Some(cli.arg(mut s, cmd, arg_name, help_text, true))
+    } else {
+        None
+    }
+    SubSpec(
+        name: clone(name),
+        cmd,
+        store_arg,
+        project_arg,
+        extra_arg,
+        right_arg,
+        values: [],
+        switches: [],
+        grants: None,
+    )
+}
+
+fn add_val(
+    mut s: cli.Spec,
+    mut sub: SubSpec,
+    key: String,
+    long: String,
+    short: Option[char],
+    value_name: String,
+    help_text: String,
+) {
+    let h = cli.value(mut s, sub.cmd, long, short, value_name, help_text)
+    list.push(mut sub.values, (clone(key), h))
+}
+
+fn add_sw(mut s: cli.Spec, mut sub: SubSpec, key: String, long: String, help_text: String) {
+    let h = cli.switch(mut s, sub.cmd, long, None, help_text)
+    list.push(mut sub.switches, (clone(key), h))
+}
+
+fn add_select(mut s: cli.Spec, mut sub: SubSpec) {
+    add_val(mut s, mut sub, "--target", "target", None, "NAME", "Target name (default main)")
+    add_val(mut s, mut sub, "--edition", "edition", None, "N", "Edition number")
+    add_val(mut s, mut sub, "--change", "change", None, "NAME", "Change name")
+}
+
+fn add_update(mut s: cli.Spec, mut sub: SubSpec) {
+    add_val(
+        mut s,
+        mut sub,
+        "--expected-edition",
+        "expected-edition",
+        None,
+        "N",
+        "Expected edition guard",
+    )
+    add_val(
+        mut s,
+        mut sub,
+        "--expected-gen",
+        "expected-gen",
+        None,
+        "G",
+        "Expected generation guard",
+    )
+    add_val(mut s, mut sub, "--author", "author", None, "NAME", "Author name")
+    add_val(mut s, mut sub, "--key", "key", None, "KEY", "Idempotency request key")
+}
+
+fn add_compiler(mut s: cli.Spec, mut sub: SubSpec) {
+    add_select(mut s, mut sub)
+    add_val(mut s, mut sub, "--member", "member", None, "PATH", "Workspace member path")
+    add_val(mut s, mut sub, "--base-edition", "base-edition", None, "N", "Base edition reuse hint")
+    add_val(mut s, mut sub, "--hirsel-bin", "hirsel-bin", None, "PATH", "Hirsel compiler binary")
+    add_val(mut s, mut sub, "--code-store", "code-store", None, "DIR", "Compiler cache directory")
+    add_val(
+        mut s,
+        mut sub,
+        "--package-store",
+        "package-store",
+        None,
+        "DIR",
+        "Package store directory",
+    )
+    add_sw(mut s, mut sub, "--json", "json", "Emit machine-readable JSON output")
+    add_sw(mut s, mut sub, "--report-phases", "report-phases", "Report compiler phases")
+    add_sw(mut s, mut sub, "--self-profile", "self-profile", "Enable compiler self-profiling")
+    add_val(
+        mut s,
+        mut sub,
+        "--generate-trace",
+        "generate-trace",
+        None,
+        "FILE",
+        "Write Trace Event report",
+    )
+    add_val(mut s, mut sub, "--metrics", "metrics", None, "FILE", "Write JSON metrics report")
+    add_sw(mut s, mut sub, "--no-cache-write", "no-cache-write", "Reuse cache without writing")
+    add_sw(mut s, mut sub, "--frozen", "frozen", "Require locked dependencies in store")
+    add_val(mut s, mut sub, "--toolchain", "toolchain", None, "ID", "Expected compiler toolchain")
+}
+
+fn add_shader(mut s: cli.Spec, mut sub: SubSpec) {
+    add_compiler(mut s, mut sub)
+    add_val(mut s, mut sub, "--emit", "emit", None, "PRODUCT", "Product to emit")
+    add_val(mut s, mut sub, "--gpu", "gpu", None, "PLAN", "GPU shader plan path")
+    add_sw(mut s, mut sub, "--remote", "remote", "Compile shader remotely on cache miss")
+    add_val(mut s, mut sub, "--store", "store", None, "DIR", "Shader product cache directory")
+}
+
+fn add_edit_docs(mut s: cli.Spec, cmd: cli.Cmd) {
+    let _ = cli.many(
+        mut s,
+        cmd,
+        "put",
+        None,
+        "PATH_FILE",
+        "Write regular file from local path (--put PATH FILE)",
+    )
+    let _ = cli.many(
+        mut s,
+        cmd,
+        "put-exec",
+        None,
+        "PATH_FILE",
+        "Write executable file from local path (--put-exec PATH FILE)",
+    )
+    let _ = cli.many(
+        mut s,
+        cmd,
+        "link",
+        None,
+        "PATH_TARGET",
+        "Write symbolic link (--link PATH TARGET)",
+    )
+    let _ = cli.many(mut s, cmd, "rm", None, "PATH", "Remove path")
+    let _ = cli.many(mut s, cmd, "mv", None, "FROM_TO", "Move path (--mv FROM TO)")
+}
+
+fn build_spec() -> (cli.Spec, List[SubSpec]) {
+    let mut s = cli.spec(
+        "codebase",
+        "Store-backed source trees, drafts, reviews, semantic integration, and compiler receipts.",
+    )
+    let top = cli.root(s)
+    let mut subs: List[SubSpec] = []
+
+    let mut c_init = new_sub(mut s, top, "init", "Initialize a project", None, None)
+    add_val(mut s, mut c_init, "--target", "target", None, "NAME", "Initial target name")
+    add_val(mut s, mut c_init, "--author", "author", None, "NAME", "Author name")
+    list.push(mut subs, take c_init)
+
+    let mut c_import = new_sub(
+        mut s,
+        top,
+        "import",
+        "Import a directory into a target",
+        Some(("DIR", "Source directory to import")),
+        None,
+    )
+    add_val(mut s, mut c_import, "--target", "target", None, "NAME", "Target name")
+    add_val(mut s, mut c_import, "--author", "author", None, "NAME", "Author name")
+    add_val(mut s, mut c_import, "--message", "message", None, "TEXT", "Commit message")
+    add_val(mut s, mut c_import, "--key", "key", None, "KEY", "Idempotency request key")
+    list.push(mut subs, take c_import)
+
+    let mut c_ls = new_sub(mut s, top, "ls", "List files in a tree", None, None)
+    add_select(mut s, mut c_ls)
+    add_val(mut s, mut c_ls, "--after", "after", None, "PATH", "List entries after path")
+    add_val(mut s, mut c_ls, "--limit", "limit", None, "N", "Maximum entries to list")
+    list.push(mut subs, take c_ls)
+
+    let mut c_cat = new_sub(
+        mut s,
+        top,
+        "cat",
+        "Print file contents",
+        Some(("PATH", "File path in tree")),
+        None,
+    )
+    add_select(mut s, mut c_cat)
+    list.push(mut subs, take c_cat)
+
+    let mut c_log = new_sub(mut s, top, "log", "Show edition history", None, None)
+    add_select(mut s, mut c_log)
+    add_val(mut s, mut c_log, "--limit", "limit", None, "N", "Maximum editions to show")
+    list.push(mut subs, take c_log)
+
+    let c_diff = new_sub(
+        mut s,
+        top,
+        "diff",
+        "Diff two editions",
+        Some(("LEFT", "Left edition number")),
+        Some(("RIGHT", "Right edition number")),
+    )
+    list.push(mut subs, take c_diff)
+
+    let mut c_branch = new_sub(
+        mut s,
+        top,
+        "branch",
+        "Open a named change",
+        Some(("CHANGE", "Change name")),
+        None,
+    )
+    add_val(mut s, mut c_branch, "--base-edition", "base-edition", None, "N", "Base edition number")
+    add_val(mut s, mut c_branch, "--target", "target", None, "NAME", "Target name")
+    add_val(mut s, mut c_branch, "--author", "author", None, "NAME", "Author name")
+    add_val(mut s, mut c_branch, "--description", "description", None, "TEXT", "Output description")
+    add_val(mut s, mut c_branch, "--key", "key", None, "KEY", "Idempotency request key")
+    list.push(mut subs, take c_branch)
+
+    let mut c_edit = new_sub(
+        mut s,
+        top,
+        "edit",
+        "Apply edits to a change",
+        Some(("CHANGE", "Change name")),
+        None,
+    )
+    add_update(mut s, mut c_edit)
+    add_val(mut s, mut c_edit, "--message", "message", None, "TEXT", "Edit message")
+    add_edit_docs(mut s, c_edit.cmd)
+    list.push(mut subs, take c_edit)
+
+    let mut c_resolve = new_sub(
+        mut s,
+        top,
+        "resolve",
+        "Resolve a saved conflict",
+        Some(("CONFLICT", "Conflict ID")),
+        None,
+    )
+    add_update(mut s, mut c_resolve)
+    add_val(mut s, mut c_resolve, "--message", "message", None, "TEXT", "Resolution message")
+    add_edit_docs(mut s, c_resolve.cmd)
+    list.push(mut subs, take c_resolve)
+
+    let mut c_propose = new_sub(
+        mut s,
+        top,
+        "propose",
+        "Propose a change for review",
+        Some(("CHANGE", "Change name")),
+        None,
+    )
+    add_update(mut s, mut c_propose)
+    add_val(mut s, mut c_propose, "--summary", "summary", None, "TEXT", "Proposal summary")
+    add_val(mut s, mut c_propose, "--target", "target", None, "NAME", "Target name")
+    list.push(mut subs, take c_propose)
+
+    let mut c_review = new_sub(
+        mut s,
+        top,
+        "review",
+        "Record a review verdict on a proposal",
+        Some(("PROPOSAL", "Proposal ID")),
+        None,
+    )
+    add_val(mut s, mut c_review, "--reviewer", "reviewer", None, "NAME", "Reviewer name")
+    add_sw(mut s, mut c_review, "--approve", "approve", "Approve the proposal")
+    add_sw(mut s, mut c_review, "--reject", "reject", "Reject the proposal")
+    add_val(mut s, mut c_review, "--note", "note", None, "TEXT", "Review note")
+    list.push(mut subs, take c_review)
+
+    let mut c_land = new_sub(
+        mut s,
+        top,
+        "land",
+        "Land an approved proposal onto its target",
+        Some(("PROPOSAL", "Proposal ID")),
+        None,
+    )
+    add_update(mut s, mut c_land)
+    add_val(mut s, mut c_land, "--message", "message", None, "TEXT", "Landing message")
+    add_sw(mut s, mut c_land, "--json", "json", "Emit JSON status output")
+    list.push(mut subs, take c_land)
+
+    let mut c_integrate = new_sub(
+        mut s,
+        top,
+        "integrate",
+        "Semantically integrate a change with its target",
+        Some(("CHANGE", "Change name")),
+        None,
+    )
+    add_val(
+        mut s,
+        mut c_integrate,
+        "--expected-edition",
+        "expected-edition",
+        None,
+        "N",
+        "Expected edition guard",
+    )
+    add_val(
+        mut s,
+        mut c_integrate,
+        "--expected-gen",
+        "expected-gen",
+        None,
+        "G",
+        "Expected generation guard",
+    )
+    add_val(mut s, mut c_integrate, "--author", "author", None, "NAME", "Author name")
+    add_val(mut s, mut c_integrate, "--target", "target", None, "NAME", "Target name")
+    add_val(mut s, mut c_integrate, "--message", "message", None, "TEXT", "Integration message")
+    add_val(
+        mut s,
+        mut c_integrate,
+        "--hirsel-bin",
+        "hirsel-bin",
+        None,
+        "PATH",
+        "Hirsel compiler binary",
+    )
+    list.push(mut subs, take c_integrate)
+
+    let mut c_revert = new_sub(
+        mut s,
+        top,
+        "revert",
+        "Revert a target to an earlier edition",
+        None,
+        None,
+    )
+    add_update(mut s, mut c_revert)
+    add_val(mut s, mut c_revert, "--target", "target", None, "NAME", "Target name")
+    add_val(mut s, mut c_revert, "--message", "message", None, "TEXT", "Revert message")
+    add_val(mut s, mut c_revert, "--to-edition", "to-edition", None, "N", "Edition to restore")
+    list.push(mut subs, take c_revert)
+
+    let mut c_rebase = new_sub(
+        mut s,
+        top,
+        "rebase",
+        "Rebase a change onto a target",
+        Some(("CHANGE", "Change name")),
+        None,
+    )
+    add_update(mut s, mut c_rebase)
+    add_val(mut s, mut c_rebase, "--target", "target", None, "NAME", "Target name")
+    add_val(mut s, mut c_rebase, "--message", "message", None, "TEXT", "Rebase message")
+    list.push(mut subs, take c_rebase)
+
+    let mut c_receipts = new_sub(
+        mut s,
+        top,
+        "receipts",
+        "List compiler receipts for an edition",
+        None,
+        None,
+    )
+    add_val(mut s, mut c_receipts, "--edition", "edition", None, "N", "Edition number")
+    add_val(mut s, mut c_receipts, "--after", "after", None, "RECEIPT", "Cursor receipt ID")
+    add_val(mut s, mut c_receipts, "--limit", "limit", None, "N", "Maximum receipts to list")
+    list.push(mut subs, take c_receipts)
+
+    let mut c_check = new_sub(mut s, top, "check", "Typecheck a stored edition", None, None)
+    add_shader(mut s, mut c_check)
+    list.push(mut subs, take c_check)
+
+    let mut c_build = new_sub(mut s, top, "build", "Build a stored edition", None, None)
+    add_shader(mut s, mut c_build)
+    add_val(
+        mut s,
+        mut c_build,
+        "--target-triple",
+        "target-triple",
+        None,
+        "TRIPLE",
+        "Target platform triple",
+    )
+    add_val(mut s, mut c_build, "-o", "output", Some('o'), "FILE", "Output artifact path")
+    c_build
+        .grants = Some(cli.many(
+        mut s,
+        c_build.cmd,
+        "grant",
+        None,
+        "KIND",
+        "Program capability grant (repeatable)",
+    ))
+    list.push(mut subs, take c_build)
+
+    let mut c_test = new_sub(mut s, top, "test", "Run tests for a stored edition", None, None)
+    add_compiler(mut s, mut c_test)
+    add_val(
+        mut s,
+        mut c_test,
+        "--target-triple",
+        "target-triple",
+        None,
+        "TRIPLE",
+        "Target platform triple",
+    )
+    add_sw(mut s, mut c_test, "--all", "all", "Run all tests")
+    add_val(mut s, mut c_test, "--exact", "exact", None, "SELECTOR", "Exact test selector")
+    list.push(mut subs, take c_test)
+
+    (take s, take subs)
+}
+
+fn extract_edit_ops(words: List[String]) -> Result[(List[String], List[Operation]), String] {
+    if list.is_empty(words) || (words[0] != "edit" && words[0] != "resolve") {
+        return Ok((clone(words), []))
+    }
+    for w in words {
+        if w == "--help" || w == "-h" {
+            return Ok((clone(words), []))
+        }
+    }
+    let mut remaining: List[String] = []
+    let mut operations: List[Operation] = []
+    let mut at = 0u64
+    let n = list.len(words)
+    while at < n {
+        let w = view words[at]
+        if w == "--put" || w == "--put-exec" || w == "--link" || w == "--mv" {
+            if at + 2 >= n {
+                return Error("missing argument for \(w)")
+            }
+            list.push(
+                mut operations,
+                Operation(flag: clone(w), path: clone(words[at + 1]), value: clone(words[at + 2])),
+            )
+            at += 3
+        } else if w == "--rm" {
+            if at + 1 >= n {
+                return Error("missing argument for --rm")
+            }
+            list.push(
+                mut operations,
+                Operation(flag: "--rm", path: clone(words[at + 1]), value: ""),
+            )
+            at += 2
+        } else {
+            list.push(mut remaining, clone(w))
+            at += 1
+        }
+    }
+    Ok((take remaining, take operations))
+}
+
+fn parse_cli(words: List[String]) -> ParseOutcome {
+    let (s, subs) = build_spec()
+    let top = cli.root(s)
+    let (remaining, operations) = match extract_edit_ops(words) {
+        Ok(pair) => pair,
+        Error(why) => return UsageError("\(why)\n"),
+    }
+    match cli.parse_words(s, remaining, None, 8) {
+        Help(at) => HelpText(cli.help(s, at, 80)),
+        Version => HelpText(cli.help(s, top, 80)),
+        Failed(f) => UsageError(cli.report(s, f)),
+        Run(m) => {
+            let Some(chosen) = cli.command_of(m, top) else {
+                return UsageError(cli.help(s, top, 80))
+            }
+            for sub in subs {
+                if sub.cmd != chosen {
+                    continue
+                }
+                let store_path = string.from(option.unwrap(cli.arg_of(m, sub.store_arg)))
+                let project = string.from(option.unwrap(cli.arg_of(m, sub.project_arg)))
+                let arg = if let Some(h) = sub.extra_arg {
+                    string.from(option.unwrap(cli.arg_of(m, h)))
+                } else {
+                    ""
+                }
+                let right = if let Some(h) = sub.right_arg {
+                    string.from(option.unwrap(cli.arg_of(m, h)))
+                } else {
+                    ""
+                }
+                let mut values: Map[String, String] = map.new()
+                for (key, h) in sub.values {
+                    if let Some(v) = cli.value_of(m, h) {
+                        map.insert(mut values, clone(key), string.from(v))
+                    }
+                }
+                for (key, h) in sub.switches {
+                    if cli.is_on(m, h) {
+                        map.insert(mut values, clone(key), "")
+                    }
+                }
+                let grants = if let Some(h) = sub.grants {
+                    clone(cli.many_of(m, h))
+                } else {
+                    []
+                }
+                let o = Options(
+                    command: clone(sub.name),
+                    store_path: take store_path,
+                    project: take project,
+                    arg: take arg,
+                    right: take right,
+                    values: take values,
+                    grants: take grants,
+                    operations: clone(operations),
+                )
+                if (has(o, "--edition") && (has(o, "--target") || has(o, "--change")))
+                    || (has(o, "--change") && has(o, "--target"))
+                    || (has(o, "--all") && has(o, "--exact")) {
+                    return UsageError("incompatible options for \(o.command)\n")
+                }
+                if o.command == "review"
+                    && (!has(o, "--reviewer") || has(o, "--approve") == has(o, "--reject")) {
+                    return UsageError(
+                        "review requires --reviewer NAME and either --approve or --reject\n",
+                    )
+                }
+                if (o.command == "edit" || o.command == "resolve") && list.is_empty(o.operations) {
+                    return UsageError("at least one edit is required\n")
+                }
+                if o.command == "revert" && !has(o, "--target") {
+                    return UsageError("missing --target\n")
+                }
+                return Ready(take o)
+            }
+            UsageError(cli.help(s, top, 80))
+        },
     }
 }
 
 fn parse(words: List[String]) -> Result[Options, codebase.Error] {
-    if list.len(words) < 3 {
-        return Error(Failed(clone(USAGE)))
+    match parse_cli(words) {
+        Ready(take o) => Ok(take o),
+        HelpText(text) | UsageError(text) => Error(Failed(clone(text))),
     }
-    let command = view words[0]
-    let flags = allowed(command)?
-    let mut at = match command {
-        "import"
-            | "cat"
-            | "branch"
-            | "edit"
-            | "propose"
-            | "review"
-            | "land"
-            | "rebase"
-            | "integrate"
-            | "resolve" => 4u64,
-        "diff" => 5u64,
-        _ => 3u64,
-    }
-    if list.len(words) < at {
-        return Error(Failed("missing argument for \(command)"))
-    }
-    let mut o = Options(
-        command: clone(command),
-        store_path: clone(words[1]),
-        project: clone(words[2]),
-        arg: if at > 3 {
-            clone(words[3])
-        } else {
-            ""
-        },
-        right: if at > 4 {
-            clone(words[4])
-        } else {
-            ""
-        },
-        values: map.new(),
-        grants: [],
-        operations: [],
-    )
-    while at < list.len(words) {
-        let flag = view words[at]
-        at += 1
-        if !string.contains(flags, " \(flag) ") || string.contains(flag, " ") || has(o, flag) {
-            return Error(Failed("unexpected argument '\(flag)' for \(command)"))
-        }
-        let count = match flag {
-            "--put" | "--put-exec" | "--link" | "--mv" => 2u64,
-            "--approve"
-                | "--reject"
-                | "--remote"
-                | "--self-profile"
-                | "--no-cache-write"
-                | "--all"
-                | "--frozen"
-                | "--json"
-                | "--report-phases" => 0u64,
-            _ => 1u64,
-        }
-        if at + count > list.len(words) {
-            return Error(Failed("missing argument for \(flag)"))
-        }
-        if flag == "--grant" {
-            list.push(mut o.grants, clone(words[at]))
-        } else if count == 2 || flag == "--rm" {
-            list.push(
-                mut o.operations,
-                Operation(
-                    flag: clone(flag),
-                    path: clone(words[at]),
-                    value: if count == 2 {
-                        clone(words[at + 1])
-                    } else {
-                        ""
-                    },
-                ),
-            )
-        } else {
-            map.insert(
-                mut o.values,
-                clone(flag),
-                if count == 0 {
-                    ""
-                } else {
-                    clone(words[at])
-                },
-            )
-        }
-        at += count
-    }
-    if (has(o, "--edition") && (has(o, "--target") || has(o, "--change")))
-        || (has(o, "--change") && has(o, "--target"))
-        || (has(o, "--all") && has(o, "--exact")) {
-        return Error(Failed("incompatible options for \(command)"))
-    }
-    if command == "review" && (!has(o, "--reviewer") || has(o, "--approve") == has(o, "--reject")) {
-        return Error(Failed("review requires --reviewer NAME and either --approve or --reject"))
-    }
-    if (command == "edit" || command == "resolve") && list.is_empty(o.operations) {
-        return Error(Failed("at least one edit is required"))
-    }
-    if command == "revert" && !has(o, "--target") {
-        return Error(Failed("missing --target"))
-    }
-    Ok(take o)
 }
 
 fn edition(
@@ -478,13 +881,18 @@ fn update(
                     return conflict_text(tx, access, id)
                 }
                 let conflict = codebase.read_conflict(tx, access, id)?
-                let mut rows: List[String] = []
+                let mut b = std.json.builder()
+                std.json.begin_object(mut b)
+                std.json.builder_field_str(mut b, "status", "conflicts")
+                std.json.builder_field_u64(mut b, "conflict", id)
+                std.json.builder_field_array(mut b, "clashes")
                 for clash in conflict.clashes {
-                    list.push(mut rows, client.path_conflict(clash))
+                    std.json.builder_raw(mut b, client.path_conflict(clash))
+                        ?=> |_| Failed("invalid clash JSON")
                 }
-                let mut clashes = string.new()
-                string.join(mut clashes, rows, ",")
-                Ok("{\"status\":\"conflicts\",\"conflict\":\(id),\"clashes\":[\(clashes)]}")
+                std.json.end_array(mut b)
+                std.json.end_object(mut b)
+                Ok(std.json.finish_builder(take b))
             },
         },
         "edit" | "resolve" => {
@@ -684,51 +1092,16 @@ pub fn main(
     for i in 0u64 .. args.len(argv) {
         list.push(mut words, clone(option.unwrap(args.get(argv, i))))
     }
-    if words == ["--help"] {
-        let _ = stdout.write_line(out, USAGE)
-        return Ok(())
-    }
-    let o = match parse(words) {
-        Ok(take parsed) => take parsed,
-        Error(Failed(why)) => {
-            let _ = stderr.write_line(err, why)
+    let o = match parse_cli(words) {
+        Ready(take parsed) => take parsed,
+        HelpText(text) => {
+            let _ = stdout.write(out, text)
+            return Ok(())
+        },
+        UsageError(text) => {
+            let _ = stderr.write(err, text)
             return Error(Exit(status: 2))
         },
-        Error(
-            codebase.Store(..)
-                | codebase.OutOfTime
-                | codebase.Tree(..)
-                | codebase.Directory(..)
-                | codebase.NoProject(..)
-                | codebase.NoTarget(..)
-                | codebase.NoEdition(..)
-                | codebase.NoChange(..)
-                | codebase.NoProposal(..)
-                | codebase.NoConflict(..)
-                | codebase.NoDirectory(..)
-                | codebase.NoContent(..)
-                | codebase.Exists(..)
-                | codebase.InvalidName(..)
-                | codebase.InvalidPath(..)
-                | codebase.InvalidLink(..)
-                | codebase.WrongContent(..)
-                | codebase.WrongSize(..)
-                | codebase.TooLarge(..)
-                | codebase.ZeroLimit
-                | codebase.Foreign(..)
-                | codebase.StaleRef(..)
-                | codebase.ObsoleteProposal(..)
-                | codebase.ProposalClosed(..)
-                | codebase.NothingToLand(..)
-                | codebase.NotInHistory(..)
-                | codebase.ConflictClosed(..)
-                | codebase.Unresolved(..)
-                | codebase.NoClash(..)
-                | codebase.WrongRoot(..)
-                | codebase.ReceiptMismatch(..)
-                | codebase.KeyReused(..)
-                | codebase.Protocol(..),
-        ) => return Error(Exit(status: 2)),
     }
     match run(o, d, c, r, tasks, h, out) {
         Ok(0) => Ok(()),
@@ -736,47 +1109,18 @@ pub fn main(
         Error(why) => {
             let detail = error_text(why)
             if o.command == "integrate" || (o.command == "land" && has(o, "--json")) {
-                let result = match why {
-                    StaleRef(
-                        current: head,
-                    ) => "{\"status\":\"stale\",\"current\":\(ref_json(head))}",
-                    codebase.Store(..)
-                        | codebase.Failed(..)
-                        | codebase.OutOfTime
-                        | codebase.Tree(..)
-                        | codebase.Directory(..)
-                        | codebase.NoProject(..)
-                        | codebase.NoTarget(..)
-                        | codebase.NoEdition(..)
-                        | codebase.NoChange(..)
-                        | codebase.NoProposal(..)
-                        | codebase.NoConflict(..)
-                        | codebase.NoDirectory(..)
-                        | codebase.NoContent(..)
-                        | codebase.Exists(..)
-                        | codebase.InvalidName(..)
-                        | codebase.InvalidPath(..)
-                        | codebase.InvalidLink(..)
-                        | codebase.WrongContent(..)
-                        | codebase.WrongSize(..)
-                        | codebase.TooLarge(..)
-                        | codebase.ZeroLimit
-                        | codebase.Foreign(..)
-                        | codebase.ObsoleteProposal(..)
-                        | codebase.ProposalClosed(..)
-                        | codebase.NothingToLand(..)
-                        | codebase.NotInHistory(..)
-                        | codebase.ConflictClosed(..)
-                        | codebase.Unresolved(..)
-                        | codebase.NoClash(..)
-                        | codebase.WrongRoot(..)
-                        | codebase.ReceiptMismatch(..)
-                        | codebase.KeyReused(..)
-                        | codebase.Protocol(
-                            ..,
-                        ) => "{\"status\":\"refused\",\"reason\":\(std.json.quote(detail))}",
+                let mut b = std.json.builder()
+                std.json.begin_object(mut b)
+                if let StaleRef(current: head) = why {
+                    std.json.builder_field_str(mut b, "status", "stale")
+                    std.json.builder_key(mut b, "current")
+                    write_ref_json(mut b, head)
+                } else {
+                    std.json.builder_field_str(mut b, "status", "refused")
+                    std.json.builder_field_str(mut b, "reason", detail)
                 }
-                let _ = stdout.write_line(out, result)
+                std.json.end_object(mut b)
+                let _ = stdout.write_line(out, std.json.finish_builder(take b))
             } else {
                 let _ = stderr.write_line(err, "codebase: \(detail)")
             }
