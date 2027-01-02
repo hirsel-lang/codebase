@@ -46,7 +46,8 @@ fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(),
     let mut options = compiler("build")
     options.gpu = Some("shaders/plan.json")
     options.output = Some("triple.spv")
-    options.toolchain = Some("test-compiler")
+    let tool = std.sha256.hex(b"test-compiler")
+    options.toolchain = Some(clone(tool))
     let prepare_request = scoped fn(o: Options) -> Result[Build, codebase.Error] {
         codebase.inspect(
             pin,
@@ -76,14 +77,19 @@ fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(),
         sha: String,
         origin: String,
         edition: String,
+        evidence: String,
     ) -> Response {
         let product = if status == 0 {
-            "{\"artifact\":\"\(artifact)\",\"sha256\":\(sha),\"gpu\":{\"origin\":\"\(origin)\",\"edition\":\(edition)}}"
+            "{\"artifact\":\"\(artifact)\",\"sha256\":\(sha),\"gpu\":{\"origin\":\"\(origin)\",\"edition\":\(edition)\(evidence)}}"
         } else {
             "null"
         }
-        let report = "{\"command\":\"build\",\"exit\":\(status),\"result\":\(product),\"source_tree\":{\"root\":\"\(root)\",\"gpu\":\"\(plan)\",\"base\":null,\"toolchain\":\"test-compiler\",\"dirs_demanded\":1,\"files_demanded\":2,\"bytes_demanded\":111,\"lock_sha256\":\(lock),\"output_sha256\":\(output)}}"
+        let report = "{\"command\":\"build\",\"exit\":\(status),\"result\":\(product),\"source_tree\":{\"root\":\"\(root)\",\"gpu\":\"\(plan)\",\"base\":null,\"toolchain\":\"\(tool)\",\"dirs_demanded\":1,\"files_demanded\":2,\"bytes_demanded\":111,\"lock_sha256\":\(lock),\"output_sha256\":\(output)}}"
         Response(status, output: raw(report), demand: Demand(dirs: 1, files: 2, bytes: 111))
+    }
+    let local_pin = ",\"compiler\":\"\(tool)\""
+    let signed = scoped fn(state: String) -> String {
+        "\(local_pin),\"remote_cache\":\"\(state)\""
     }
     for (
         origin,
@@ -97,7 +103,22 @@ fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(),
         ("capture", false, false, true),
         ("unknown", false, false, false),
     ] {
-        let done = response(0, "shaders/plan.json", "null", hash, "triple.spv", hash, origin, hash)
+        let proof = if origin == "remote" {
+            signed("miss")
+        } else {
+            clone(local_pin)
+        }
+        let done = response(
+            0,
+            "shaders/plan.json",
+            "null",
+            hash,
+            "triple.spv",
+            hash,
+            origin,
+            hash,
+            proof,
+        )
         assert(result.is_err(receipt(native, done)))
         for (
             request,
@@ -107,17 +128,30 @@ fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(),
             if allowed {
                 let record = checked?
                 assert(record.job == request.job && record.lock == None)
-                assert(
-                    record.passed
-                        && record.output == Some(digest)
-                        && record.toolchain == "test-compiler",
-                )
+                assert(record.passed && record.output == Some(digest) && record.toolchain == tool)
             } else {
                 assert(result.is_err(checked))
             }
         }
     }
-    let wrong = response(0, "shaders/plan.json", "null", hash, "triple.spv", hash, "capture", other)
+    let outcome = scoped fn(origin: String, edition: String, proof: String) -> Response {
+        response(0, "shaders/plan.json", "null", hash, "triple.spv", hash, origin, edition, proof)
+    }
+    for state in ["hit", "miss"] {
+        let proof = signed(state)
+        assert(receipt(remote, outcome("remote", other, proof))?.output == Some(digest))
+        assert(result.is_err(receipt(remote, outcome("cache", hash, proof))))
+        assert(result.is_err(receipt(build, outcome("local", hash, proof))))
+        assert(result.is_err(receipt(capture, outcome("capture", hash, proof))))
+    }
+    for bad in [clone(local_pin), signed("other"), signed(""), ""] {
+        assert(result.is_err(receipt(remote, outcome("remote", hash, bad))))
+    }
+    for bad in ["", ",\"compiler\":\"broken\"", ",\"compiler\":\(other)"] {
+        assert(result.is_err(receipt(build, outcome("local", hash, bad))))
+    }
+    assert(result.is_err(receipt(build, outcome("local", "\"broken\"", local_pin))))
+    let wrong = outcome("capture", other, local_pin)
     assert(result.is_err(receipt(capture, wrong)))
     for (
         plan,
@@ -132,13 +166,13 @@ fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(),
         ("shaders/plan.json", "null", clone(hash), "swap.spv", clone(hash)),
         ("shaders/plan.json", "null", clone(hash), "triple.spv", clone(other)),
     ] {
-        let done = response(0, plan, lock, output, path, sha, "local", other)
+        let done = response(0, plan, lock, output, path, sha, "local", other, local_pin)
         assert(result.is_err(receipt(build, done)))
     }
-    let failed = response(1, "shaders/plan.json", "null", "null", "", "null", "", "null")
+    let failed = response(1, "shaders/plan.json", "null", "null", "", "null", "", "null", "")
     let refusal = receipt(build, failed)?
     assert(!refusal.passed && refusal.output == None && refusal.job == build.job)
-    let stale = response(1, "shaders/plan.json", "null", hash, "", "null", "", "null")
+    let stale = response(1, "shaders/plan.json", "null", hash, "", "null", "", "null", "")
     assert(result.is_err(receipt(build, stale)))
     Ok(())
 }

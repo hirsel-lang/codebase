@@ -849,6 +849,98 @@ fn gpu_build_uses_the_selected_member(
 }
 
 @test
+fn captured_shader_pins_nested_helpers_even_when_a_local_copy_exists(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    x: Exec,
+) -> Result[(), codebase.Error] {
+    let opening = store.writer_opening(Memory, 67108864, store.default_settings())
+    let mut db = store.memory(c, r, opening) ?=> Store
+    let (s, first) = start(mut db)?
+    let tag = "modules-\(host.mono_ns(c))"
+    // The compiler profile has a real file at fixture/sub/run with different bytes.
+    // The selected tree must supply it, even when the head has removed it.
+    let plan =
+        #|{"product":"spirv","stage":"map","entry":"work","workgroup":[8,1,1],"sources":["root.hirsel",["sub/run","factor"]]}
+    let root = "pub fn work(i: u32) -> u32 { factor.scale(i) }"
+    let helper = "pub fn scale(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }"
+    let mut files: List[codebase.ImportFile] = []
+    for (path, data) in [("plan.json", plan), ("root.hirsel", root), ("sub/run", helper)] {
+        let blob = codebase.stage_blob(mut db, s, string.as_bytes(data), codebase.default_limits())?
+        list.push(
+            mut files,
+            codebase.ImportFile(
+                path: "fixture/\(path)",
+                next: File(id: blob.id, size: blob.size, executable: false),
+            ),
+        )
+    }
+    let complete = import_files(mut db, s, first, clone(files))?
+    let _ = list.pop(mut files)
+    let missing = import_files(mut db, s, complete, take files)?
+    let pin = codebase.pin_snapshot(
+        store.reader(db) ?=> Store,
+        store.snapshot(db),
+        codebase.reads(s),
+    )
+    let mut args: List[
+        String,
+    ] = [
+        "build",
+        "db",
+        "p",
+        "--member",
+        "fixture",
+        "--gpu",
+        "plan.json",
+        "-o", "\(tag).spv",
+        "--json",
+        "--code-store", "\(tag)-cache",
+        "--edition", "\(complete.edition)",
+    ]
+    let build = prepare(pin, parse(args)?)?
+    args[8] = "\(tag).job"
+    list.push(mut args, "--emit")
+    list.push(mut args, "job")
+    let capture = prepare(pin, parse(args)?)?
+    let captured = compile_tree(tasks, c, x, pin, capture)?
+    let job = captured.receipt?
+    assert(
+        job.passed
+            && job.root == complete.root
+            && captured.demand.files == 3
+            && captured.demand.dirs == 3,
+    )
+    let Some(capture_id) = job.output else {
+        return Error(Failed("missing shader capture digest"))
+    }
+    let built = compile_tree(tasks, c, x, pin, build)?
+    let artifact = built.receipt?
+    assert(artifact.passed && artifact.output != job.output && artifact.toolchain == job.toolchain)
+    assert(built.demand.bytes == 0)
+    region mem {
+        let tree = std.json.parse(mem, artifact.diagnostics)
+            ?=> |_| Failed("invalid build response")
+        let Some(id) = std.json.pointer(tree, "/result/gpu/edition") else {
+            return Error(Failed("missing GPU edition"))
+        }
+        let Some(edition) = std.json.as_text(id) else {
+            return Error(Failed("invalid GPU edition"))
+        }
+        assert(edition == std.digest.to_hex(capture_id))
+    }
+    args[13] = "\(missing.edition)"
+    let incomplete = prepare(pin, parse(args)?)?
+    let rejected = compile_tree(tasks, c, x, pin, incomplete)?
+    let refusal = rejected.receipt?
+    assert(!refusal.passed && refusal.output == None && refusal.root == missing.root)
+    assert(string.contains(refusal.diagnostics, "missing GPU input: fixture/sub/run"))
+    store.close(take db) ?=> Store
+    Ok(())
+}
+
+@test
 fn compiler_demands_pinned_content_and_keeps_good_receipts(
     d: Dir,
     tasks: Tasks,

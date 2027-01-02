@@ -614,9 +614,26 @@ fn gpu_product(
     if get("/result/artifact")? != gpu.output || get("/result/sha256")? != hash {
         return Error(Failed("compiler result does not match GPU artifact"))
     }
+    let compiler = get("/result/gpu/compiler")?
+    if compiler != field(doc, "toolchain")? || result.is_err(std.digest.from_hex(compiler)) {
+        return Error(Failed("GPU compiler pin does not match the selected toolchain"))
+    }
+    let edition = get("/result/gpu/edition")?
+    if result.is_err(std.digest.from_hex(edition)) {
+        return Error(Failed("invalid GPU source edition"))
+    }
     let origin = get("/result/gpu/origin")?
+    let tier = "/result/gpu/remote_cache"
+    if origin == "remote" {
+        let state = get(tier)?
+        if state != "miss" && state != "hit" {
+            return Error(Failed("invalid GPU remote cache outcome"))
+        }
+    } else if let Some(_) = std.json.pointer(doc, tier) {
+        return Error(Failed("unexpected GPU remote cache outcome"))
+    }
     let matches = match gpu.mode {
-        GpuCapture => origin == "capture" && get("/result/gpu/edition")? == hash,
+        GpuCapture => origin == "capture" && edition == hash,
         GpuLocal => origin == "local" || origin == "cache",
         GpuRemote => origin == "remote" || origin == "cache",
     }

@@ -176,8 +176,13 @@ reported GPU edition.
 
 Each receipt identifies the project edition, member and command flags.
 With `--json`, Codebase checks the plan, requires a null lock digest and
-verifies the reported output path, artifact digest and execution origin.
-A failed GPU build must report a null output digest.
+verifies the output path, artifact digest, shader compiler pin, source
+edition and execution origin. The GPU edition identifies the captured job.
+It is independent of the Codebase project edition. A remote result includes
+`result.gpu.remote_cache` with `hit` or `miss` for the first signed lookup.
+A local or disk result omits that field. Use `hirsel prof builds` on the
+metrics file to inspect where time went. A failed GPU build must report a
+null output digest.
 
 ## Run the laws
 
