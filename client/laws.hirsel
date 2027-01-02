@@ -41,6 +41,126 @@ fn setup(c: Clock, r: Random) -> Result[(codebase.Pin, Build), codebase.Error] {
 }
 
 @test
+fn gpu_check_verifies_the_product_without_recording_an_artifact(
+    c: Clock,
+    r: Random,
+) -> Result[(), codebase.Error] {
+    let (pin, first) = setup(c, r)?
+    let tool = std.sha256.hex(b"pinned shader compiler")
+    let mut options = compiler("check")
+    options.gpu = Some("plan.json")
+    options.member = "shaders"
+    options.emit = Some("wgsl")
+    options.toolchain = Some(clone(tool))
+    let request = scoped fn(o: Options) -> Result[Build, codebase.Error] {
+        codebase.inspect(
+            pin,
+            10000000,
+            scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[Build, codebase.Error] {
+                prepare(tx, s, "p", first.head, o)
+            },
+        )
+    }
+    let local = request(options)?
+    let mut invalid = clone(options)
+    invalid.output = Some("written.wgsl")
+    assert(result.is_err(request(invalid)))
+    invalid = clone(options)
+    invalid.platform = Some("x86_64-linux")
+    assert(result.is_err(request(invalid)))
+    invalid = clone(options)
+    invalid.grants = ["Stdout"]
+    assert(result.is_err(request(invalid)))
+    invalid = clone(options)
+    invalid.emit = Some("job")
+    assert(result.is_err(request(invalid)))
+    options.remote = true
+    let remote = request(options)?
+    let root = std.digest.to_hex(first.head.root)
+    let edition = std.sha256.hex(b"canonical job")
+    let hash = std.sha256.hex(b"shader")
+    let tree = "{\"root\":\"\(root)\",\"gpu\":\"plan.json\",\"base\":null,\"toolchain\":\"\(tool)\",\"dirs_demanded\":3,\"files_demanded\":2,\"bytes_demanded\":111,\"lock_sha256\":null,\"output_sha256\":null}"
+    let gpu = "{\"product\":\"wgsl\",\"compiler\":\"\(tool)\",\"edition\":\"\(edition)\",\"origin\":\"local\"}"
+    let observed = "{\"command\":\"check\",\"contract\":\"read\",\"exit\":0,\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":{\"artifact\":null,\"accepted\":true,\"sha256\":\"\(hash)\",\"bytes\":6,\"gpu\":\(gpu)},\"source_tree\":\(tree)}"
+    let refused = "{\"command\":\"check\",\"contract\":\"read\",\"exit\":1,\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"message\":\"missing GPU input: shaders/sub/helper.hirsel\"}],\"source_tree\":\(tree)}"
+    let reply = scoped fn(status: u8, data: String) -> Response {
+        Response(status, output: raw(data), demand: Demand(dirs: 3, files: 2, bytes: 111))
+    }
+    let altered = scoped fn(data: String, from: String, replacement: String) -> String {
+        let Some((before, after)) = string.split_once(data, from) else {
+            fail("missing test field \(from)")
+        }
+        assert(!string.contains(after, from))
+        "\(before)\(replacement)\(after)"
+    }
+    for (status, data) in [(0u8, clone(observed)), (1u8, clone(refused))] {
+        let record = receipt(local, reply(status, data))?
+        assert(record.passed == (status == 0) && record.output == None && record.lock == None)
+        assert(record.edition == first.head.edition && record.root == first.head.root)
+        assert(record.job == local.job && record.toolchain == tool && record.diagnostics == data)
+        for (
+            from,
+            to,
+        ) in [
+            ("\"check\"", "\"build\""),
+            ("\"exit\":\(status)", "\"exit\":2"),
+            (clone(root), clone(hash)),
+            ("plan.json", "other.json"),
+            ("\"toolchain\":\"\(tool)\"", "\"toolchain\":\"\(edition)\""),
+            ("\"dirs_demanded\":3", "\"dirs_demanded\":2"),
+            ("\"files_demanded\":2", "\"files_demanded\":1"),
+            ("\"bytes_demanded\":111", "\"bytes_demanded\":110"),
+            ("\"lock_sha256\":null", "\"lock_sha256\":\"\(hash)\""),
+            ("\"output_sha256\":null", "\"output_sha256\":\"\(hash)\""),
+        ] {
+            assert(result.is_err(receipt(local, reply(status, altered(data, from, to)))))
+        }
+    }
+    for (
+        from,
+        to,
+    ) in [
+        ("\"read\"", "\"execute\""),
+        ("Observed", "Built"),
+        ("none", "committed"),
+        ("\"artifact\":null", "\"artifact\":\"shader.wgsl\""),
+        ("\"artifact\":null,", ""),
+        ("\"accepted\":true", "\"accepted\":false"),
+        ("\"accepted\":true,", ""),
+        ("\"bytes\":6", "\"bytes\":0"),
+        ("\"bytes\":6", "\"bytes\":\"6\""),
+        (clone(hash), "bad"),
+        (clone(hash), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        ("\"compiler\":\"\(tool)\"", "\"compiler\":\"\(edition)\""),
+        (clone(edition), "bad"),
+        ("wgsl", "spirv"),
+        ("local", "capture"),
+        ("\"local\"", "\"local\",\"remote_cache\":\"hit\""),
+    ] {
+        assert(result.is_err(receipt(local, reply(0, altered(observed, from, to)))))
+    }
+    let disk = reply(0, altered(observed, "local", "cache"))
+    assert(receipt(local, disk)?.passed && receipt(remote, disk)?.passed)
+    assert(result.is_err(receipt(remote, reply(0, observed))))
+    let pool = altered(observed, "local", "remote")
+    assert(result.is_err(receipt(remote, reply(0, pool))))
+    for state in ["hit", "miss", "unknown"] {
+        let signed = reply(
+            0,
+            altered(pool, "\"remote\"", "\"remote\",\"remote_cache\":\"\(state)\""),
+        )
+        assert(result.is_err(receipt(local, signed)))
+        if state == "unknown" {
+            assert(result.is_err(receipt(remote, signed)))
+        } else {
+            let checked = receipt(remote, signed)?
+            assert(checked.passed && checked.output == None)
+        }
+    }
+    Ok(())
+}
+
+@test
 fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(), codebase.Error] {
     let (pin, first) = setup(c, r)?
     let mut options = compiler("build")

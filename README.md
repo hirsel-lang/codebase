@@ -139,21 +139,30 @@ a Trace Event report. Give each report its own path separate from the
 build output. Pass `--no-cache-write` to reuse cached results without
 saving new ones. Codebase still records the receipt.
 
-### Build a shader from a stored edition
+### Check or build a shader from a stored edition
 
-Use a Hirsel compiler with `build --gpu` support. A shader directory needs
+Use a Hirsel compiler with `check --gpu` and `build --gpu` support. A shader directory needs
 only the plan and the sources it names. For example, store this plan in
 `shaders/plan.json` and the function below in `shaders/triple.hirsel`.
 
 ```json
-{"product":"spirv","stage":"map","entry":"triple","workgroup":[8,1,1],"sources":["triple.hirsel"]}
+{"product":"spirv","stage":"map","entry":"triple","workgroup":[8,1,1],"sources":["triple.hirsel",["sub/helper.hirsel","factor"]]}
 ```
 
 ```hirsel
-pub fn triple(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }
+pub fn triple(i: u32) -> u32 { factor.scale(i) }
+```
+
+In `shaders/sub/helper.hirsel`, define the helper.
+
+```hirsel
+pub fn scale(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }
 ```
 
 ```sh
+./codebase check data demo --edition 3 --member shaders --gpu plan.json --json
+./codebase check data demo --edition 3 --member shaders --gpu plan.json --emit wgsl \
+  --store shader-cache --remote --no-cache-write --metrics check.metrics.json --json
 ./codebase build data demo --edition 3 --member shaders --gpu plan.json -o triple.spv \
   --store shader-cache --remote --report-phases --metrics triple.metrics.json --json
 ./codebase build data demo --edition 3 --member shaders --gpu plan.json --emit wgsl -o triple.wgsl --json
@@ -165,16 +174,37 @@ its sources from that same pinned tree. The shader needs no `hirsel.hdata`
 or `hirsel.lock`. Use the edition number returned by `import`. To select
 a ref instead, replace `--edition 3` with `--target NAME`.
 
+A GPU check compiles the selected product without writing an artifact.
+Omit `-o` and `--emit job`. In JSON, `result.accepted` is true on success,
+`result.sha256` and `result.bytes` describe the product, and
+`result.artifact` and `source_tree.output_sha256` are null. The check
+records a receipt with no output digest, even on a cache hit.
+
+To check a draft with a missing helper, branch from the complete edition
+and remove the helper in the draft. Use the edition and generation from
+`branch` as the edit guards.
+
+```sh
+./codebase branch data demo omit-helper --base-edition 3
+./codebase edit data demo omit-helper --expected-edition 3 --expected-gen 1 \
+  --rm shaders/sub/helper.hirsel
+./codebase check data demo --change omit-helper --member shaders --gpu plan.json --json
+```
+
+The last command reports `missing GPU input: shaders/sub/helper.hirsel`.
+The receipt belongs to the failed draft. A local copy of the helper cannot
+supply the missing file. Checking `--edition 3` still uses the stored helper.
+
 Use `--emit PRODUCT` to compile another target from the same plan. A
 graphics pair with `"product":"web"` also builds a Hirsel host module with
 `--emit native`. The pinned compiler checks stage compatibility. Codebase
-records the selected product in the build flags and verifies it against
+records the selected product in the job flags and verifies it against
 the compiler result, including on disk and remote hits.
 
-A GPU build requires an output path. Use `--store DIR` to choose a product
+A GPU build requires an output path. Checks and builds use `--store DIR` to choose a product
 cache. On a miss, `--remote` runs the compiler on the configured pool.
 Without it Hirsel compiles locally. Leave `--package-store`, `--target-triple`
-and `--grant` off shader builds.
+and `--grant` off shader commands.
 
 Use `--emit job` to save the exact captured input for replay. Capture
 only reads the selected edition and writes the job. Omit compilation,
@@ -183,8 +213,9 @@ reported GPU edition.
 
 Each receipt identifies the project edition, member and command flags.
 With `--json`, Codebase checks the plan, requires a null lock digest and
-verifies the output path, artifact digest, shader compiler pin, source
-edition and execution origin. The GPU edition identifies the captured job.
+verifies the product digest, shader compiler pin, source edition and execution
+origin. For builds it also compares the artifact path and digest with the
+requested output and reported output digest. The GPU edition identifies the captured job.
 It is independent of the Codebase project edition. A remote result includes
 `result.gpu.remote_cache` with `hit` or `miss` for the first signed lookup.
 A local or disk result omits that field. Use `hirsel prof builds` on the

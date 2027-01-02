@@ -5,10 +5,13 @@ const USAGE: String =
     #|  branch CHANGE | edit CHANGE | propose CHANGE | review PROPOSAL | land PROPOSAL
     #|  integrate CHANGE | rebase CHANGE | resolve CONFLICT | revert --target NAME --to-edition N
     #|  check | build | test [--member PATH] [--base-edition N] [--json]
+    #|  check --gpu PLAN [--emit PRODUCT] [--store DIR] [--remote] [--json]
     #|  build --gpu PLAN -o FILE [--emit PRODUCT] [--store DIR] [--remote]
     #|  build --gpu PLAN --emit job -o FILE [--json]
     #|Compiler options include --no-cache-write, --report-phases, --self-profile, --metrics FILE and --generate-trace FILE.
     #|Native builds accept repeated --grant KIND (including Dir=PATH).
+    #|To check a draft for missing shader helpers without writing an artifact, run
+    #|  codebase check data demo --change omit-helper --member shaders --gpu plan.json --json
     #|Select with --target NAME (default main), --edition N or --change NAME.
     #|Guard updates with --expected-edition N --expected-gen G.
     #|Edits take --put PATH FILE, --put-exec PATH FILE, --link PATH TARGET, --rm PATH or --mv FROM TO.
@@ -61,6 +64,7 @@ fn allowed(command: String) -> Result[String, codebase.Error] {
     let select = " --target --edition --change "
     let update = " --expected-edition --expected-gen --author --key "
     let compiler = "\(select)--member --base-edition --hirsel-bin --code-store --package-store --json --report-phases --self-profile --generate-trace --metrics --no-cache-write --frozen --toolchain "
+    let shader = "\(compiler)--emit --gpu --remote --store "
     match command {
         "init" => Ok(" --target --author "),
         "import" => Ok(" --target --author --message --key "),
@@ -79,8 +83,8 @@ fn allowed(command: String) -> Result[String, codebase.Error] {
         "revert" => Ok("\(update)--target --message --to-edition "),
         "rebase" => Ok("\(update)--target --message "),
         "receipts" => Ok(" --edition --after --limit "),
-        "check" => Ok(compiler),
-        "build" => Ok("\(compiler)--target-triple -o --emit --grant --gpu --remote --store "),
+        "check" => Ok(shader),
+        "build" => Ok("\(shader)--target-triple -o --grant "),
         "test" => Ok("\(compiler)--target-triple --all --exact "),
         _ => Error(Failed("unknown command '\(command)'")),
     }

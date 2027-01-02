@@ -637,6 +637,111 @@ fn host_finishes_a_checked_merge_only_on_the_original_refs(
 }
 
 @test
+fn gpu_check_forwards_only_shader_options(c: Clock, r: Random) -> Result[(), codebase.Error] {
+    let opening = store.writer_opening(Memory, 67108864, store.default_settings())
+    let mut db = store.memory(c, r, opening) ?=> Store
+    let (s, empty) = start(mut db)?
+    let plan = codebase.stage_blob(mut db, s, b"{}", codebase.default_limits())?
+    let first = import_files(
+        mut db,
+        s,
+        empty,
+        [
+            codebase.ImportFile(
+                path: "shaders/plan.json",
+                next: File(id: plan.id, size: plan.size, executable: false),
+            ),
+        ],
+    )?
+    let _ = import_files(mut db, s, first, [])?
+    let pin = codebase.pin_snapshot(
+        store.reader(db) ?=> Store,
+        store.snapshot(db),
+        codebase.reads(s),
+    )
+    let request = scoped fn(flags: List[String]) -> Result[client.Build, codebase.Error] {
+        let mut words: List[
+            String,
+        ] = ["check", "db", "p", "--member", "shaders", "--edition", "\(first.edition)"]
+        for flag in flags {
+            list.push(mut words, clone(flag))
+        }
+        prepare(pin, parse(words)?)
+    }
+    let plain = request(["--gpu", "plan.json"])?
+    assert(!plain.json && plain.head.edition == first.edition && plain.head.root == first.root)
+    assert(plain.job.platform == "gpu" && plain.job.command == "check")
+    assert(plain.job.member == "shaders" && plain.job.flags == ["--gpu", "plan.json"])
+    let full = request([
+        "--gpu",
+        "plan.json",
+        "--emit",
+        "wgsl",
+        "--remote",
+        "--store",
+        "products",
+        "--json",
+        "--metrics",
+        "stats.json",
+        "--generate-trace",
+        "trace.json",
+        "--report-phases",
+        "--self-profile",
+        "--no-cache-write",
+    ])?
+    assert(full.json && full.head == plain.head)
+    assert(
+        full.argv
+            == [
+                b"check",
+                b"shaders",
+                b"--source-tree",
+                raw(std.digest.to_hex(first.root)),
+                b"--source-tree-stdio",
+                b"--code-store",
+                b".codebase-cache",
+                b"--remote",
+                b"--json",
+                b"--report-phases",
+                b"--self-profile",
+                b"--no-cache-write",
+                b"--gpu",
+                b"plan.json",
+                b"--store",
+                b"products",
+                b"--metrics",
+                b"stats.json",
+                b"--generate-trace",
+                b"trace.json",
+                b"--emit",
+                b"wgsl",
+            ],
+    )
+    let incompatible: List[
+        List[String],
+    ] = [
+        ["--remote"],
+        ["--store", "products"],
+        ["--emit", "wgsl"],
+        ["--emit", "job"],
+        ["--gpu", "plan.json", "-o", "shader.spv"],
+        ["--gpu", "plan.json", "--emit", "job"],
+        ["--gpu", "plan.json", "--emit", "exe"],
+        ["--gpu", "plan.json", "--grant", "Stdout"],
+        ["--gpu", "plan.json", "--target-triple", "aarch64-apple-darwin"],
+        ["--gpu", "plan.json", "--package-store", "vendor"],
+        ["--gpu", "plan.json", "--metrics", "products", "--store", "products"],
+        ["--gpu", "plan.json", "--store", "."],
+        ["--gpu", "../plan.json"],
+    ]
+    for bad in incompatible {
+        assert(result.is_err(request(bad)))
+    }
+    store.close(take db) ?=> Store
+    Ok(())
+}
+
+@test
 fn gpu_build_uses_the_selected_member(
     c: Clock,
     r: Random,
@@ -811,7 +916,6 @@ fn gpu_build_uses_the_selected_member(
         bad[6] = clone(path)
         assert(result.is_err(prepare(pin, parse(bad)?)))
     }
-    assert(result.is_err(parse(["check", "db", "p", "--gpu", "plan.json"])))
     assert(result.is_err(parse(["test", "db", "p", "--gpu", "plan.json"])))
     assert(result.is_err(prepare(pin, parse(["build", "db", "p", "--store", "products"])?)))
     let collision = parse(["build", "db", "p", "--metrics", "x", "--generate-trace", "x"])?

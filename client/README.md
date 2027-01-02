@@ -75,28 +75,37 @@ compiler reply yields an error in
 edition. A host updating another target-specific row can compare the current
 ref with `build.head` inside the same transaction before that update.
 
-## Build a shader
+## Check or build a shader
 
-Start with `let mut options = client.compiler("build")`. Set `options.member`
-to the stored shader directory, `options.gpu` to `Some("plan.json")` and
-`options.output` to `Some("triple.spv")`. Use `options.product_store` to
+Start with `let mut options = client.compiler("check")`. Set `options.member`
+to the stored shader directory and `options.gpu` to `Some("plan.json")`.
+Leave `options.output` unset. A successful check reports the product's
+SHA-256 and byte count in JSON and records no artifact. To write a file,
+start with `client.compiler("build")` and set `options.output` to
+`Some("triple.spv")`.
+
+Both commands take the plan's product by default. To select a different
+product, set `options.emit` to e.g. `Some("wgsl")`. Use `options.product_store` to
 select a GPU product cache directory. For remote execution set
-`options.remote = true`. Leave `grants` empty and `emit`, `platform` and
+`options.remote = true`. Leave `grants` empty and `platform` and
 `package_store` unset. Set `options.self_profile` or `options.no_cache_write`
 as needed. Use separate file paths in `options.metrics` and `options.trace`
 to capture measurements and a Trace Event report.
 
-To capture an input for replay, set `options.emit = Some("job")` and
+To capture an input for replay, use `build`, set `options.emit = Some("job")` and
 `options.output = Some("triple.job")`. Leave remote, product store,
 frozen, cache and profiling options at their defaults.
 
 `prepare` sets `build.job.platform` to `"gpu"` and keeps the plan path
-in the job flags. Hirsel requests the [plan and sources](../README.md#build-a-shader-from-a-stored-edition)
+in the job flags. Hirsel requests the [plan and sources](../README.md#check-or-build-a-shader-from-a-stored-edition)
 through the same pinned tree connection. In JSON mode, `communicate`
 checks `source_tree.gpu` against the requested plan, rejects a lock digest
-and requires an output digest exactly when the build succeeds. It checks
-the artifact path, digest and execution origin. Captured jobs must also
-match the compiler's GPU edition digest.
+and requires an output digest exactly when a build succeeds. Checks and
+builds share validation of the compiler pin, selected product, GPU edition
+and cache origin. Checked products require a read observation with no
+effect, a null artifact and a positive size. Builds require the requested
+artifact path and matching digest. Captured jobs must also match the
+compiler's GPU edition digest.
 
 ## Integrate a change
 
