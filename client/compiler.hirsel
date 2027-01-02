@@ -56,6 +56,7 @@ pub type GpuRequest {
     plan: String,
     output: String,
     mode: GpuMode,
+    product: Option[String],
 }
 
 pub type Build {
@@ -107,12 +108,15 @@ fn check_outputs(o: Options) -> Result[Option[GpuRequest], codebase.Error] {
     if o.command != "build" || o.platform != None || !list.is_empty(o.grants) {
         return Error(Failed("build --gpu cannot use --grant or --target-triple"))
     }
-    let mode: GpuMode = if let Some(emission) = o.emit {
-        if emission != "job" {
-            return Error(Failed(
-                "build --gpu takes its product from the plan or accepts --emit job",
-            ))
+    // The pinned compiler validates product names and stage compatibility.
+    if let Some(kind) = o.emit {
+        if string.is_empty(kind)
+            || string.starts_with(kind, "-")
+            || list.contains(["exe", "recipe", "staticlib", "wasm"], kind) {
+            return Error(Failed("expected a GPU product or job after --emit"))
         }
+    }
+    let mode: GpuMode = if o.emit == Some("job") {
         if o.remote
             || o.product_store != None
             || o.frozen
@@ -155,7 +159,12 @@ fn check_outputs(o: Options) -> Result[Option[GpuRequest], codebase.Error] {
             return Error(Failed("--store needs a directory separate from output files"))
         }
     }
-    Ok(Some(GpuRequest(plan: clone(plan), output: clone(output), mode)))
+    let product = if o.emit == Some("job") {
+        None
+    } else {
+        clone(o.emit)
+    }
+    Ok(Some(GpuRequest(plan: clone(plan), output: clone(output), mode, product: take product)))
 }
 
 fn roots(
@@ -613,6 +622,13 @@ fn gpu_product(
     let hash = std.digest.to_hex(digest)
     if get("/result/artifact")? != gpu.output || get("/result/sha256")? != hash {
         return Error(Failed("compiler result does not match GPU artifact"))
+    }
+    let product = get("/result/gpu/product")?
+    if string.is_empty(product) {
+        return Error(Failed("empty GPU product"))
+    }
+    if let Some(selected) = gpu.product && selected != product {
+        return Error(Failed("compiler result does not match the selected GPU product"))
     }
     let compiler = get("/result/gpu/compiler")?
     if compiler != field(doc, "toolchain")? || result.is_err(std.digest.from_hex(compiler)) {

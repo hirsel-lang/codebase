@@ -747,6 +747,16 @@ fn gpu_build_uses_the_selected_member(
     list.push(mut remote, "--remote")
     let dispatch = prepare(pin, parse(remote)?)?
     assert(dispatch.job.flags == ["--remote", "--gpu", "plan.json", "-o", "triple.spv"])
+    for product in ["wgsl", "web", "native", "msl"] {
+        let mut selection = clone(remote)
+        list.push(mut selection, "--emit")
+        list.push(mut selection, clone(product))
+        let chosen = prepare(pin, parse(selection)?)?
+        let mut flags = clone(dispatch.job.flags)
+        list.push(mut flags, "--emit")
+        list.push(mut flags, clone(product))
+        assert(chosen.job.flags == flags)
+    }
     let mut capture = clone(args)
     for word in ["--emit", "job"] {
         list.push(mut capture, clone(word))
@@ -900,6 +910,11 @@ fn captured_shader_pins_nested_helpers_even_when_a_local_copy_exists(
         "--edition", "\(complete.edition)",
     ]
     let build = prepare(pin, parse(args)?)?
+    let mut wgsl = clone(args)
+    wgsl[8] = "\(tag).wgsl"
+    list.push(mut wgsl, "--emit")
+    list.push(mut wgsl, "wgsl")
+    let selected = prepare(pin, parse(wgsl)?)?
     args[8] = "\(tag).job"
     list.push(mut args, "--emit")
     list.push(mut args, "job")
@@ -929,6 +944,20 @@ fn captured_shader_pins_nested_helpers_even_when_a_local_copy_exists(
             return Error(Failed("invalid GPU edition"))
         }
         assert(edition == std.digest.to_hex(capture_id))
+    }
+    let web = compile_tree(tasks, c, x, pin, selected)?
+    let text = web.receipt?
+    assert(text.passed && text.root == complete.root && text.toolchain == job.toolchain)
+    assert(text.output != None && text.output != artifact.output && web.demand.bytes == 0)
+    region mem {
+        let doc = std.json.parse(mem, text.diagnostics) ?=> |_| Failed("bad GPU response")
+        let Some(id) = std.json.pointer(doc, "/result/gpu/edition") else {
+            return Error(Failed("missing selected edition"))
+        }
+        let Some(edition) = std.json.as_text(id) else {
+            return Error(Failed("invalid selected edition"))
+        }
+        assert(edition != std.digest.to_hex(capture_id))
     }
     args[13] = "\(missing.edition)"
     let incomplete = prepare(pin, parse(args)?)?

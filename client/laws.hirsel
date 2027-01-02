@@ -61,6 +61,8 @@ fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(),
     let native = prepare_request(compiler("build"))?
     options.remote = true
     let remote = prepare_request(options)?
+    options.emit = Some("native")
+    let selected = prepare_request(options)?
     options.remote = false
     options.emit = Some("job")
     let capture = prepare_request(options)?
@@ -87,7 +89,10 @@ fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(),
         let report = "{\"command\":\"build\",\"exit\":\(status),\"result\":\(product),\"source_tree\":{\"root\":\"\(root)\",\"gpu\":\"\(plan)\",\"base\":null,\"toolchain\":\"\(tool)\",\"dirs_demanded\":1,\"files_demanded\":2,\"bytes_demanded\":111,\"lock_sha256\":\(lock),\"output_sha256\":\(output)}}"
         Response(status, output: raw(report), demand: Demand(dirs: 1, files: 2, bytes: 111))
     }
-    let local_pin = ",\"compiler\":\"\(tool)\""
+    let for_product = scoped fn(product: String) -> String {
+        ",\"compiler\":\"\(tool)\",\"product\":\"\(product)\""
+    }
+    let local_pin = for_product("spirv")
     let signed = scoped fn(state: String) -> String {
         "\(local_pin),\"remote_cache\":\"\(state)\""
     }
@@ -139,6 +144,11 @@ fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(),
     }
     for state in ["hit", "miss"] {
         let proof = signed(state)
+        let requested = "\(for_product("native")),\"remote_cache\":\"\(state)\""
+        assert(receipt(selected, outcome("remote", other, requested))?.output == Some(digest))
+        assert(result.is_err(receipt(selected, outcome("remote", other, proof))))
+        assert(result.is_err(receipt(selected, outcome("cache", other, local_pin))))
+        assert(receipt(selected, outcome("cache", other, for_product("native")))?.passed)
         assert(receipt(remote, outcome("remote", other, proof))?.output == Some(digest))
         assert(result.is_err(receipt(remote, outcome("cache", hash, proof))))
         assert(result.is_err(receipt(build, outcome("local", hash, proof))))
@@ -147,7 +157,11 @@ fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(),
     for bad in [clone(local_pin), signed("other"), signed(""), ""] {
         assert(result.is_err(receipt(remote, outcome("remote", hash, bad))))
     }
-    for bad in ["", ",\"compiler\":\"broken\"", ",\"compiler\":\(other)"] {
+    for bad in [
+        "", ",\"compiler\":\"\(tool)\"",
+        for_product(""),
+        ",\"product\":\"spirv\",\"compiler\":\"broken\"", ",\"product\":\"spirv\",\"compiler\":\(other)",
+    ] {
         assert(result.is_err(receipt(build, outcome("local", hash, bad))))
     }
     assert(result.is_err(receipt(build, outcome("local", "\"broken\"", local_pin))))

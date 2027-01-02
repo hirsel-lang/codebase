@@ -5,7 +5,7 @@ const USAGE: String =
     #|  branch CHANGE | edit CHANGE | propose CHANGE | review PROPOSAL | land PROPOSAL
     #|  integrate CHANGE | rebase CHANGE | resolve CONFLICT | revert --target NAME --to-edition N
     #|  check | build | test [--member PATH] [--base-edition N] [--json]
-    #|  build --gpu PLAN -o FILE [--store DIR] [--remote]
+    #|  build --gpu PLAN -o FILE [--emit PRODUCT] [--store DIR] [--remote]
     #|  build --gpu PLAN --emit job -o FILE [--json]
     #|Compiler options include --no-cache-write, --report-phases, --self-profile, --metrics FILE and --generate-trace FILE.
     #|Native builds accept repeated --grant KIND (including Dir=PATH).

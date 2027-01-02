@@ -156,6 +156,7 @@ pub fn triple(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }
 ```sh
 ./codebase build data demo --edition 3 --member shaders --gpu plan.json -o triple.spv \
   --store shader-cache --remote --report-phases --metrics triple.metrics.json --json
+./codebase build data demo --edition 3 --member shaders --gpu plan.json --emit wgsl -o triple.wgsl --json
 ./codebase build data demo --edition 3 --member shaders --gpu plan.json --emit job -o triple.job --json
 ```
 
@@ -163,6 +164,12 @@ Hirsel reads the plan relative to the selected member and requests all
 its sources from that same pinned tree. The shader needs no `hirsel.hdata`
 or `hirsel.lock`. Use the edition number returned by `import`. To select
 a ref instead, replace `--edition 3` with `--target NAME`.
+
+Use `--emit PRODUCT` to compile another target from the same plan. A
+graphics pair with `"product":"web"` also builds a Hirsel host module with
+`--emit native`. The pinned compiler checks stage compatibility. Codebase
+records the selected product in the build flags and verifies it against
+the compiler result, including on disk and remote hits.
 
 A GPU build requires an output path. Use `--store DIR` to choose a product
 cache. On a miss, `--remote` runs the compiler on the configured pool.
