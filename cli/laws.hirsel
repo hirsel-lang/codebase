@@ -637,13 +637,18 @@ fn host_finishes_a_checked_merge_only_on_the_original_refs(
 }
 
 @test
-fn gpu_build_uses_the_selected_member(c: Clock, r: Random) -> Result[(), codebase.Error] {
+fn gpu_build_uses_the_selected_member(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    x: Exec,
+) -> Result[(), codebase.Error] {
     let opening = store.writer_opening(Memory, 67108864, store.default_settings())
     let mut db = store.memory(c, r, opening) ?=> Store
     let (s, first) = start(mut db)?
     let plan =
         #|{"product":"spirv","stage":"map","entry":"triple","workgroup":[8,1,1],"sources":["triple.hirsel"]}
-    let source = "fn triple(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }"
+    let source = "pub fn triple(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }"
     let mut files: List[codebase.ImportFile] = []
     for (path, data) in [("shaders/plan.json", plan), ("shaders/triple.hirsel", source)] {
         let blob = codebase.stage_blob(mut db, s, string.as_bytes(data), codebase.default_limits())?
@@ -680,14 +685,14 @@ fn gpu_build_uses_the_selected_member(c: Clock, r: Random) -> Result[(), codebas
         "--self-profile",
         "--no-cache-write",
     ]
-    for flag in ["--release", "--remote", "--store", "products", "--json"] {
+    for flag in ["--remote", "--store", "products", "--json"] {
         list.push(mut requested, clone(flag))
     }
     for flag in captures {
         list.push(mut requested, clone(flag))
     }
     let build = prepare(pin, parse(requested)?)?
-    assert(build.json && build.job.profile == "release" && build.job != plain.job)
+    assert(build.json && build.job != plain.job)
     assert(
         build.argv
             == [
@@ -698,7 +703,6 @@ fn gpu_build_uses_the_selected_member(c: Clock, r: Random) -> Result[(), codebas
                 b"--source-tree-stdio",
                 b"--code-store",
                 b".codebase-cache",
-                b"--release",
                 b"--remote",
                 b"--json",
                 b"--report-phases",
@@ -741,7 +745,38 @@ fn gpu_build_uses_the_selected_member(c: Clock, r: Random) -> Result[(), codebas
     }
     let mut remote = clone(args)
     list.push(mut remote, "--remote")
-    assert(result.is_err(prepare(pin, parse(remote)?)))
+    let dispatch = prepare(pin, parse(remote)?)?
+    assert(dispatch.job.flags == ["--remote", "--gpu", "plan.json", "-o", "triple.spv"])
+    let mut capture = clone(args)
+    for word in ["--emit", "job"] {
+        list.push(mut capture, clone(word))
+    }
+    let replay = prepare(pin, parse(capture)?)?
+    assert(replay.job.flags == ["--gpu", "plan.json", "-o", "triple.spv", "--emit", "job"])
+    let conflicts: List[
+        List[String],
+    ] = [
+        ["--remote"],
+        ["--store", "products"],
+        ["--no-cache-write"],
+        ["--frozen"],
+        ["--report-phases"],
+        ["--self-profile"],
+        ["--metrics", "stats.json"],
+        ["--generate-trace", "trace.json"],
+    ]
+    for incompatible in conflicts {
+        let mut bad = clone(capture)
+        for word in incompatible {
+            list.push(mut bad, clone(word))
+        }
+        assert(result.is_err(prepare(pin, parse(bad)?)))
+    }
+    for command in ["build", "check", "test"] {
+        assert(result.is_err(parse([clone(command), "db", "p", "--release"])))
+        assert(result.is_err(parse([clone(command), "db", "p", "--profile", "release"])))
+    }
+    assert(result.is_err(prepare(pin, parse(["build", "db", "p", "--emit", "job"])?)))
     for (
         flag,
         value,
@@ -772,8 +807,43 @@ fn gpu_build_uses_the_selected_member(c: Clock, r: Random) -> Result[(), codebas
     let collision = parse(["build", "db", "p", "--metrics", "x", "--generate-trace", "x"])?
     assert(result.is_err(prepare(pin, collision)))
     assert(result.is_err(prepare(pin, parse(["build", "db", "p", "--gpu", "plan.json"])?)))
-    let emit = parse(["build", "db", "p", "--gpu", "plan.json", "--emit", "recipe"])?
+    let native = parse(["build", "db", "p", "-o", "x", "--emit", "recipe"])?
+    assert(result.is_err(prepare(pin, native)))
+    let emit = parse(["build", "db", "p", "--gpu", "plan.json", "-o", "x", "--emit", "recipe"])?
     assert(result.is_err(prepare(pin, emit)))
+    let moved = import_files(mut db, s, good, [])?
+    let newer = codebase.pin_snapshot(
+        store.reader(db) ?=> Store,
+        store.snapshot(db),
+        codebase.reads(s),
+    )
+    let tag = "gpu-\(host.mono_ns(c))"
+    let mut selected = clone(args)
+    selected[8] = "\(tag).spv"
+    for flag in ["--json", "--code-store", clone(tag)] {
+        list.push(mut selected, clone(flag))
+    }
+    let latest = prepare(newer, parse(selected)?)?
+    assert(latest.head == moved && latest.head.root != good.root)
+    for flag in ["--edition", "\(good.edition)"] {
+        list.push(mut selected, clone(flag))
+    }
+    let pinned = prepare(newer, parse(selected)?)?
+    assert(pinned.head == codebase.Ref(edition: good.edition, root: good.root, generation: 0))
+    let compiled = compile_tree(tasks, c, x, newer, pinned)?
+    if compiled.status != 0 {
+        fail(result.unwrap(string.from_utf8(clone(compiled.output))))
+    }
+    let receipt = compiled.receipt?
+    assert(receipt.passed && receipt.output != None && receipt.lock == None)
+    assert(receipt.edition == good.edition && receipt.root == good.root)
+    assert(compiled.demand.dirs == 2 && compiled.demand.files == 2)
+    let repeat = compile_tree(tasks, c, x, newer, pinned)?
+    assert(repeat.receipt?.output == receipt.output && repeat.demand.bytes == 0)
+    let rejected = compile_tree(tasks, c, x, newer, latest)?
+    assert(rejected.status != 0)
+    let refusal = rejected.receipt?
+    assert(!refusal.passed && refusal.output == None && refusal.root == moved.root)
     store.close(take db) ?=> Store
     Ok(())
 }

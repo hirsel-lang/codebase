@@ -5,7 +5,8 @@ const USAGE: String =
     #|  branch CHANGE | edit CHANGE | propose CHANGE | review PROPOSAL | land PROPOSAL
     #|  integrate CHANGE | rebase CHANGE | resolve CONFLICT | revert --target NAME --to-edition N
     #|  check | build | test [--member PATH] [--base-edition N] [--json]
-    #|  build --gpu PLAN -o FILE [--store DIR] [--release [--remote]]
+    #|  build --gpu PLAN -o FILE [--store DIR] [--remote]
+    #|  build --gpu PLAN --emit job -o FILE [--json]
     #|Compiler options include --no-cache-write, --report-phases, --self-profile, --metrics FILE and --generate-trace FILE.
     #|Native builds accept repeated --grant KIND (including Dir=PATH).
     #|Select with --target NAME (default main), --edition N or --change NAME.
@@ -59,7 +60,7 @@ fn required(o: Options, flag: String) -> Result[u64, codebase.Error] {
 fn allowed(command: String) -> Result[String, codebase.Error] {
     let select = " --target --edition --change "
     let update = " --expected-edition --expected-gen --author --key "
-    let compiler = "\(select)--member --base-edition --hirsel-bin --code-store --package-store --json --report-phases --self-profile --generate-trace --metrics --no-cache-write --frozen --toolchain --profile "
+    let compiler = "\(select)--member --base-edition --hirsel-bin --code-store --package-store --json --report-phases --self-profile --generate-trace --metrics --no-cache-write --frozen --toolchain "
     match command {
         "init" => Ok(" --target --author "),
         "import" => Ok(" --target --author --message --key "),
@@ -79,10 +80,8 @@ fn allowed(command: String) -> Result[String, codebase.Error] {
         "rebase" => Ok("\(update)--target --message "),
         "receipts" => Ok(" --edition --after --limit "),
         "check" => Ok(compiler),
-        "build" => Ok(
-            "\(compiler)--release --target-triple -o --emit --grant --gpu --remote --store ",
-        ),
-        "test" => Ok("\(compiler)--release --target-triple --all --exact "),
+        "build" => Ok("\(compiler)--target-triple -o --emit --grant --gpu --remote --store "),
+        "test" => Ok("\(compiler)--target-triple --all --exact "),
         _ => Error(Failed("unknown command '\(command)'")),
     }
 }
@@ -138,7 +137,6 @@ fn parse(words: List[String]) -> Result[Options, codebase.Error] {
             "--put" | "--put-exec" | "--link" | "--mv" => 2u64,
             "--approve"
                 | "--reject"
-                | "--release"
                 | "--remote"
                 | "--self-profile"
                 | "--no-cache-write"
@@ -181,8 +179,7 @@ fn parse(words: List[String]) -> Result[Options, codebase.Error] {
     }
     if (has(o, "--edition") && (has(o, "--target") || has(o, "--change")))
         || (has(o, "--change") && has(o, "--target"))
-        || (has(o, "--all") && has(o, "--exact"))
-        || (has(o, "-o") && has(o, "--emit")) {
+        || (has(o, "--all") && has(o, "--exact")) {
         return Error(Failed("incompatible options for \(command)"))
     }
     if command == "review" && (!has(o, "--reviewer") || has(o, "--approve") == has(o, "--reject")) {
@@ -269,7 +266,7 @@ fn read_command(tx: store.Tx, s: codebase.Reads, o: Options) -> Result[Bytes, co
         for receipt in page.receipts {
             let job = view receipt.job
             string.push(
-                mut out, "receipt=\(receipt.id) edition=\(ed.id) root=\(std.digest.to_hex(ed.root)) command=\(job.command) member=\(job.member) profile=\(job.profile) platform=\(job.platform) toolchain=\(receipt.toolchain) passed=\(receipt.passed)\n",
+                mut out, "receipt=\(receipt.id) edition=\(ed.id) root=\(std.digest.to_hex(ed.root)) command=\(job.command) member=\(job.member) platform=\(job.platform) toolchain=\(receipt.toolchain) passed=\(receipt.passed)\n",
             )
             if !string.is_empty(receipt.diagnostics) {
                 string.push(mut out, "\(receipt.diagnostics)\n")

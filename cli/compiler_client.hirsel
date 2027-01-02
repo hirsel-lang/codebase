@@ -7,18 +7,6 @@ fn prepare(pin: codebase.Pin, o: Options) -> Result[client.Build, codebase.Error
     args.member = value(o, "--member", ".")
     args.binary = value(o, "--hirsel-bin", "hirsel")
     args.code_store = value(o, "--code-store", ".codebase-cache")
-    args.profile = value(
-        o,
-        "--profile",
-        if has(o, "--release") {
-            "release"
-        } else {
-            "dev"
-        },
-    )
-    if has(o, "--release") && args.profile != "release" {
-        return Error(Failed("--release conflicts with --profile"))
-    }
     if has(o, "--base-edition") {
         args.base = Some(required(o, "--base-edition")?)
     }

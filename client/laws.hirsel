@@ -47,56 +47,99 @@ fn gpu_receipt_identifies_the_plan_and_output(c: Clock, r: Random) -> Result[(),
     options.gpu = Some("shaders/plan.json")
     options.output = Some("triple.spv")
     options.toolchain = Some("test-compiler")
-    let (
-        build,
-        native,
-    ) = codebase.inspect(
-        pin,
-        10000000,
-        scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[(Build, Build), codebase.Error] {
-            let gpu = prepare(tx, s, "p", first.head, options)?
-            let native = prepare(tx, s, "p", first.head, compiler("build"))?
-            Ok((take gpu, take native))
-        },
-    )?
+    let prepare_request = scoped fn(o: Options) -> Result[Build, codebase.Error] {
+        codebase.inspect(
+            pin,
+            10000000,
+            scoped fn(tx: store.Tx, s: codebase.Reads) -> Result[Build, codebase.Error] {
+                prepare(tx, s, "p", first.head, o)
+            },
+        )
+    }
+    let build = prepare_request(options)?
+    let native = prepare_request(compiler("build"))?
+    options.remote = true
+    let remote = prepare_request(options)?
+    options.remote = false
+    options.emit = Some("job")
+    let capture = prepare_request(options)?
     let root = std.digest.to_hex(build.head.root)
     let digest = std.sha256.hash(b"shader")
     let hash = std.json.quote(std.digest.to_hex(digest))
+    let other = std.json.quote(std.sha256.hex(b"elsewhere"))
+    let response = scoped fn(
+        status: u8,
+        plan: String,
+        lock: String,
+        output: String,
+        artifact: String,
+        sha: String,
+        origin: String,
+        edition: String,
+    ) -> Response {
+        let product = if status == 0 {
+            "{\"artifact\":\"\(artifact)\",\"sha256\":\(sha),\"gpu\":{\"origin\":\"\(origin)\",\"edition\":\(edition)}}"
+        } else {
+            "null"
+        }
+        let report = "{\"command\":\"build\",\"exit\":\(status),\"result\":\(product),\"source_tree\":{\"root\":\"\(root)\",\"gpu\":\"\(plan)\",\"base\":null,\"toolchain\":\"test-compiler\",\"dirs_demanded\":1,\"files_demanded\":2,\"bytes_demanded\":111,\"lock_sha256\":\(lock),\"output_sha256\":\(output)}}"
+        Response(status, output: raw(report), demand: Demand(dirs: 1, files: 2, bytes: 111))
+    }
     for (
-        status,
+        origin,
+        local_ok,
+        remote_ok,
+        capture_ok,
+    ) in [
+        ("cache", true, true, false),
+        ("remote", false, true, false),
+        ("local", true, false, false),
+        ("capture", false, false, true),
+        ("unknown", false, false, false),
+    ] {
+        let done = response(0, "shaders/plan.json", "null", hash, "triple.spv", hash, origin, hash)
+        assert(result.is_err(receipt(native, done)))
+        for (
+            request,
+            allowed,
+        ) in [(clone(build), local_ok), (clone(remote), remote_ok), (clone(capture), capture_ok)] {
+            let checked = receipt(request, done)
+            if allowed {
+                let record = checked?
+                assert(record.job == request.job && record.lock == None)
+                assert(
+                    record.passed
+                        && record.output == Some(digest)
+                        && record.toolchain == "test-compiler",
+                )
+            } else {
+                assert(result.is_err(checked))
+            }
+        }
+    }
+    let wrong = response(0, "shaders/plan.json", "null", hash, "triple.spv", hash, "capture", other)
+    assert(result.is_err(receipt(capture, wrong)))
+    for (
         plan,
         lock,
         output,
-        accept,
+        path,
+        sha,
     ) in [
-        (0u8, "shaders/plan.json", "null", clone(hash), true),
-        (1u8, "shaders/plan.json", "null", "null", true),
-        (0u8, "other.json", "null", clone(hash), false),
-        (0u8, "shaders/plan.json", clone(hash), clone(hash), false),
-        (0u8, "shaders/plan.json", "null", "null", false),
-        (1u8, "shaders/plan.json", "null", clone(hash), false),
+        ("other.json", "null", clone(hash), "triple.spv", clone(hash)),
+        ("shaders/plan.json", clone(hash), clone(hash), "triple.spv", clone(hash)),
+        ("shaders/plan.json", "null", "null", "triple.spv", clone(hash)),
+        ("shaders/plan.json", "null", clone(hash), "swap.spv", clone(hash)),
+        ("shaders/plan.json", "null", clone(hash), "triple.spv", clone(other)),
     ] {
-        let report = "{\"command\":\"build\",\"exit\":\(status),\"source_tree\":{\"root\":\"\(root)\",\"profile\":\"dev\",\"gpu\":\"\(plan)\",\"base\":null,\"toolchain\":\"test-compiler\",\"dirs_demanded\":1,\"files_demanded\":2,\"bytes_demanded\":111,\"lock_sha256\":\(lock),\"output_sha256\":\(output)}}"
-        let response = Response(
-            status,
-            output: raw(report),
-            demand: Demand(dirs: 1, files: 2, bytes: 111),
-        )
-        let observed = receipt(build, response)
-        if accept {
-            assert(result.is_err(receipt(native, response)))
-            let record = observed?
-            assert(record.job == build.job && record.lock == None)
-            assert(record.passed == (status == 0) && record.toolchain == "test-compiler")
-            if record.passed {
-                assert(record.output == Some(digest))
-            } else {
-                assert(record.output == None)
-            }
-        } else {
-            assert(result.is_err(observed))
-        }
+        let done = response(0, plan, lock, output, path, sha, "local", other)
+        assert(result.is_err(receipt(build, done)))
     }
+    let failed = response(1, "shaders/plan.json", "null", "null", "", "null", "", "null")
+    let refusal = receipt(build, failed)?
+    assert(!refusal.passed && refusal.output == None && refusal.job == build.job)
+    let stale = response(1, "shaders/plan.json", "null", hash, "", "null", "", "null")
+    assert(result.is_err(receipt(build, stale)))
     Ok(())
 }
 

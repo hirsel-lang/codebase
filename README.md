@@ -116,7 +116,7 @@ against a pinned archive and compares the result with a direct edit.
 ## Compile a stored edition
 
 ```sh
-./codebase build data demo --edition 3 --base-edition 2 --release -o demo-app --json
+./codebase build data demo --edition 3 --base-edition 2 -o demo-app --json
 ./codebase test data demo --edition 3 --all --json
 ./codebase test data demo --change docs --exact local/tool@1/main/example --report-phases
 ```
@@ -131,7 +131,7 @@ Use `--member PATH` for a workspace member. For package builds the compiler read
 
 For programs that take grants at build time, pass repeated `--grant KIND` to `codebase build`, for example `--grant Stdin --grant Stdout --grant Stderr --grant Dir=.`. Use `--grant Dir=PATH` for a directory because the compiler rejects `--dir` with `--source-tree`. These flags apply to the program being built. Codebase forwards them in order and includes them in the stored build job. The compiler still reads the source from the pinned edition.
 
-Replace the example test selector with the full definition path from your package. Native builds accept `-o FILE` or `--emit recipe`. Native builds and tests accept `--target-triple TRIPLE`. Select a profile with `--profile dev|release` (`--release` selects release). With `--json`, the CLI checks the reported root, profile, demand counts and exit status, and records the compiler identity and available lock and output digests. `--toolchain ID` requires JSON and checks that identity. Plain output records the compiler command name or path instead. The CLI forwards compiler stdout and exit status. Store retains up to 4 MiB of diagnostics per receipt and a digest for longer output.
+Replace the example test selector with the full definition path from your package. Native builds accept `-o FILE` or `--emit recipe`. Native builds and tests accept `--target-triple TRIPLE`. With `--json`, the CLI checks the reported root, demand counts and exit status, and records the compiler identity and available lock and output digests. `--toolchain ID` requires JSON and checks that identity. Plain output records the compiler command name or path instead. The CLI forwards compiler stdout and exit status. Store retains up to 4 MiB of diagnostics per receipt and a digest for longer output.
 
 `check`, `build` and `test` accept `--report-phases` and `--self-profile`.
 Use `--metrics FILE` for JSON measurements and `--generate-trace FILE` for
@@ -150,26 +150,34 @@ only the plan and the sources it names. For example, store this plan in
 ```
 
 ```hirsel
-fn triple(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }
+pub fn triple(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }
 ```
 
 ```sh
-./codebase build data demo --member shaders --gpu plan.json -o triple.spv \
-  --store shader-cache --release --remote --report-phases --metrics triple.metrics.json --json
+./codebase build data demo --edition 3 --member shaders --gpu plan.json -o triple.spv \
+  --store shader-cache --remote --report-phases --metrics triple.metrics.json --json
+./codebase build data demo --edition 3 --member shaders --gpu plan.json --emit job -o triple.job --json
 ```
 
-Hirsel requests the plan relative to the selected member and reads the
-shader sources from the same pinned edition. It needs no `hirsel.hdata`
-or `hirsel.lock`. Use `--target NAME` to select a Codebase ref. GPU builds
-reject `--package-store`, `--target-triple`, `--emit` and `--grant`.
-The output path is required. The optional `--store DIR` selects Hirsel's
-GPU product cache. Omit `--remote` to compile locally. Remote builds
-require the release profile.
+Hirsel reads the plan relative to the selected member and requests all
+its sources from that same pinned tree. The shader needs no `hirsel.hdata`
+or `hirsel.lock`. Use the edition number returned by `import`. To select
+a ref instead, replace `--edition 3` with `--target NAME`.
 
-The receipt identifies the GPU job by its member, profile and flags,
-including the plan path. With `--json`, Codebase also checks the compiler's
-reported plan, requires a null lock digest and requires an output digest
-on success or a null output digest on failure.
+A GPU build requires an output path. Use `--store DIR` to choose a product
+cache. On a miss, `--remote` runs the compiler on the configured pool.
+Without it Hirsel compiles locally. Leave `--package-store`, `--target-triple`
+and `--grant` off shader builds.
+
+Use `--emit job` to save the exact captured input for replay. Capture
+only reads the selected edition and writes the job. Omit compilation,
+cache and profiling flags. In JSON mode, the job's SHA-256 must equal the
+reported GPU edition.
+
+Each receipt identifies the project edition, member and command flags.
+With `--json`, Codebase checks the plan, requires a null lock digest and
+verifies the reported output path, artifact digest and execution origin.
+A failed GPU build must report a null output digest.
 
 ## Run the laws
 

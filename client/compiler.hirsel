@@ -3,7 +3,6 @@ pub type Options {
     binary: String,
     member: String,
     base: Option[codebase.EditionId],
-    profile: String,
     code_store: String,
     package_store: Option[String],
     platform: Option[String],
@@ -30,7 +29,6 @@ pub fn compiler(command: String) -> Options {
         binary: "hirsel",
         member: ".",
         base: None,
-        profile: "dev",
         code_store: ".codebase-cache",
         package_store: None,
         platform: None,
@@ -52,6 +50,14 @@ pub fn compiler(command: String) -> Options {
     )
 }
 
+pub type GpuMode = GpuLocal | GpuRemote | GpuCapture
+
+pub type GpuRequest {
+    plan: String,
+    output: String,
+    mode: GpuMode,
+}
+
 pub type Build {
     head: codebase.Ref,
     base: Option[codebase.Digest],
@@ -59,7 +65,7 @@ pub type Build {
     argv: List[Bytes],
     binary: String,
     json: bool,
-    gpu: Option[String],
+    gpu: Option[GpuRequest],
     toolchain: Option[String],
 }
 
@@ -76,7 +82,7 @@ fn check_file(path: String) -> Result[(), codebase.Error] {
     Ok(())
 }
 
-fn check_outputs(o: Options) -> Result[(), codebase.Error] {
+fn check_outputs(o: Options) -> Result[Option[GpuRequest], codebase.Error] {
     if let Some(path) = o.metrics {
         check_file(path)?
         if o.metrics == o.output || o.metrics == o.trace {
@@ -93,10 +99,35 @@ fn check_outputs(o: Options) -> Result[(), codebase.Error] {
         if o.remote || o.product_store != None {
             return Error(Failed("--remote and --store require a GPU build"))
         }
-        return Ok(())
+        if o.emit == Some("job") {
+            return Error(Failed("--emit job requires a GPU build"))
+        }
+        return Ok(None)
     }
-    if o.command != "build" || o.platform != None || o.emit != None || !list.is_empty(o.grants) {
-        return Error(Failed("build --gpu cannot use --grant, --emit or --target-triple"))
+    if o.command != "build" || o.platform != None || !list.is_empty(o.grants) {
+        return Error(Failed("build --gpu cannot use --grant or --target-triple"))
+    }
+    let mode: GpuMode = if let Some(emission) = o.emit {
+        if emission != "job" {
+            return Error(Failed(
+                "build --gpu takes its product from the plan or accepts --emit job",
+            ))
+        }
+        if o.remote
+            || o.product_store != None
+            || o.frozen
+            || o.no_cache_write
+            || o.report_phases
+            || o.self_profile
+            || o.metrics != None
+            || o.trace != None {
+            return Error(Failed("--emit job cannot use build, cache or profiling options"))
+        }
+        GpuCapture
+    } else if o.remote {
+        GpuRemote
+    } else {
+        GpuLocal
     }
     if o.package_store != None {
         return Error(Failed("build --gpu cannot use --package-store"))
@@ -124,10 +155,7 @@ fn check_outputs(o: Options) -> Result[(), codebase.Error] {
             return Error(Failed("--store needs a directory separate from output files"))
         }
     }
-    if o.remote && o.profile != "release" {
-        return Error(Failed("build --gpu --remote requires --release"))
-    }
-    Ok(())
+    Ok(Some(GpuRequest(plan: clone(plan), output: clone(output), mode)))
 }
 
 fn roots(
@@ -167,17 +195,15 @@ pub fn prepare(
     if member != "." && (!std.path.is_valid(member) || string.starts_with(member, "-")) {
         return Error(InvalidPath(member))
     }
-    check_outputs(o)?
-    let profile = clone(o.profile)
+    let gpu = check_outputs(o)?
     if (o.command != "build" && o.command != "test" && o.command != "check")
         || (
             o.command != "build" && (o.output != None || o.emit != None || !list.is_empty(o.grants))
         )
-        || (o.output != None && o.emit != None)
+        || (o.gpu == None && o.output != None && o.emit != None)
         || (o.command != "test" && o.exact != None)
-        || (profile != "dev" && profile != "release")
-        || (o.command == "check" && (profile != "dev" || o.platform != None)) {
-        return Error(Failed("invalid compiler command, profile or flags"))
+        || (o.command == "check" && o.platform != None) {
+        return Error(Failed("invalid compiler command or flags"))
     }
     if o.toolchain != None && !o.json {
         return Error(Failed("--toolchain requires --json"))
@@ -202,7 +228,6 @@ pub fn prepare(
         flag,
         enabled,
     ) in [
-        ("--release", profile == "release"),
         ("--remote", o.remote),
         ("--all", o.command == "test"),
         ("--frozen", o.frozen),
@@ -249,7 +274,7 @@ pub fn prepare(
         } else {
             option.unwrap_or(clone(o.platform), "native")
         },
-        profile,
+        profile: "",
         flags: take flags,
     )
     Ok(Build(
@@ -259,7 +284,7 @@ pub fn prepare(
         argv: take argv,
         binary: clone(o.binary),
         json: o.json,
-        gpu: clone(o.gpu),
+        gpu: take gpu,
         toolchain: clone(o.toolchain),
     ))
 }
@@ -572,6 +597,35 @@ fn counter(doc: std.json.Json, name: String, expected: u64) -> Result[(), codeba
     Error(Failed("compiler reported inconsistent \(name), served \(expected)"))
 }
 
+fn gpu_product(
+    doc: std.json.Json,
+    gpu: GpuRequest,
+    digest: codebase.Digest,
+) -> Result[(), codebase.Error] {
+    let get = scoped fn(path: String) -> Result[String, codebase.Error] {
+        if let Some(item) = std.json.pointer(doc, path) {
+            if let Some(text) = std.json.as_text(item) {
+                return Ok(string.from(text))
+            }
+        }
+        Error(Failed("invalid GPU result at \(path)"))
+    }
+    let hash = std.digest.to_hex(digest)
+    if get("/result/artifact")? != gpu.output || get("/result/sha256")? != hash {
+        return Error(Failed("compiler result does not match GPU artifact"))
+    }
+    let origin = get("/result/gpu/origin")?
+    let matches = match gpu.mode {
+        GpuCapture => origin == "capture" && get("/result/gpu/edition")? == hash,
+        GpuLocal => origin == "local" || origin == "cache",
+        GpuRemote => origin == "remote" || origin == "cache",
+    }
+    if !matches {
+        return Error(Failed("compiler result does not match GPU request"))
+    }
+    Ok(())
+}
+
 fn receipt(build: Build, done: Response) -> Result[codebase.RecordReceipt, codebase.Error] {
     let text = string.view_utf8(done.output)
     let mut record = codebase.RecordReceipt(
@@ -605,9 +659,8 @@ fn receipt(build: Build, done: Response) -> Result[codebase.RecordReceipt, codeb
                 || std.json.as_u64(status) != Some(int.widen(done.status)) {
                 return Error(Failed("compiler command or exit code does not match the result"))
             }
-            if field(doc, "root")? != std.digest.to_hex(build.head.root)
-                || field(doc, "profile")? != build.job.profile {
-                return Error(Failed("compiler result does not match pinned root and profile"))
+            if field(doc, "root")? != std.digest.to_hex(build.head.root) {
+                return Error(Failed("compiler result does not match pinned root"))
             }
             if let Some(base) = digest_field(doc, "base")? {
                 if build.base != None && build.base != Some(base) {
@@ -619,12 +672,15 @@ fn receipt(build: Build, done: Response) -> Result[codebase.RecordReceipt, codeb
             counter(doc, "bytes_demanded", done.demand.bytes)?
             record.lock = digest_field(doc, "lock_sha256")?
             record.output = digest_field(doc, "output_sha256")?
-            if let Some(plan) = build.gpu {
-                if field(doc, "gpu")? != plan {
+            if let Some(gpu) = build.gpu {
+                if field(doc, "gpu")? != gpu.plan {
                     return Error(Failed("compiler used a different GPU plan"))
                 }
                 if record.lock != None || record.passed != (record.output != None) {
                     return Error(Failed("invalid GPU lock or output digest"))
+                }
+                if let Some(digest) = record.output {
+                    gpu_product(doc, gpu, digest)?
                 }
             } else if let Some(gpu) = std.json.pointer(doc, "/source_tree/gpu") {
                 let Null = gpu else {

@@ -9,8 +9,8 @@ reads one commit with `git archive`. The current hjq checkout is unused.
 ```sh
 work=$(mktemp -d)
 git -C "$HJQ" archive 9f868d58ae8a7a72d2745658082ca6ae6e5f2342 > "$work/hjq.tar"
-hirsel build cli --release --frozen --grant Exec=host -o "$work/codebase"
-hirsel build tests/agents --release --frozen --grant Exec=host -o "$work/agents"
+hirsel build cli --frozen --grant Exec=host -o "$work/codebase"
+hirsel build tests/agents --frozen --grant Exec=host -o "$work/agents"
 (cd "$work" && ./agents "$KIT")
 ```
 

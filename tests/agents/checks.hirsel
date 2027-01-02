@@ -65,7 +65,6 @@ fn job(e: Run, op: String, id: u64, history: String) -> List[String] {
         clone(history),
         "--frozen",
         "--json",
-        "--release",
     ]
     if op == "test" {
         list.push(mut args, "--exact")
@@ -92,8 +91,7 @@ fn job(e: Run, op: String, id: u64, history: String) -> List[String] {
 
 fn verify_root(doc: std.json.Json, root: String) -> Result[(), String] {
     if field(doc, "/source_tree/root") != root
-        || field(doc, "/source_tree/lock_sha256") != LOCK_SHA
-        || field(doc, "/source_tree/profile") != "release" {
+        || field(doc, "/source_tree/lock_sha256") != LOCK_SHA {
         return Error("compiler answered for different inputs")
     }
     Ok(())

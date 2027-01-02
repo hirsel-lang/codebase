@@ -14,7 +14,7 @@ The host can resolve a target, a change tip or a saved edition inside its
 own transaction. `prepare` checks the project and root, resolves the optional
 base edition and constructs the compiler arguments. Use `compiler("build")`
 or `compiler("test")` for other jobs. JSON is on by default. Keep it enabled
-for root, profile, exit and demand validation. The plain output mode used
+for root, exit and demand validation. The plain output mode used
 by the CLI has no structured compiler identity or root to verify.
 
 This example uses an existing `db`, bound `schema` and an `Exec` profile
@@ -81,18 +81,22 @@ Start with `let mut options = client.compiler("build")`. Set `options.member`
 to the stored shader directory, `options.gpu` to `Some("plan.json")` and
 `options.output` to `Some("triple.spv")`. Use `options.product_store` to
 select a GPU product cache directory. For remote execution set
-`options.profile = "release"` and `options.remote = true`. Leave `grants`
-empty and `emit`, `platform` and `package_store` unset.
+`options.remote = true`. Leave `grants` empty and `emit`, `platform` and
+`package_store` unset. Set `options.self_profile` or `options.no_cache_write`
+as needed. Use separate file paths in `options.metrics` and `options.trace`
+to capture measurements and a Trace Event report.
 
-All compiler jobs accept `options.self_profile` and `options.no_cache_write`.
-Use separate file paths in `options.metrics` and `options.trace` to capture
-measurements and a Trace Event report.
+To capture an input for replay, set `options.emit = Some("job")` and
+`options.output = Some("triple.job")`. Leave remote, product store,
+frozen, cache and profiling options at their defaults.
 
 `prepare` sets `build.job.platform` to `"gpu"` and keeps the plan path
 in the job flags. Hirsel requests the [plan and sources](../README.md#build-a-shader-from-a-stored-edition)
 through the same pinned tree connection. In JSON mode, `communicate`
 checks `source_tree.gpu` against the requested plan, rejects a lock digest
-and requires an output digest exactly when the build succeeds.
+and requires an output digest exactly when the build succeeds. It checks
+the artifact path, digest and execution origin. Captured jobs must also
+match the compiler's GPU edition digest.
 
 ## Integrate a change
 
